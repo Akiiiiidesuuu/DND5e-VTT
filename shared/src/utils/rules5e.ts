@@ -94,6 +94,8 @@ export interface ParsedRange {
   kind: 'self' | 'melee' | 'ranged';
   normalFt: number;
   longFt?: number;
+  /** Present for dual melee/thrown weapons (e.g. "近战 5 尺 / 投掷 30/120 尺"): within meleeReachFt counts as melee with no ranged disadvantage */
+  meleeReachFt?: number;
 }
 
 /**
@@ -115,6 +117,16 @@ export function parseRangeStringFt(
   }
   if (/接触|触及|touch/i.test(s)) {
     return { kind: 'melee', normalFt: 5 };
+  }
+  // Dual melee + thrown weapons like "近战 5 尺 / 投掷 30/120 尺" or "5 尺 / 20/60 尺"
+  const dualThrownMatch = /(\d+)\s*尺?\s*\/\s*(?:投掷\s*)?(\d+)\s*\/\s*(\d+)/.exec(s);
+  if (dualThrownMatch) {
+    return {
+      kind: 'ranged',
+      meleeReachFt: parseInt(dualThrownMatch[1], 10),
+      normalFt: parseInt(dualThrownMatch[2], 10),
+      longFt: parseInt(dualThrownMatch[3], 10),
+    };
   }
   // Ranged normal/long like 80/320 or 30/120
   const slashMatch = /(\d+)\s*\/\s*(\d+)/.exec(s);
@@ -246,6 +258,11 @@ export function evaluateActionRange5e(params: {
       normalFt: range.normalFt,
       reason: `目标距离 ${distanceFt} 尺，超出近战触及范围（${range.normalFt} 尺）`,
     };
+  }
+
+  // Dual melee/thrown weapon used within melee reach (e.g. Javelin/Dagger/Spear at 5ft): melee strike, NO ranged disadvantage!
+  if (range.meleeReachFt && distanceFt <= range.meleeReachFt) {
+    return { status: 'ok', distanceFt, normalFt: range.meleeReachFt };
   }
 
   // Ranged check
@@ -470,10 +487,14 @@ export function inferCharacterDamageTraits(character: CharacterSheet): {
 export function applyDamageModifiers5e(
   rawDamage: number,
   damageType: string | undefined,
-  target: Pick<Combatant, 'resistances' | 'immunities' | 'vulnerabilities' | 'conditions' | 'statBlock'>
+  target: Pick<
+    Combatant,
+    'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock'
+  >
 ): {
   finalDamage: number;
-  tag?: 'resistant' | 'immune' | 'vulnerable';
+  absorbedHeal?: number;
+  tag?: 'resistant' | 'immune' | 'vulnerable' | 'absorb';
   note?: string;
 } {
   const cleanDmg = Math.max(0, Math.floor(rawDamage));
@@ -482,6 +503,10 @@ export function applyDamageModifiers5e(
     return { finalDamage: cleanDmg };
   }
 
+  const absorptions = new Set<string>([
+    ...(target.damageAbsorption || []),
+    ...(target.statBlock?.damageAbsorption || []),
+  ]);
   const immunities = new Set<string>([
     ...(target.immunities || []),
     ...(target.statBlock?.immunities || []),
@@ -504,6 +529,14 @@ export function applyDamageModifiers5e(
   const matches = (set: Set<string>) =>
     Array.from(set).some((t) => dtype.includes(t) || t.includes(dtype));
 
+  if (matches(absorptions)) {
+    return {
+      finalDamage: 0,
+      absorbedHeal: cleanDmg,
+      tag: 'absorb',
+      note: `⚡吸收${dtype}伤害 → 恢复 +${cleanDmg} HP`,
+    };
+  }
   if (matches(immunities)) {
     return { finalDamage: 0, tag: 'immune', note: `免疫${dtype}伤害 → 0` };
   }

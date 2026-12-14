@@ -136,6 +136,8 @@ export interface SaveBatchTargetClient {
   status: 'pending' | 'passed' | 'failed';
   rollTotal?: number;
   autoFailReason?: string;
+  legendaryUsed?: boolean;
+  magicResistanceAdv?: boolean;
 }
 
 export interface ActiveSaveBatch {
@@ -169,11 +171,23 @@ export interface PendingHitAttack {
   isAutoCrit?: boolean;
   damageExpr: string;
   damageType: string;
+  /** Secondary elemental/poison damage rolled alongside primary attack with independent resistance check */
+  bonusDamageExpr?: string;
+  bonusDamageType?: string;
+  lifesteal?: 'all' | 'bonus';
+  reduceMaxHpOnFail?: boolean;
+  forcedMoveFt?: number;
   isWeaponAttack?: boolean;
   isMelee?: boolean;
   saveAbility?: AbilityKey;
   saveDc?: number;
+  saveHalfOnSuccess?: boolean;
   applyConditionOnFail?: ConditionTag;
+  /** Condition automatically applied on hit without a saving throw (e.g. Mimic adhesive, Giant Constrictor) */
+  autoApplyConditionOnHit?: ConditionTag;
+  /** Secondary on-hit save extra damage (e.g. Giant Spider / Assassin CON save for poison) */
+  extraSaveDamageExpr?: string;
+  extraSaveDamageType?: string;
   /** Extra dice added by hit riders (Smite / Sneak Attack / Maneuver) */
   riderLabel?: string;
   riderExtraDice?: string;
@@ -256,6 +270,7 @@ interface VttStore {
   concentrationPrompt: ConcentrationPromptPayload | null;
   pendingCheckRequests: CheckRequestPayload[];
   requestCheckModalOpen: boolean;
+  bestiaryModalOpen: boolean;
   inspectedMonsterId: string | null;
   selectedTargetId: string | null;
   selectedTargetIds: string[];
@@ -289,6 +304,7 @@ interface VttStore {
   setConcentrationPrompt: (p: ConcentrationPromptPayload | null) => void;
   dismissCheckRequest: (id: string) => void;
   setRequestCheckModalOpen: (open: boolean) => void;
+  setBestiaryModalOpen: (open: boolean) => void;
   setInspectedMonsterId: (id: string | null) => void;
   setSelectedTargetId: (id: string | null) => void;
   toggleSelectedTarget: (id: string, multi?: boolean) => void;
@@ -367,6 +383,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   concentrationPrompt: null,
   pendingCheckRequests: [],
   requestCheckModalOpen: false,
+  bestiaryModalOpen: false,
   inspectedMonsterId: null,
   selectedTargetId: null,
   selectedTargetIds: [],
@@ -640,6 +657,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       'character:hp-synced',
       (payload: {
         hp: number;
+        maxHp?: number;
         tempHp: number;
         conditions: string[];
         delta: number;
@@ -651,6 +669,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
             hp: {
               ...s.character.hp,
               current: payload.hp,
+              max: payload.maxHp !== undefined ? payload.maxHp : s.character.hp.max,
               temp: payload.tempHp,
             },
             conditions: payload.conditions,
@@ -823,6 +842,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       pendingCheckRequests: s.pendingCheckRequests.filter((r) => r.id !== id),
     })),
   setRequestCheckModalOpen: (requestCheckModalOpen) => set({ requestCheckModalOpen }),
+  setBestiaryModalOpen: (bestiaryModalOpen) => set({ bestiaryModalOpen }),
   setInspectedMonsterId: (inspectedMonsterId) => set({ inspectedMonsterId }),
   setSelectedTargetId: (selectedTargetId) =>
     set({
@@ -1931,6 +1951,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       concentrationPrompt: null,
       pendingCheckRequests: [],
       requestCheckModalOpen: false,
+      bestiaryModalOpen: false,
       mapPings: [],
     });
   },

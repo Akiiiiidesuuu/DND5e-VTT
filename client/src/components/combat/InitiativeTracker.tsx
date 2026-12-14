@@ -19,10 +19,8 @@ import {
   CONDITION_TAGS,
   getCharacterInitBonus5e,
   HEALTH_TIER_META,
-  SRD_MONSTERS,
   type Combatant,
   type ConditionTag,
-  type MonsterStatBlock,
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -37,14 +35,9 @@ export const InitiativeTracker: React.FC = () => {
     setInspectedMonsterId,
     selectedTargetIds,
     toggleSelectedTarget,
+    setBestiaryModalOpen,
     pushToast,
   } = useVttStore();
-  const [showAddMonster, setShowAddMonster] = useState(false);
-  const [selectedPresetId, setSelectedPresetId] = useState(SRD_MONSTERS[0].id);
-  const [monsterName, setMonsterName] = useState(SRD_MONSTERS[0].name);
-  const [monsterHp, setMonsterHp] = useState(SRD_MONSTERS[0].hp);
-  const [monsterAc, setMonsterAc] = useState(SRD_MONSTERS[0].ac);
-  const [monsterInitBonus, setMonsterInitBonus] = useState(SRD_MONSTERS[0].initBonus);
   const [conditionMenuId, setConditionMenuId] = useState<string | null>(null);
 
   const socket = getSocket();
@@ -65,34 +58,6 @@ export const InitiativeTracker: React.FC = () => {
       speed: character.speed,
       rollNow: true,
     });
-  };
-
-  const handleAddMonster = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!monsterName.trim()) return;
-    const preset: MonsterStatBlock | undefined = SRD_MONSTERS.find(
-      (m) => m.id === selectedPresetId
-    );
-    socket.emit('combat:add-combatant', {
-      name: monsterName.trim(),
-      type: 'monster',
-      initBonus: monsterInitBonus,
-      hp: monsterHp,
-      maxHp: monsterHp,
-      ac: monsterAc,
-      speed: preset?.speed || 30,
-      rollNow: true,
-      statBlock: preset
-        ? {
-            ...preset,
-            name: monsterName.trim(),
-            hp: monsterHp,
-            ac: monsterAc,
-            initBonus: monsterInitBonus,
-          }
-        : undefined,
-    });
-    setShowAddMonster(false);
   };
 
   const handleToggleCondition = (c: Combatant, tag: ConditionTag) => {
@@ -141,8 +106,8 @@ export const InitiativeTracker: React.FC = () => {
             <>
               <button
                 type="button"
-                onClick={() => setShowAddMonster((v) => !v)}
-                title="添加怪物"
+                onClick={() => setBestiaryModalOpen(true)}
+                title="打开 5e 怪物与 NPC 图鉴召唤台"
                 className="rounded-md border border-crimson-500/50 bg-crimson-900/40 p-1 text-rose-300 hover:bg-crimson-700/50"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -256,89 +221,6 @@ export const InitiativeTracker: React.FC = () => {
           );
         })()}
 
-      {/* Add Monster Inline Form (DM Only) */}
-      {role === 'DM' && showAddMonster && (
-        <form
-          onSubmit={handleAddMonster}
-          className="space-y-2 border-b border-gold-500/30 bg-obsidian-850 p-3 text-xs"
-        >
-          <div className="font-semibold text-rose-300">从 5e 怪物图鉴或自定义添加</div>
-          <select
-            value={selectedPresetId}
-            onChange={(e) => {
-              const id = e.target.value;
-              setSelectedPresetId(id);
-              const preset = SRD_MONSTERS.find((m) => m.id === id);
-              if (preset) {
-                setMonsterName(preset.name);
-                setMonsterHp(preset.hp);
-                setMonsterAc(preset.ac);
-                setMonsterInitBonus(preset.initBonus);
-              }
-            }}
-            className="w-full rounded border border-gold-500/40 bg-obsidian-950 px-2 py-1.5 text-gold-200"
-          >
-            {SRD_MONSTERS.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name}（CR {m.cr} · HP {m.hp} · AC {m.ac}）
-              </option>
-            ))}
-            <option value="">自定义空白怪物...</option>
-          </select>
-          <input
-            type="text"
-            value={monsterName}
-            onChange={(e) => setMonsterName(e.target.value)}
-            placeholder="怪物名称（如：哥布林弓手 A）"
-            className="w-full rounded border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-100"
-          />
-          <div className="grid grid-cols-3 gap-1.5">
-            <label className="block">
-              <span className="text-[10px] text-slate-400">HP</span>
-              <input
-                type="number"
-                value={monsterHp}
-                onChange={(e) => setMonsterHp(Number(e.target.value) || 1)}
-                className="w-full rounded border border-obsidian-700 bg-obsidian-950 px-1.5 py-1 font-mono text-slate-100"
-              />
-            </label>
-            <label className="block">
-              <span className="text-[10px] text-slate-400">AC</span>
-              <input
-                type="number"
-                value={monsterAc}
-                onChange={(e) => setMonsterAc(Number(e.target.value) || 10)}
-                className="w-full rounded border border-obsidian-700 bg-obsidian-950 px-1.5 py-1 font-mono text-slate-100"
-              />
-            </label>
-            <label className="block">
-              <span className="text-[10px] text-slate-400">先攻加值</span>
-              <input
-                type="number"
-                value={monsterInitBonus}
-                onChange={(e) => setMonsterInitBonus(Number(e.target.value) || 0)}
-                className="w-full rounded border border-obsidian-700 bg-obsidian-950 px-1.5 py-1 font-mono text-slate-100"
-              />
-            </label>
-          </div>
-          <div className="flex justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={() => setShowAddMonster(false)}
-              className="rounded px-2 py-1 text-slate-400 hover:text-slate-200"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              className="rounded bg-crimson-500 px-3 py-1 font-semibold text-white hover:bg-rose-500"
-            >
-              加入并投先攻
-            </button>
-          </div>
-        </form>
-      )}
-
       {/* Combatants List */}
       <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
         {combat.combatants.length === 0 && (
@@ -427,13 +309,13 @@ export const InitiativeTracker: React.FC = () => {
                   >
                     <Crosshair className="h-3 w-3" />
                   </button>
-                  {role === 'DM' && c.type === 'monster' && (
+                  {role === 'DM' && (c.type === 'monster' || c.type === 'npc') && (
                     <button
                       type="button"
                       onClick={() =>
                         setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id)
                       }
-                      title="展开怪物完整属性/豁免/技能与动作数据卡"
+                      title="展开怪物/NPC 完整属性、豁免、技能与动作数据卡"
                       className={`rounded p-1 transition ${
                         inspectedMonsterId === c.id
                           ? 'bg-crimson-700 text-rose-100'

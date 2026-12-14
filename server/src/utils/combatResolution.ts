@@ -3,6 +3,7 @@ import {
   ABILITY_LIST,
   applyDamageModifiers5e,
   calcAbilityMod,
+  calcTokenDistanceFt,
   computeConcentrationDc,
   computeHealthTier,
   findTokenForCombatant,
@@ -26,6 +27,7 @@ export interface UndoSnapshot {
   combatantId: string;
   combatantName: string;
   prevHp: number;
+  prevMaxHp: number;
   prevTempHp: number;
   prevConditions: ConditionTag[];
   createdAt: number;
@@ -38,6 +40,8 @@ export interface SaveBatchTargetResult {
   status: 'pending' | 'passed' | 'failed';
   rollTotal?: number;
   autoFailReason?: string;
+  legendaryUsed?: boolean;
+  magicResistanceAdv?: boolean;
 }
 
 export interface SaveBatchState {
@@ -52,6 +56,9 @@ export interface SaveBatchState {
   damageType?: string;
   saveHalfOnSuccess: boolean;
   applyConditionOnFail?: ConditionTag;
+  forcedMoveFt?: number;
+  reduceMaxHpOnFail?: boolean;
+  reduceMaxHpAmount?: number;
   contestedKind?: 'grapple' | 'shove';
   resolved: boolean;
   targets: SaveBatchTargetResult[];
@@ -76,9 +83,64 @@ export function getEffectiveAc(c: Combatant): number {
   return (c.ac ?? 10) + (c.tempAcBonus ?? 0);
 }
 
+/** Checks creature conditionImmunities before automatically applying a condition. */
+export function isCombatantImmuneToCondition(target: Combatant, cond: string): boolean {
+  const imm = new Set<string>([
+    ...(target.conditionImmunities || []),
+    ...(target.statBlock?.conditionImmunities || []),
+  ]);
+  return imm.has(cond);
+}
+
+export function applyConditionRespectingImmunity(
+  io: Server,
+  room: ServerRoomState,
+  target: Combatant,
+  cond: ConditionTag,
+  effectName: string
+): boolean {
+  if (isCombatantImmuneToCondition(target, cond)) {
+    appendLog(io, room, {
+      id: `cond-imm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: target.isHidden ? 'dm' : 'public',
+      senderName: '状态免疫',
+      senderRole: 'DM',
+      content: `🛡️【${target.name}】免疫【${cond}】状态，自动抵消了【${effectName}】的异常效果！`,
+    });
+    return false;
+  }
+
+  const condSet = new Set<ConditionTag>(target.conditions);
+  condSet.add(cond);
+  if (INCAPACITATING_CONDITIONS.includes(cond)) {
+    condSet.delete('专注');
+  }
+  target.conditions = Array.from(condSet);
+  broadcastCombat(io, room);
+
+  if (target.type === 'pc' && target.ownerClientId) {
+    const member = room.members[target.ownerClientId];
+    if (member?.characterSummary) {
+      member.characterSummary.conditions = target.conditions;
+      member.characterSummary.concentrating = target.conditions.includes('专注');
+    }
+    if (member?.socketId) {
+      io.to(member.socketId).emit('character:condition-delta', {
+        add: [cond],
+        remove: INCAPACITATING_CONDITIONS.includes(cond) ? ['专注'] : [],
+        conditions: target.conditions,
+      });
+    }
+  }
+  return true;
+}
+
 /**
- * Forced movement (Thunderwave push, Shove knockback, Pushing Attack, Repelling Blast):
- * Pushes the target's Battle Map token away from the source by `pushFt` without consuming target movement!
+ * Bidirectional Forced Movement:
+ * - pushFt > 0: pushes target AWAY from source (Thunderwave 10ft, Air Elemental Whirlwind 20ft, Pushing Attack 15ft)
+ * - pushFt < 0: pulls target TOWARD source (Balor Flame Whip -25ft), stopping adjacent (5ft) so tokens never overlap!
  */
 export function pushCombatantTokenAway(
   io: Server,
@@ -88,7 +150,7 @@ export function pushCombatantTokenAway(
   pushFt: number,
   effectName: string
 ): boolean {
-  if (pushFt <= 0) return false;
+  if (!pushFt || pushFt === 0) return false;
   const targetTok = findTokenForCombatant(target, room.battleMap.tokens);
   if (!targetTok) return false;
 
@@ -98,7 +160,8 @@ export function pushCombatantTokenAway(
     : room.battleMap.tokens.find((t) => t.name === sourceName);
 
   const g = Math.max(16, room.battleMap.gridSize || 50);
-  const pushPx = (pushFt / 5) * g;
+  const isPull = pushFt < 0;
+  let effectiveDistFt = Math.abs(pushFt);
 
   let ux = 1;
   let uy = 0;
@@ -107,13 +170,22 @@ export function pushCombatantTokenAway(
     const dy = targetTok.y - sourceTok.y;
     const len = Math.hypot(dx, dy);
     if (len > 1) {
-      ux = dx / len;
-      uy = dy / len;
+      ux = isPull ? -dx / len : dx / len;
+      uy = isPull ? -dy / len : dy / len;
     }
+    if (isPull) {
+      const curFt = calcTokenDistanceFt(sourceTok, targetTok, g);
+      const maxPullFt = Math.max(0, curFt - 5);
+      effectiveDistFt = Math.min(effectiveDistFt, maxPullFt);
+      if (effectiveDistFt <= 0) return false;
+    }
+  } else if (isPull) {
+    return false;
   }
 
-  const rawX = targetTok.x + ux * pushPx;
-  const rawY = targetTok.y + uy * pushPx;
+  const movePx = (effectiveDistFt / 5) * g;
+  const rawX = targetTok.x + ux * movePx;
+  const rawY = targetTok.y + uy * movePx;
   const half = ((targetTok.sizeInCells || 1) * g) / 2;
   const snappedX = Math.max(half, Math.min(1600 - half, Math.round((rawX - half) / g) * g + half));
   const snappedY = Math.max(half, Math.min(1040 - half, Math.round((rawY - half) / g) * g + half));
@@ -135,7 +207,9 @@ export function pushCombatantTokenAway(
     visibility: targetTok.isHidden ? 'dm' : 'public',
     senderName: '强制位移',
     senderRole: 'DM',
-    content: `💨【${target.name}】受【${effectName}】冲击被击退 ${pushFt} 尺（不消耗自身移动力，不触发借机攻击）！`,
+    content: isPull
+      ? `🪝【${target.name}】受【${effectName}】牵引被拉近 ${effectiveDistFt} 尺（不消耗自身移动力，不触发借机攻击）！`
+      : `💨【${target.name}】受【${effectName}】冲击被击退 ${effectiveDistFt} 尺（不消耗自身移动力，不触发借机攻击）！`,
   });
   return true;
 }
@@ -150,6 +224,8 @@ export function applyHpDeltaToCombatant(
     damageType?: string;
     isCrit?: boolean;
     ignoreModifiers?: boolean;
+    lifestealActorId?: string;
+    reduceMaxHp?: boolean;
   }
 ): { appliedDelta: number; undoToken?: string } {
   if (delta === 0) return { appliedDelta: 0 };
@@ -160,29 +236,49 @@ export function applyHpDeltaToCombatant(
   const prevConditions = [...target.conditions];
 
   let effectiveDelta = delta;
-  let modTag: 'resistant' | 'immune' | 'vulnerable' | undefined;
+  let modTag: 'resistant' | 'immune' | 'vulnerable' | 'absorb' | undefined;
   let modNote: string | undefined;
 
   if (delta < 0 && !opts?.ignoreModifiers) {
     const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, target);
-    effectiveDelta = -mod.finalDamage;
-    modTag = mod.tag;
-    modNote = mod.note;
+    if (mod.absorbedHeal && mod.absorbedHeal > 0) {
+      effectiveDelta = mod.absorbedHeal;
+      modTag = 'absorb';
+      modNote = mod.note;
+    } else {
+      effectiveDelta = -mod.finalDamage;
+      modTag = mod.tag;
+      modNote = mod.note;
+    }
   }
 
   let nextTemp = oldTemp;
   let nextHp = oldHp;
+  let nextMaxHp = maxHp;
 
   const condSet = new Set<ConditionTag>(target.conditions);
   const wasConcentrating = condSet.has('专注');
   let hpBrokeConcentration = false;
   let zeroHpDeathSaveFails = 0;
+  let undeadFortitudeLog: string | null = null;
+  let regenSuppressedNote = '';
+  let maxHpReducedNote = '';
 
   if (effectiveDelta < 0) {
     const dmgAmt = Math.abs(effectiveDelta);
     if (oldHp === 0 && target.type === 'pc' && dmgAmt > 0) {
-      // 5e PHB p.197: Damage at 0 HP causes 1 Death Save failure (2 on Critical Hit!)
       zeroHpDeathSaveFails = opts?.isCrit ? 2 : 1;
+    }
+
+    const regen = target.statBlock?.regeneration;
+    if (regen && dmgAmt > 0 && opts?.damageType) {
+      const matchedSup = regen.suppressedBy.find(
+        (s) => opts.damageType?.includes(s) || s.includes(opts.damageType!)
+      );
+      if (matchedSup) {
+        target.regenSuppressed = true;
+        regenSuppressedNote = ` · 🔥再生被${matchedSup}抑制`;
+      }
     }
 
     let remaining = dmgAmt;
@@ -192,6 +288,33 @@ export function applyHpDeltaToCombatant(
       remaining -= absorbed;
     }
     nextHp = Math.max(0, oldHp - remaining);
+
+    if (opts?.reduceMaxHp && dmgAmt > 0) {
+      nextMaxHp = Math.max(0, maxHp - dmgAmt);
+      nextHp = Math.min(nextHp, nextMaxHp);
+      maxHpReducedNote = ` · 💀最大生命上限 ${maxHp} → ${nextMaxHp}`;
+    }
+
+    if (
+      oldHp > 0 &&
+      nextHp === 0 &&
+      target.statBlock?.undeadFortitude &&
+      !opts?.isCrit &&
+      opts?.damageType !== '光耀'
+    ) {
+      const dc = 5 + dmgAmt;
+      const conMod =
+        target.statBlock.savingThrows?.con ??
+        calcAbilityMod(target.statBlock.abilities?.con ?? 10);
+      const saveRoll = rollDiceExpression(`1d20${conMod >= 0 ? `+${conMod}` : conMod}`);
+      if (saveRoll.total >= dc) {
+        nextHp = 1;
+        undeadFortitudeLog = `🧟【${target.name}】触发【不死坚韧】体质豁免（DC ${dc}，掷出 ${saveRoll.total}）→ 豁免成功，强撑保留 1 HP 未倒下！`;
+      } else {
+        undeadFortitudeLog = `💀【${target.name}】触发【不死坚韧】体质豁免（DC ${dc}，掷出 ${saveRoll.total}）→ 豁免失败，彻底倒下！`;
+      }
+    }
+
     if (oldHp > 0 && nextHp === 0) {
       condSet.add('昏迷');
       condSet.add('倒地');
@@ -205,18 +328,19 @@ export function applyHpDeltaToCombatant(
   }
 
   target.hp = nextHp;
+  target.maxHp = nextMaxHp;
   target.tempHp = nextTemp;
   target.conditions = Array.from(condSet);
-  target.healthTier = computeHealthTier(nextHp, maxHp);
+  target.healthTier = computeHealthTier(nextHp, nextMaxHp);
 
   broadcastCombat(io, room);
 
-  // Sync updated HP & conditions directly back to owning PL's Character Sheet!
   if (target.type === 'pc' && target.ownerClientId) {
     const member = room.members[target.ownerClientId];
     if (member) {
       if (member.characterSummary) {
         member.characterSummary.hp = nextHp;
+        member.characterSummary.maxHp = nextMaxHp;
         member.characterSummary.tempHp = nextTemp;
         member.characterSummary.concentrating = condSet.has('专注');
         member.characterSummary.conditions = target.conditions;
@@ -224,6 +348,7 @@ export function applyHpDeltaToCombatant(
       if (member.socketId) {
         io.to(member.socketId).emit('character:hp-synced', {
           hp: nextHp,
+          maxHp: nextMaxHp !== maxHp ? nextMaxHp : undefined,
           tempHp: nextTemp,
           conditions: target.conditions,
           delta: effectiveDelta,
@@ -239,7 +364,6 @@ export function applyHpDeltaToCombatant(
     }
   }
 
-  // Create DM Undo snapshot
   const logId = `${effectiveDelta < 0 ? 'dmg' : 'heal'}-res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const undoToken = `undo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   undoStore.set(undoToken, {
@@ -249,21 +373,37 @@ export function applyHpDeltaToCombatant(
     combatantId: target.id,
     combatantName: target.name,
     prevHp: oldHp,
+    prevMaxHp: maxHp,
     prevTempHp: oldTemp,
     prevConditions,
     createdAt: Date.now(),
   });
   pruneStores();
 
-  // Public spoiler-safe combat resolution log
   const tierLabel = HEALTH_TIER_META[target.healthTier]?.label || '健康';
   const statusText =
     target.type === 'monster'
       ? `（当前伤势：${tierLabel}）`
-      : `（HP ${oldHp} → ${nextHp}/${maxHp}${nextTemp > 0 ? ` · 临时HP ${nextTemp}` : ''}）`;
-  const modSuffix = modNote ? ` [${modNote}]` : '';
+      : `（HP ${oldHp} → ${nextHp}/${nextMaxHp}${nextTemp > 0 ? ` · 临时HP ${nextTemp}` : ''}）`;
+  const modSuffix = `${modNote ? ` [${modNote}]` : ''}${regenSuppressedNote}${maxHpReducedNote}`;
 
-  if (delta < 0) {
+  if (modTag === 'absorb') {
+    appendLog(io, room, {
+      id: logId,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: target.isHidden ? 'dm' : 'public',
+      senderName: '元素吸收',
+      senderRole: 'DM',
+      content: `⚡【${target.name}】吸收了此次${reasonLabel}${modSuffix}！${statusText}`,
+      meta: {
+        undoToken,
+        damageModifierTag: 'absorb',
+        targetCombatantId: target.id,
+        targetName: target.name,
+      },
+    });
+  } else if (delta < 0) {
     const dmgDisplay = Math.abs(effectiveDelta);
     appendLog(io, room, {
       id: logId,
@@ -283,6 +423,81 @@ export function applyHpDeltaToCombatant(
         targetName: target.name,
       },
     });
+
+    if (opts?.lifestealActorId && dmgDisplay > 0) {
+      const attacker = room.combat.combatants.find((c) => c.id === opts.lifestealActorId);
+      if (attacker && (attacker.hp ?? 0) > 0) {
+        const aOld = attacker.hp ?? 0;
+        const aMax = attacker.maxHp ?? aOld;
+        const healed = Math.min(dmgDisplay, Math.max(0, aMax - aOld));
+        if (healed > 0) {
+          attacker.hp = aOld + healed;
+          attacker.healthTier = computeHealthTier(attacker.hp, aMax);
+          broadcastCombat(io, room);
+          appendLog(io, room, {
+            id: `lifesteal-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: attacker.isHidden ? 'dm' : 'public',
+            senderName: '生命汲取',
+            senderRole: 'DM',
+            content: `🩸【${attacker.name}】汲取了 ${healed} 点生命力回复自身！`,
+          });
+        }
+      }
+    }
+
+    if (undeadFortitudeLog) {
+      appendLog(io, room, {
+        id: `uf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: target.isHidden ? 'dm' : 'public',
+        senderName: '怪物特性自动结算',
+        senderRole: 'DM',
+        content: undeadFortitudeLog,
+      });
+    }
+
+    if (target.type === 'monster' && oldHp > 0 && nextHp <= 0 && target.statBlock?.deathBurst) {
+      const burst = target.statBlock.deathBurst;
+      const deadTok = findTokenForCombatant(target, room.battleMap.tokens);
+      const g = Math.max(16, room.battleMap.gridSize || 50);
+      const victimIds = room.combat.combatants
+        .filter((other) => {
+          if (other.id === target.id) return false;
+          if (other.type === 'monster' && (other.hp ?? 0) <= 0) return false;
+          if (!deadTok) return other.type === 'pc';
+          const oTok = findTokenForCombatant(other, room.battleMap.tokens);
+          if (!oTok) return false;
+          return calcTokenDistanceFt(deadTok, oTok, g) <= burst.radiusFt;
+        })
+        .map((o) => o.id);
+
+      appendLog(io, room, {
+        id: `dburst-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '死亡自爆',
+        senderRole: 'DM',
+        content: `💥【${target.name}】阵亡瞬间触发【${burst.name}】！${burst.radiusFt} 尺范围内（${victimIds.length} 个单位）须进行 DC ${burst.saveDc} 豁免，承受 ${burst.damageExpr} ${burst.damageType}伤害（成功减半）！`,
+      });
+
+      if (victimIds.length > 0) {
+        const dmMember = Object.values(room.members).find((m) => m.role === 'DM' && m.socketId);
+        initiateSaveBatch(io, room, dmMember?.socketId || '', {
+          sourceName: target.name,
+          effectName: burst.name,
+          targetCombatantIds: victimIds,
+          saveAbility: burst.saveAbility,
+          saveDc: burst.saveDc,
+          damageExpr: burst.damageExpr,
+          damageType: burst.damageType,
+          saveHalfOnSuccess: true,
+        });
+      }
+    }
 
     // Check if a monster just died (HP dropped from >0 to 0) and if ALL monsters are now dead!
     if (target.type === 'monster' && oldHp > 0 && nextHp <= 0) {
@@ -383,12 +598,12 @@ export function undoCombatEffect(
   }
 
   target.hp = snap.prevHp;
+  target.maxHp = snap.prevMaxHp;
   target.tempHp = snap.prevTempHp;
   target.conditions = [...snap.prevConditions];
   target.healthTier = computeHealthTier(target.hp, target.maxHp);
   undoStore.delete(undoToken);
 
-  // Mark log entry as undone
   const entry = room.logs.find((l) => l.id === snap.logId);
   if (entry?.meta) {
     entry.meta.undone = true;
@@ -401,6 +616,7 @@ export function undoCombatEffect(
     if (member) {
       if (member.characterSummary) {
         member.characterSummary.hp = target.hp;
+        member.characterSummary.maxHp = target.maxHp;
         member.characterSummary.tempHp = target.tempHp;
         member.characterSummary.conditions = target.conditions;
         member.characterSummary.concentrating = target.conditions.includes('专注');
@@ -408,6 +624,7 @@ export function undoCombatEffect(
       if (member.socketId) {
         io.to(member.socketId).emit('character:hp-synced', {
           hp: target.hp,
+          maxHp: target.maxHp,
           tempHp: target.tempHp,
           conditions: target.conditions,
           delta: 0,
@@ -434,6 +651,7 @@ export function undoCombatEffect(
 function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
   autoFail?: string;
   adv: AdvantageMode;
+  magicResistanceAdv?: boolean;
 } {
   const conds = new Set(target.conditions);
   if (
@@ -443,11 +661,13 @@ function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
     const culprit = conds.has('麻痹') ? '麻痹' : conds.has('昏迷') ? '昏迷' : '眩晕';
     return { autoFail: `陷入【${culprit}】，力/敏豁免自动失败`, adv: 'normal' };
   }
+  const hasMagicRes = Boolean(target.magicResistance || target.statBlock?.magicResistance);
   const hasAdv =
+    hasMagicRes ||
     (saveAbility === 'dex' && conds.has('回避')) ||
     (saveAbility === 'str' && conds.has('狂暴'));
   const hasDis = saveAbility === 'dex' && conds.has('束缚');
-  if (hasAdv && !hasDis) return { adv: 'advantage' };
+  if (hasAdv && !hasDis) return { adv: 'advantage', magicResistanceAdv: hasMagicRes };
   if (hasDis && !hasAdv) return { adv: 'disadvantage' };
   return { adv: 'normal' };
 }
@@ -463,11 +683,15 @@ function emitSaveBatchUpdate(io: Server, room: ServerRoomState, batch: SaveBatch
     damageType: batch.damageType,
     saveHalfOnSuccess: batch.saveHalfOnSuccess,
     applyConditionOnFail: batch.applyConditionOnFail,
+    forcedMoveFt: batch.forcedMoveFt,
+    reduceMaxHpOnFail: batch.reduceMaxHpOnFail,
     contestedKind: batch.contestedKind,
     resolved: batch.resolved,
     targets: batch.targets,
   };
-  io.to(batch.casterSocketId).emit('combat:save-batch-updated', payload);
+  if (batch.casterSocketId) {
+    io.to(batch.casterSocketId).emit('combat:save-batch-updated', payload);
+  }
   io.to(dmChannel(room.roomCode)).emit('combat:save-batch-updated', payload);
 }
 
@@ -485,6 +709,9 @@ export function initiateSaveBatch(
     damageType?: string;
     saveHalfOnSuccess?: boolean;
     applyConditionOnFail?: ConditionTag;
+    forcedMoveFt?: number;
+    reduceMaxHpOnFail?: boolean;
+    reduceMaxHpAmount?: number;
     contestedKind?: 'grapple' | 'shove';
   }
 ): SaveBatchState | null {
@@ -506,6 +733,9 @@ export function initiateSaveBatch(
     damageType: opts.damageType,
     saveHalfOnSuccess: Boolean(opts.saveHalfOnSuccess),
     applyConditionOnFail: opts.applyConditionOnFail,
+    forcedMoveFt: opts.forcedMoveFt,
+    reduceMaxHpOnFail: opts.reduceMaxHpOnFail,
+    reduceMaxHpAmount: opts.reduceMaxHpAmount,
     contestedKind: opts.contestedKind,
     resolved: false,
     targets: [],
@@ -627,7 +857,7 @@ export function initiateSaveBatch(
           visibility: target.isHidden ? 'dm' : 'public',
           senderName: target.name,
           senderRole: 'DM',
-          title: `${abLabel}豁免（对抗${opts.effectName}）`,
+          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}）`,
           roll,
           meta: { dcTarget: opts.saveDc, dcSuccess: success },
         });
@@ -641,29 +871,50 @@ export function initiateSaveBatch(
       status: success ? 'passed' : 'failed',
       rollTotal,
       autoFailReason,
+      magicResistanceAdv: Boolean(!opts.contestedKind && (target.magicResistance || target.statBlock?.magicResistance)),
     });
 
-    // Apply condition & forced push immediately on failure
     if (!success) {
       if (opts.applyConditionOnFail) {
-        const condSet = new Set<ConditionTag>(target.conditions);
-        condSet.add(opts.applyConditionOnFail);
-        if (INCAPACITATING_CONDITIONS.includes(opts.applyConditionOnFail)) {
-          condSet.delete('专注');
+        const applied = applyConditionRespectingImmunity(
+          io,
+          room,
+          target,
+          opts.applyConditionOnFail,
+          opts.effectName
+        );
+        if (applied) {
+          appendLog(io, room, {
+            id: `moncond-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: target.isHidden ? 'dm' : 'public',
+            senderName: '状态结算',
+            senderRole: 'DM',
+            content: `⚡【${target.name}】抵抗【${opts.effectName}】失败，陷入【${opts.applyConditionOnFail}】状态！`,
+          });
         }
-        target.conditions = Array.from(condSet);
+      }
+      if (opts.reduceMaxHpAmount && opts.reduceMaxHpAmount > 0) {
+        const oldMax = target.maxHp ?? target.hp ?? 10;
+        const nextMax = Math.max(0, oldMax - opts.reduceMaxHpAmount);
+        target.maxHp = nextMax;
+        if (target.hp !== undefined && target.hp > nextMax) target.hp = nextMax;
+        target.healthTier = computeHealthTier(target.hp, target.maxHp);
         broadcastCombat(io, room);
         appendLog(io, room, {
-          id: `moncond-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          id: `maxhp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           timestamp: Date.now(),
           kind: 'system',
           visibility: target.isHidden ? 'dm' : 'public',
-          senderName: '状态结算',
+          senderName: '生命吸取',
           senderRole: 'DM',
-          content: `⚡【${target.name}】抵抗【${opts.effectName}】失败，陷入【${opts.applyConditionOnFail}】状态！`,
+          content: `💀【${target.name}】抵抗【${opts.effectName}】失败，最大生命上限降低 ${opts.reduceMaxHpAmount} 点（${oldMax} → ${nextMax}）！`,
         });
       }
-      if (/雷鸣波/.test(opts.effectName)) {
+      if (opts.forcedMoveFt) {
+        pushCombatantTokenAway(io, room, opts.sourceName, target, opts.forcedMoveFt, opts.effectName);
+      } else if (/雷鸣波/.test(opts.effectName)) {
         pushCombatantTokenAway(io, room, opts.sourceName, target, 10, opts.effectName);
       } else if (/推击攻击/.test(opts.effectName)) {
         pushCombatantTokenAway(io, room, opts.sourceName, target, 15, opts.effectName);
@@ -673,12 +924,16 @@ export function initiateSaveBatch(
     }
   }
 
-  // If no damage roll needed (save-only or contested), or all targets passed with no half-damage, mark resolved
   const allDone = batch.targets.every((t) => t.status !== 'pending');
+  const anyBossCanUseLegendary = batch.targets.some((t) => {
+    if (t.status !== 'failed') return false;
+    const c = room.combat.combatants.find((x) => x.id === t.combatantId);
+    return Boolean(c?.legendaryResistances && c.legendaryResistances.current > 0);
+  });
   const anyAffectedByDamage =
     Boolean(batch.damageExpr) &&
     batch.targets.some((t) => t.status === 'failed' || (t.status === 'passed' && batch.saveHalfOnSuccess));
-  if (!batch.damageExpr || (allDone && !anyAffectedByDamage)) {
+  if ((!batch.damageExpr && !anyBossCanUseLegendary) || (allDone && !anyAffectedByDamage && !anyBossCanUseLegendary)) {
     batch.resolved = true;
   }
 
@@ -710,11 +965,48 @@ export function recordPcSaveResultInBatch(
   entry.status = success ? 'passed' : 'failed';
   entry.rollTotal = rollTotal;
 
-  // Forced push for PC failing Thunderwave / Pushing Attack
   if (!success) {
     const pcTarget = room.combat.combatants.find((c) => c.id === entry.combatantId);
     if (pcTarget) {
-      if (/雷鸣波/.test(batch.effectName)) {
+      if (batch.reduceMaxHpAmount && batch.reduceMaxHpAmount > 0) {
+        const oldMax = pcTarget.maxHp ?? pcTarget.hp ?? 10;
+        const oldHp = pcTarget.hp ?? oldMax;
+        const nextMax = Math.max(0, oldMax - batch.reduceMaxHpAmount);
+        const nextHp = Math.min(oldHp, nextMax);
+        pcTarget.maxHp = nextMax;
+        pcTarget.hp = nextHp;
+        pcTarget.healthTier = computeHealthTier(nextHp, nextMax);
+        broadcastCombat(io, room);
+        if (pcTarget.ownerClientId) {
+          const member = room.members[pcTarget.ownerClientId];
+          if (member?.characterSummary) {
+            member.characterSummary.maxHp = nextMax;
+            member.characterSummary.hp = nextHp;
+          }
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:hp-synced', {
+              hp: nextHp,
+              maxHp: nextMax,
+              tempHp: pcTarget.tempHp ?? 0,
+              conditions: pcTarget.conditions,
+              delta: 0,
+              reason: `${batch.effectName} 降低最大生命上限`,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `maxhp-pc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '生命吸取',
+          senderRole: 'DM',
+          content: `💀【${pcTarget.name}】抵抗【${batch.effectName}】失败，最大生命上限降低 ${batch.reduceMaxHpAmount} 点（${oldMax} → ${nextMax}）！`,
+        });
+      }
+      if (batch.forcedMoveFt) {
+        pushCombatantTokenAway(io, room, batch.sourceName, pcTarget, batch.forcedMoveFt, batch.effectName);
+      } else if (/雷鸣波/.test(batch.effectName)) {
         pushCombatantTokenAway(io, room, batch.sourceName, pcTarget, 10, batch.effectName);
       } else if (/推击攻击/.test(batch.effectName)) {
         pushCombatantTokenAway(io, room, batch.sourceName, pcTarget, 15, batch.effectName);
@@ -762,7 +1054,10 @@ export function applyDamageToSaveBatch(
           combatant,
           -dmg,
           `${damageType || batch.damageType || ''}伤害（${batch.effectName}${evasionApplies ? '·反射闪避减半' : ''}）`,
-          { damageType: damageType || batch.damageType }
+          {
+            damageType: damageType || batch.damageType,
+            reduceMaxHp: Boolean(batch.reduceMaxHpOnFail),
+          }
         );
       }
     } else if (t.status === 'passed' && batch.saveHalfOnSuccess) {
@@ -795,6 +1090,57 @@ export function applyDamageToSaveBatch(
   batch.resolved = true;
   emitSaveBatchUpdate(io, room, batch);
   return true;
+}
+
+export function useLegendaryResistanceOnSave(
+  io: Server,
+  room: ServerRoomState,
+  batchId: string,
+  combatantId: string
+): { ok: boolean; error?: string; remaining?: number } {
+  const batch = saveBatchStore.get(batchId);
+  if (!batch || batch.roomCode !== room.roomCode) {
+    return { ok: false, error: '该豁免结算已过期' };
+  }
+  const entry = batch.targets.find((t) => t.combatantId === combatantId);
+  if (!entry || entry.status !== 'failed') {
+    return { ok: false, error: '该目标并非豁免失败状态' };
+  }
+  const combatant = room.combat.combatants.find((c) => c.id === combatantId);
+  if (!combatant?.legendaryResistances || combatant.legendaryResistances.current <= 0) {
+    return { ok: false, error: '该 Boss 已无可用传奇抗性次数' };
+  }
+
+  combatant.legendaryResistances.current -= 1;
+  entry.status = 'passed';
+  entry.legendaryUsed = true;
+
+  if (batch.applyConditionOnFail && combatant.conditions.includes(batch.applyConditionOnFail)) {
+    combatant.conditions = combatant.conditions.filter((c) => c !== batch.applyConditionOnFail);
+  }
+
+  broadcastCombat(io, room);
+
+  const allDone = batch.targets.every((t) => t.status !== 'pending');
+  const anyAffectedByDamage =
+    Boolean(batch.damageExpr) &&
+    batch.targets.some((t) => t.status === 'failed' || (t.status === 'passed' && batch.saveHalfOnSuccess));
+  if (!batch.damageExpr || (allDone && !anyAffectedByDamage)) {
+    batch.resolved = true;
+  }
+  emitSaveBatchUpdate(io, room, batch);
+
+  appendLog(io, room, {
+    id: `legres-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    timestamp: Date.now(),
+    kind: 'system',
+    visibility: combatant.isHidden ? 'dm' : 'public',
+    senderName: '传奇抗性',
+    senderRole: 'DM',
+    content: `👑【${combatant.name}】消耗 1 次传奇抗性（剩余 ${combatant.legendaryResistances.current}/${combatant.legendaryResistances.max}），强行将【${batch.effectName}】豁免改判为成功！`,
+  });
+
+  return { ok: true, remaining: combatant.legendaryResistances.current };
 }
 
 export function resolveTargetSavingThrow(
@@ -930,23 +1276,25 @@ export function resolveTargetSavingThrow(
     }
   }
 
-  // Apply condition on fail
+  // Apply condition on fail (respecting conditionImmunities!)
   if (!success && opts.applyConditionOnFail) {
-    const condSet = new Set<ConditionTag>(target.conditions);
-    condSet.add(opts.applyConditionOnFail);
-    if (INCAPACITATING_CONDITIONS.includes(opts.applyConditionOnFail)) {
-      condSet.delete('专注');
+    const applied = applyConditionRespectingImmunity(
+      io,
+      room,
+      target,
+      opts.applyConditionOnFail,
+      opts.effectName
+    );
+    if (applied) {
+      appendLog(io, room, {
+        id: `moncond-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: target.isHidden ? 'dm' : 'public',
+        senderName: '5e 状态结算',
+        senderRole: 'DM',
+        content: `⚡【${target.name}】豁免失败，自动陷入【${opts.applyConditionOnFail}】状态！`,
+      });
     }
-    target.conditions = Array.from(condSet);
-    broadcastCombat(io, room);
-    appendLog(io, room, {
-      id: `moncond-${Date.now()}`,
-      timestamp: Date.now(),
-      kind: 'system',
-      visibility: target.isHidden ? 'dm' : 'public',
-      senderName: '5e 状态结算',
-      senderRole: 'DM',
-      content: `⚡【${target.name}】豁免失败，自动陷入【${opts.applyConditionOnFail}】状态！`,
-    });
   }
 }

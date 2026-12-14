@@ -119,7 +119,9 @@ export const CombatTurnDock: React.FC = () => {
 
   const inspectedMonster =
     role === 'DM' && inspectedMonsterId
-      ? combat.combatants.find((c) => c.id === inspectedMonsterId && c.type === 'monster')
+      ? combat.combatants.find(
+          (c) => c.id === inspectedMonsterId && (c.type === 'monster' || c.type === 'npc')
+        )
       : undefined;
 
   const myPcCombatant =
@@ -134,7 +136,10 @@ export const CombatTurnDock: React.FC = () => {
 
   const targetMonster =
     role === 'DM'
-      ? inspectedMonster || (activeCombatant?.type === 'monster' ? activeCombatant : undefined)
+      ? inspectedMonster ||
+        (activeCombatant && (activeCombatant.type === 'monster' || activeCombatant.type === 'npc')
+          ? activeCombatant
+          : undefined)
       : undefined;
 
   const isMyPcTurn = Boolean(
@@ -372,6 +377,142 @@ export const CombatTurnDock: React.FC = () => {
     };
 
     const handleMonsterAttackHit = async (act: MonsterAction, forceMapAoe = false) => {
+      const lockedCombatants = selectedTargetIds
+        .map((id) => combat.combatants.find((c) => c.id === id))
+        .filter((c): c is Combatant => Boolean(c));
+
+      // 1) Recharge lock check (e.g. Dragon Breath 5-6, Giant Spider Web 5-6)
+      if (act.rechargeMin && targetMonster.rechargingActions?.[act.id]) {
+        pushToast(
+          `⏳【${act.name}】尚未充能完毕（下回合开始将自动掷 1d6，掷出 ${act.rechargeMin}+ 恢复）！`,
+          'warn'
+        );
+        return;
+      }
+
+      // 2) Spell slot availability check for leveled monster/NPC spells
+      if (act.spellLevel && act.spellLevel >= 1) {
+        const slot = targetMonster.monsterSpellSlots?.[act.spellLevel];
+        if (slot && slot.used >= slot.max) {
+          pushToast(`🚫 ${targetMonster.name} 的 ${act.spellLevel} 环法术位已耗尽！`, 'error');
+          return;
+        }
+      }
+
+      const consumeMonsterSlotAndRecharge = () => {
+        if (act.spellLevel && act.spellLevel >= 1 && targetMonster.monsterSpellSlots?.[act.spellLevel]) {
+          socket.emit('combat:monster-spend-slot', {
+            combatantId: targetMonster.id,
+            level: act.spellLevel,
+            delta: 1,
+          });
+        }
+        if (act.rechargeMin) {
+          socket.emit('combat:monster-use-recharge', {
+            combatantId: targetMonster.id,
+            actionId: act.id,
+            expended: true,
+          });
+        }
+      };
+
+      // 3) Temp AC Reaction (e.g. Bandit Captain / Knight Parry +2, Mage / Lich Shield +5)
+      if (act.tempAcBonus && act.tempAcBonus > 0) {
+        if (!spendMonsterCost(act)) return;
+        consumeMonsterSlotAndRecharge();
+        socket.emit('combat:set-turn-flags', {
+          combatantId: targetMonster.id,
+          tempAcBonus: Math.max(targetMonster.tempAcBonus || 0, act.tempAcBonus),
+        });
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `🛡️【${targetMonster.name}】触发【${act.name}】，临时获得 +${act.tempAcBonus} AC（当前有效 AC ${(targetMonster.ac ?? 10) + act.tempAcBonus}，持续至下回合开始）！`,
+        });
+        pushToast(`🛡️ ${targetMonster.name} 临时 AC +${act.tempAcBonus} 已生效！`, 'gold');
+        return;
+      }
+
+      // 4) Monster/NPC Healing Spell (e.g. Acolyte / Priest Cure Wounds)
+      if (act.healingExpr) {
+        const healTarget = primaryTarget || targetMonster;
+        const disp = validateTargetDisposition5e({
+          actionName: act.name,
+          actor: targetMonster,
+          target: healTarget,
+          disposition: 'ally',
+          allowDeadTarget: true,
+        });
+        if (!disp.ok) {
+          pushToast(`🚫 ${disp.reason}`, 'error');
+          return;
+        }
+        if (!spendMonsterCost(act)) return;
+        consumeMonsterSlotAndRecharge();
+        await rollDice({
+          expression: act.healingExpr,
+          label: `${act.name} · 治疗`,
+          advantage: 'normal',
+          senderOverride: targetMonster.name,
+          consumeInspiration: false,
+          meta: {
+            targetCombatantId: healTarget.id,
+            applyEffect: 'heal',
+          },
+        });
+        pushToast(`💚 ${targetMonster.name} 对【${healTarget.name}】施放了【${act.name}】！`, 'gold');
+        return;
+      }
+
+      // 5) Auto-Hit Spell (e.g. Mage Magic Missile)
+      if (act.isAutoHit && act.damageExpr) {
+        if (lockedCombatants.length > 1) {
+          pushToast(`🚫 【${act.name}】请先锁定 1 个目标！`, 'error');
+          return;
+        }
+        if (primaryTarget) {
+          const disp = validateTargetDisposition5e({
+            actionName: act.name,
+            actor: targetMonster,
+            target: primaryTarget,
+            disposition: 'enemy',
+          });
+          if (!disp.ok) {
+            pushToast(`🚫 ${disp.reason}`, 'error');
+            return;
+          }
+        }
+        const rangeCheck = getMonsterActionRangeCheck(act);
+        if (rangeCheck.status === 'out_of_range') {
+          pushToast(`🚫 超出射程：${rangeCheck.reason}`, 'error');
+          return;
+        }
+        if (!spendMonsterCost(act)) return;
+        consumeMonsterSlotAndRecharge();
+
+        // 5e Shield spell grants complete immunity to Magic Missile!
+        if (primaryTarget && (primaryTarget.tempAcBonus ?? 0) >= 5 && /魔法飞弹/.test(act.name)) {
+          socket.emit('log:system-note', {
+            title: `${targetMonster.name} · ${act.name}`,
+            content: `🛡️【${primaryTarget.name}】正处于【护盾术】保护中，完全免疫【魔法飞弹】伤害！`,
+          });
+          pushToast(`🛡️ 【${primaryTarget.name}】的护盾术免疫了魔法飞弹！`, 'info');
+          return;
+        }
+        await rollDice({
+          expression: act.damageExpr,
+          label: `${act.name} · 必中${act.damageType || '力场'}伤害`,
+          advantage: 'normal',
+          senderOverride: targetMonster.name,
+          consumeInspiration: false,
+          meta: {
+            targetCombatantId: primaryTarget?.id,
+            applyEffect: primaryTarget ? 'damage' : undefined,
+            damageType: act.damageType || '力场',
+          },
+        });
+        return;
+      }
+
       // Multiattack action: spends 1 Action and unlocks N follow-up weapon attacks!
       const multiCount = inferMultiattackCount(act);
       if (multiCount > 0 && act.attackBonus === undefined) {
@@ -389,22 +530,24 @@ export const CombatTurnDock: React.FC = () => {
       }
 
       const { spec: monSpec, castRangeFt: monRangeFt } = resolveMonsterActionTargetSpec(act);
-      const lockedCombatants = selectedTargetIds
-        .map((id) => combat.combatants.find((c) => c.id === id))
-        .filter((c): c is Combatant => Boolean(c));
 
-      // AoE Monster Ability (e.g. Young Red Dragon 30ft Cone Fire Breath!)
+      // AoE Monster Ability (e.g. Young Red Dragon 30ft Cone Fire Breath, Mage Fireball, Ghost Visage!)
       if (act.saveAbility && act.saveDc && monSpec.mode === 'aoe') {
         const executeBreath = (targetIds: string[]) => {
           if (!spendMonsterCost(act)) return;
+          consumeMonsterSlotAndRecharge();
           if (targetIds.length > 0) {
-            const inferredCond = act.description?.includes('倒地')
-              ? ('倒地' as ConditionTag)
-              : act.description?.includes('麻痹')
-                ? ('麻痹' as ConditionTag)
-                : act.description?.includes('恐慌')
-                  ? ('恐慌' as ConditionTag)
-                  : undefined;
+            const inferredCond =
+              (act.applyConditionOnFail as ConditionTag | undefined) ||
+              (act.description?.includes('倒地')
+                ? ('倒地' as ConditionTag)
+                : act.description?.includes('麻痹')
+                  ? ('麻痹' as ConditionTag)
+                  : act.description?.includes('恐慌')
+                    ? ('恐慌' as ConditionTag)
+                    : act.description?.includes('束缚')
+                      ? ('束缚' as ConditionTag)
+                      : undefined);
             socket.emit('combat:initiate-save', {
               sourceName: targetMonster.name,
               effectName: act.name,
@@ -413,8 +556,10 @@ export const CombatTurnDock: React.FC = () => {
               saveDc: act.saveDc!,
               damageExpr: act.damageExpr,
               damageType: act.damageType,
-              saveHalfOnSuccess: true,
+              saveHalfOnSuccess: act.saveHalfOnSuccess !== false,
               applyConditionOnFail: inferredCond,
+              forcedMoveFt: act.forcedMoveFt,
+              reduceMaxHpOnFail: act.reduceMaxHpOnFail,
             });
             pushToast(`🔥 已对 ${targetIds.length} 个目标发起【${act.name}】豁免！`, 'gold');
           } else if (act.damageExpr) {
@@ -424,6 +569,11 @@ export const CombatTurnDock: React.FC = () => {
               advantage: 'normal',
               senderOverride: targetMonster.name,
               consumeInspiration: false,
+            });
+          } else {
+            socket.emit('log:system-note', {
+              title: `${targetMonster.name} · ${act.name}`,
+              content: `${targetMonster.name} 施放了【${act.name}】（DC ${act.saveDc}，当前范围内无受影响目标）。`,
             });
           }
         };
@@ -478,9 +628,17 @@ export const CombatTurnDock: React.FC = () => {
       }
 
       if (!spendMonsterCost(act)) return;
+      consumeMonsterSlotAndRecharge();
+
+      if (act.grantMoveFt && act.grantMoveFt > 0 && act.attackBonus !== undefined) {
+        spendTurnEconomy(targetMonster.id, 'movement', act.grantMoveFt);
+      }
 
       if (act.attackBonus !== undefined) {
         const parsed = parseRangeStringFt(act.range, 'melee');
+        const isMeleeStrike =
+          parsed.kind === 'melee' ||
+          Boolean(parsed.meleeReachFt && (rangeCheck.distanceFt ?? 5) <= parsed.meleeReachFt);
         const packAdv = hasPackTacticsAdvantage5e({
           attacker: targetMonster,
           target: primaryTarget,
@@ -490,7 +648,7 @@ export const CombatTurnDock: React.FC = () => {
         const condEval = computeAttackAdvantage5e({
           attackerConditions: targetMonster.conditions,
           targetConditions: primaryTarget?.conditions,
-          isMelee: parsed.kind === 'melee',
+          isMelee: isMeleeStrike,
           distanceFt: rangeCheck.distanceFt,
           rangeDisadvantageReason:
             rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
@@ -525,11 +683,16 @@ export const CombatTurnDock: React.FC = () => {
             : entry.meta?.attackHit
               ? 'hit'
               : 'miss';
-          const inferredCond = act.description?.includes('倒地')
-            ? ('倒地' as ConditionTag)
-            : act.description?.includes('麻痹')
-              ? ('麻痹' as ConditionTag)
-              : undefined;
+          const inferredCond =
+            (act.applyConditionOnFail as ConditionTag | undefined) ||
+            (act.description?.includes('倒地')
+              ? ('倒地' as ConditionTag)
+              : act.description?.includes('麻痹')
+                ? ('麻痹' as ConditionTag)
+                : act.description?.includes('中毒')
+                  ? ('中毒' as ConditionTag)
+                  : undefined);
+          const autoCond = act.autoApplyConditionOnHit as ConditionTag | undefined;
 
           if (act.damageExpr) {
             setPendingHitAttack({
@@ -547,12 +710,30 @@ export const CombatTurnDock: React.FC = () => {
               isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
               damageExpr: act.damageExpr,
               damageType: act.damageType || '物理',
+              bonusDamageExpr: act.bonusDamageExpr,
+              bonusDamageType: act.bonusDamageType,
+              lifesteal: act.lifesteal,
+              reduceMaxHpOnFail: act.reduceMaxHpOnFail,
+              forcedMoveFt: act.forcedMoveFt,
               isWeaponAttack: true,
-              isMelee: parsed.kind === 'melee',
+              isMelee: isMeleeStrike,
               saveAbility: act.saveAbility,
               saveDc: act.saveDc,
+              saveHalfOnSuccess: act.saveHalfOnSuccess,
               applyConditionOnFail: inferredCond,
+              autoApplyConditionOnHit: autoCond,
+              extraSaveDamageExpr: act.extraSaveDamageExpr,
+              extraSaveDamageType: act.extraSaveDamageType,
             });
+          } else if (hitOutcome === 'hit' && autoCond && primaryTarget) {
+            socket.emit('combat:apply-target-effect', {
+              targetCombatantId: primaryTarget.id,
+              kind: 'condition',
+              sourceName: targetMonster.name,
+              effectName: act.name,
+              condition: autoCond,
+            });
+            pushToast(`🕸️ 【${act.name}】命中【${primaryTarget.name}】，已触发【${autoCond}】结算！`, 'gold');
           }
 
           if (hitOutcome === 'hit' && (entry.roll.isCritSuccess || condEval.autoCritOnHit)) {
@@ -565,13 +746,19 @@ export const CombatTurnDock: React.FC = () => {
         // Save-First & Multi-Target (AoE) Monster Breath / Special!
         const targets = selectedTargetIds.length > 0 ? selectedTargetIds : [];
         if (targets.length > 0) {
-          const inferredCond = act.description?.includes('倒地')
-            ? ('倒地' as ConditionTag)
-            : act.description?.includes('麻痹')
-              ? ('麻痹' as ConditionTag)
-              : act.description?.includes('恐慌')
-                ? ('恐慌' as ConditionTag)
-                : undefined;
+          const inferredCond =
+            (act.applyConditionOnFail as ConditionTag | undefined) ||
+            (act.description?.includes('倒地')
+              ? ('倒地' as ConditionTag)
+              : act.description?.includes('麻痹')
+                ? ('麻痹' as ConditionTag)
+                : act.description?.includes('恐慌')
+                  ? ('恐慌' as ConditionTag)
+                  : act.description?.includes('魅惑')
+                    ? ('魅惑' as ConditionTag)
+                    : act.description?.includes('束缚')
+                      ? ('束缚' as ConditionTag)
+                      : undefined);
           socket.emit('combat:initiate-save', {
             sourceName: targetMonster.name,
             effectName: act.name,
@@ -580,8 +767,10 @@ export const CombatTurnDock: React.FC = () => {
             saveDc: act.saveDc,
             damageExpr: act.damageExpr,
             damageType: act.damageType,
-            saveHalfOnSuccess: true,
+            saveHalfOnSuccess: act.saveHalfOnSuccess !== false,
             applyConditionOnFail: inferredCond,
+            forcedMoveFt: act.forcedMoveFt,
+            reduceMaxHpOnFail: act.reduceMaxHpOnFail,
           });
           pushToast(`🔥 已对 ${targets.length} 个目标发起【${act.name}】豁免（豁免后统一掷伤）！`, 'gold');
         } else if (act.damageExpr) {
@@ -593,6 +782,63 @@ export const CombatTurnDock: React.FC = () => {
             consumeInspiration: false,
           });
         }
+      } else if (act.damageExpr) {
+        // Free/Direct Bonus Damage Actions (Hobgoblin Martial Advantage 2d6, Bugbear Surprise 2d6, Spy/Assassin Sneak Attack!)
+        await rollDice({
+          expression: act.damageExpr,
+          label: `${act.name} · 附加${act.damageType || ''}伤害`,
+          advantage: 'normal',
+          senderOverride: targetMonster.name,
+          consumeInspiration: false,
+          meta: {
+            targetCombatantId: primaryTarget?.id,
+            applyEffect: primaryTarget ? 'damage' : undefined,
+            damageType: act.damageType || '穿刺',
+          },
+        });
+        pushToast(
+          primaryTarget
+            ? `⚔️ ${targetMonster.name} 对【${primaryTarget.name}】触发了【${act.name}】！`
+            : `🎲 已掷出【${act.name}】伤害（未锁定目标，仅记录日志）`,
+          'gold'
+        );
+      } else if (act.applySelfConditions && act.applySelfConditions.length > 0) {
+        // Self-buff actions (e.g. Imp Invisibility -> ['隐形', '专注'])
+        const nextConds = Array.from(
+          new Set([...targetMonster.conditions, ...(act.applySelfConditions as ConditionTag[])])
+        );
+        socket.emit('combat:update-combatant', {
+          combatantId: targetMonster.id,
+          patch: { conditions: nextConds },
+        });
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `✨【${targetMonster.name}】施展【${act.name}】，自身进入【${act.applySelfConditions.join('、')}】状态！`,
+        });
+        pushToast(`✨ ${targetMonster.name} 已获得【${act.applySelfConditions.join('、')}】！`, 'gold');
+      } else if (act.grantDisengage || act.grantMoveFt || /撤离/.test(act.name) || /冲锋/.test(act.name)) {
+        const moveAdd = act.grantMoveFt ?? (/冲锋/.test(act.name) ? eco.maxMovement : 0);
+        const doDisengage = Boolean(act.grantDisengage || /撤离/.test(act.name));
+        if (doDisengage) {
+          socket.emit('combat:set-turn-flags', {
+            combatantId: targetMonster.id,
+            disengaged: true,
+          });
+        }
+        if (moveAdd > 0) {
+          spendTurnEconomy(targetMonster.id, 'movement', moveAdd);
+        }
+        const effects = [
+          moveAdd > 0 ? `获得 +${moveAdd} 尺移动力` : '',
+          doDisengage ? '本回合移动不触发借机攻击' : '',
+        ]
+          .filter(Boolean)
+          .join('，且');
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `⚡【${targetMonster.name}】使用【${act.name}】，${effects}！`,
+        });
+        pushToast(`⚡ ${targetMonster.name}：${effects}！`, 'gold');
       } else if (/躲藏/.test(act.name)) {
         const stealth =
           sb.skills?.find((s) => s.key === 'stealth')?.bonus ??
@@ -602,22 +848,6 @@ export const CombatTurnDock: React.FC = () => {
           label: `${act.name}（隐匿检定）`,
           senderOverride: targetMonster.name,
           consumeInspiration: false,
-        });
-      } else if (/撤离/.test(act.name)) {
-        socket.emit('combat:set-turn-flags', {
-          combatantId: targetMonster.id,
-          disengaged: true,
-        });
-        socket.emit('log:system-note', {
-          title: `${targetMonster.name} · ${act.name}`,
-          content: `${targetMonster.name} 使用【${act.name}】，本回合移动不触发借机攻击！`,
-        });
-        pushToast(`🏃 ${targetMonster.name} 已进入撤离状态（本回合免借机）`, 'gold');
-      } else if (/冲锋/.test(act.name)) {
-        spendTurnEconomy(targetMonster.id, 'movement', eco.maxMovement);
-        socket.emit('log:system-note', {
-          title: `${targetMonster.name} · ${act.name}`,
-          content: `${targetMonster.name} 使用【${act.name}】，向敌人额外获得 +${eco.maxMovement} 尺移动力！`,
         });
       } else {
         socket.emit('log:system-note', {
@@ -745,6 +975,56 @@ export const CombatTurnDock: React.FC = () => {
               </span>
             )}
 
+            {sb.regeneration && !monsterDead && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold ${
+                  targetMonster.regenSuppressed
+                    ? 'border-orange-500/60 bg-orange-950/60 text-orange-200'
+                    : 'border-emerald-500/50 bg-emerald-950/50 text-emerald-200'
+                }`}
+              >
+                {targetMonster.regenSuppressed
+                  ? `🔥 再生已抑制（${sb.regeneration.suppressedBy.join('/')}）`
+                  : `💚 再生 +${sb.regeneration.amount} HP/轮`}
+              </span>
+            )}
+
+            {sb.undeadFortitude && !monsterDead && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-teal-500/50 bg-teal-950/50 px-2 py-0.5 text-[10px] font-bold text-teal-200">
+                🧟 不死坚韧
+              </span>
+            )}
+
+            {targetMonster.legendaryResistances && !monsterDead && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-gold-400/70 bg-gold-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-gold-200">
+                👑 传奇抗性 {targetMonster.legendaryResistances.current}/{targetMonster.legendaryResistances.max}
+              </span>
+            )}
+
+            {(targetMonster.magicResistance || sb.magicResistance) && !monsterDead && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-950/50 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                🛡️ 魔法抗性
+              </span>
+            )}
+
+            {(targetMonster.damageAbsorption?.length || sb.damageAbsorption?.length) && !monsterDead ? (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/50 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                ⚡ 吸收{(targetMonster.damageAbsorption || sb.damageAbsorption || []).join('/')}回血
+              </span>
+            ) : null}
+
+            {(targetMonster.hasEvasion || sb.hasEvasion) && !monsterDead && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-950/50 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                💨 反射闪避
+              </span>
+            )}
+
+            {sb.deathBurst && !monsterDead && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-crimson-950/60 px-2 py-0.5 text-[10px] font-bold text-rose-200">
+                💥 死亡自爆 ({sb.deathBurst.radiusFt}尺)
+              </span>
+            )}
+
             {isCombatantIncapacitated(targetMonster.conditions, targetMonster.hp).incapacitated && (
               <span className="inline-flex items-center gap-1 rounded-lg border border-rose-400/70 bg-crimson-900/70 px-2 py-0.5 text-[10px] font-bold text-rose-200">
                 ⚠️ {isCombatantIncapacitated(targetMonster.conditions, targetMonster.hp).reason}
@@ -869,6 +1149,43 @@ export const CombatTurnDock: React.FC = () => {
                     ⏳ 查阅模式：当前是【{activeCombatant?.name}】的回合，非本怪物回合仅可触发反应技（主动作与附赠动作已锁定）。
                   </div>
                 )}
+                {/* Monster/NPC Spell Slots Bar (for spellcasters like Mage, Priest, Lich, Archmage) */}
+                {targetMonster.monsterSpellSlots &&
+                  Object.keys(targetMonster.monsterSpellSlots).length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-purple-500/35 bg-purple-950/25 px-2.5 py-1.5 text-[11px]">
+                      <span className="font-bold text-purple-200">
+                        ✨ 法术位{sb.spellSaveDc ? ` (DC ${sb.spellSaveDc})` : ''}：
+                      </span>
+                      {Object.entries(targetMonster.monsterSpellSlots)
+                        .sort((a, b) => Number(a[0]) - Number(b[0]))
+                        .map(([lvlStr, slot]) => {
+                          const lvl = Number(lvlStr);
+                          const rem = Math.max(0, slot.max - slot.used);
+                          return (
+                            <button
+                              key={lvl}
+                              type="button"
+                              onClick={() =>
+                                socket.emit('combat:monster-spend-slot', {
+                                  combatantId: targetMonster.id,
+                                  level: lvl,
+                                  delta: rem > 0 ? 1 : -slot.max,
+                                })
+                              }
+                              title="点击消耗 1 格；归零后再点可恢复满槽"
+                              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold transition ${
+                                rem > 0
+                                  ? 'border-purple-400/50 bg-purple-900/50 text-purple-100 hover:bg-purple-800/60'
+                                  : 'border-obsidian-700 bg-obsidian-950 text-slate-500 hover:text-purple-300'
+                              }`}
+                            >
+                              {lvl}环 {rem}/{slot.max}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+
                 {/* Monster-Specific Attacks & Special Actions */}
                 <div className="flex flex-wrap items-stretch gap-2">
                   {sb.actions.map((act) => {
@@ -876,6 +1193,14 @@ export const CombatTurnDock: React.FC = () => {
                     const rangeCheck = getMonsterActionRangeCheck(act);
                     const outOfRange = rangeCheck.status === 'out_of_range';
                     const affordable = canMonsterAfford(act);
+                    const isRecharging = Boolean(
+                      act.rechargeMin && targetMonster.rechargingActions?.[act.id]
+                    );
+                    const slotInfo =
+                      act.spellLevel && act.spellLevel >= 1
+                        ? targetMonster.monsterSpellSlots?.[act.spellLevel]
+                        : undefined;
+                    const slotEmpty = Boolean(slotInfo && slotInfo.used >= slotInfo.max);
                     const isMultiBtn = inferMultiattackCount(act) > 0 && act.attackBonus === undefined;
                     const isPendingHitForThis =
                       pendingHitAttack?.actorId === targetMonster.id &&
@@ -885,10 +1210,10 @@ export const CombatTurnDock: React.FC = () => {
                     return (
                       <div
                         key={act.id}
-                        className={`flex min-w-[205px] max-w-[270px] flex-col justify-between rounded-xl border p-2.5 transition ${
+                        className={`flex min-w-[205px] max-w-[275px] flex-col justify-between rounded-xl border p-2.5 transition ${
                           isPendingHitForThis
                             ? 'border-emerald-400 bg-emerald-950/30 shadow-gold'
-                            : outOfRange
+                            : isRecharging || slotEmpty || outOfRange
                               ? 'border-obsidian-800 bg-obsidian-950/60 opacity-75'
                               : 'border-obsidian-700 bg-obsidian-900/90'
                         }`}
@@ -896,9 +1221,27 @@ export const CombatTurnDock: React.FC = () => {
                         <div>
                           <div className="flex items-center justify-between gap-1.5">
                             <span className="truncate font-bold text-slate-100">{act.name}</span>
-                            <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
-                              {badge.label}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {act.spellLevel !== undefined && act.spellLevel >= 1 && (
+                                <span className="rounded border border-purple-400/50 bg-purple-900/50 px-1 py-0.5 font-mono text-[9px] font-bold text-purple-200">
+                                  {act.spellLevel}环
+                                </span>
+                              )}
+                              {act.rechargeMin && (
+                                <span
+                                  className={`rounded border px-1 py-0.5 text-[9px] font-bold ${
+                                    isRecharging
+                                      ? 'border-amber-500/40 bg-obsidian-950 text-amber-400/70'
+                                      : 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                                  }`}
+                                >
+                                  {isRecharging ? '⏳待充能' : `⚡${act.rechargeMin}-6`}
+                                </span>
+                              )}
+                              <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                            </div>
                           </div>
                           {act.range && <div className="text-[10px] text-slate-400">{act.range}</div>}
                           {rangeCheck.status === 'out_of_range' && (
@@ -919,37 +1262,73 @@ export const CombatTurnDock: React.FC = () => {
                         <div className="mt-2 flex items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={!affordable || outOfRange}
+                            disabled={!affordable || outOfRange || isRecharging || slotEmpty}
                             title={
-                              outOfRange
-                                ? rangeCheck.reason
-                                : !affordable
-                                  ? '动作资源不足'
-                                  : undefined
+                              isRecharging
+                                ? `下回合开始自动掷 1d6（${act.rechargeMin}+ 充能完成）`
+                                : slotEmpty
+                                  ? `${act.spellLevel} 环法术位已耗尽`
+                                  : outOfRange
+                                    ? rangeCheck.reason
+                                    : !affordable
+                                      ? '动作资源不足'
+                                      : undefined
                             }
                             onClick={() => handleMonsterAttackHit(act)}
                             className={`flex-1 rounded-lg border px-2 py-1 font-mono font-bold transition disabled:cursor-not-allowed disabled:opacity-35 ${
                               isMultiBtn
                                 ? 'border-gold-500/60 bg-gold-500/20 text-gold-200 hover:bg-gold-500/35'
-                                : 'border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/30'
+                                : act.healingExpr
+                                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/30'
+                                  : act.tempAcBonus
+                                    ? 'border-purple-500/50 bg-purple-500/20 text-purple-200 hover:bg-purple-500/35'
+                                    : 'border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/30'
                             }`}
                           >
-                            {outOfRange
-                              ? '超出射程'
-                              : !affordable
-                                ? '资源不足'
-                                : act.attackBonus !== undefined
-                                  ? `① 掷命中 ${formatSigned(act.attackBonus)}`
-                                  : act.saveDc
-                                    ? `① 发起豁免 (DC ${act.saveDc})`
-                                    : '执行'}
+                            {isRecharging
+                              ? '未充能'
+                              : slotEmpty
+                                ? '法术位已空'
+                                : outOfRange
+                                  ? '超出射程'
+                                  : !affordable
+                                    ? '资源不足'
+                                    : act.tempAcBonus
+                                      ? `🛡️ 临时 AC +${act.tempAcBonus}`
+                                      : act.healingExpr
+                                        ? `💚 治疗 ${act.healingExpr}`
+                                        : act.isAutoHit
+                                          ? `✨ 必中 ${act.damageExpr || ''}`
+                                          : act.attackBonus !== undefined
+                                            ? `① 掷命中 ${formatSigned(act.attackBonus)}`
+                                            : act.saveDc
+                                              ? `① 发起豁免 (DC ${act.saveDc})`
+                                              : act.damageExpr
+                                                ? `🎲 掷额外伤害 ${act.damageExpr}`
+                                                : '执行'}
                           </button>
+                          {isRecharging && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                socket.emit('combat:monster-use-recharge', {
+                                  combatantId: targetMonster.id,
+                                  actionId: act.id,
+                                  expended: false,
+                                })
+                              }
+                              title="DM 手动立即恢复充能"
+                              className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-1.5 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-900/50"
+                            >
+                              ↻充能
+                            </button>
+                          )}
                           {resolveMonsterActionTargetSpec(act).spec.mode === 'aoe' &&
                             battleMap &&
                             battleMap.tokens.length > 0 && (
                               <button
                                 type="button"
-                                disabled={!affordable}
+                                disabled={!affordable || isRecharging || slotEmpty}
                                 onClick={() => handleMonsterAttackHit(act, true)}
                                 title="在战棋地图上直接旋转/放置可视化范围圈框选目标"
                                 className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-35"
@@ -957,12 +1336,13 @@ export const CombatTurnDock: React.FC = () => {
                                 🗺️ 放圈
                               </button>
                             )}
-                          {act.damageExpr && (
+                          {act.damageExpr && !act.isAutoHit && (act.attackBonus !== undefined || act.saveDc !== undefined) && (
                             <span
                               title="命中或豁免结算后请在上方结算条点击「掷伤害」"
                               className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-[10px] text-slate-400"
                             >
                               {act.damageExpr}
+                              {act.bonusDamageExpr ? `+${act.bonusDamageExpr}` : ''}
                             </span>
                           )}
                         </div>

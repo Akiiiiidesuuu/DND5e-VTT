@@ -14,7 +14,9 @@ export function sanitizeMapForRole(map: BattleMapState, role: MemberRole): Battl
   }
   return {
     ...map,
-    tokens: map.tokens.filter((t) => !t.isHidden),
+    tokens: map.tokens
+      .filter((t) => !t.isHidden)
+      .map((t) => ({ ...t, monsterPresetId: undefined })),
   };
 }
 

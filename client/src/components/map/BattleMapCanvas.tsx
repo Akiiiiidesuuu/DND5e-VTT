@@ -17,15 +17,18 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  buildStatBlockFromEntity,
   calcTokenDistanceFt,
   calcTokenMoveCostFt,
   createDefaultTurnEconomy,
   findCombatantForToken,
+  findSrdMonsterById,
   findTokenForCombatant,
   HEALTH_TIER_META,
   isCombatantDead,
   isTargetAllyOf,
   isTokenInsideAoeTemplate,
+  resolveMonsterStatBlock,
   type AoeTemplateGeometry,
   type MapToken,
 } from '@dnd-vtt/shared';
@@ -53,6 +56,8 @@ export const BattleMapCanvas: React.FC = () => {
     setAoePlacement,
     dmMoveMode,
     setDmMoveMode,
+    setBestiaryModalOpen,
+    module,
     pushToast,
   } = useVttStore();
   const socket = getSocket();
@@ -96,14 +101,6 @@ export const BattleMapCanvas: React.FC = () => {
     clientX: number;
     clientY: number;
   } | null>(null);
-
-  // Add token modal
-  const [showAddToken, setShowAddToken] = useState(false);
-  const [newTokenName, setNewTokenName] = useState('');
-  const [newTokenKind, setNewTokenKind] = useState<'PC' | 'NPC' | 'Monster'>('Monster');
-  const [newTokenSize, setNewTokenSize] = useState(1);
-  const [newTokenColor, setNewTokenColor] = useState('#b91c1c');
-  const [newTokenHidden, setNewTokenHidden] = useState(true);
 
   // BG3 Interactive AoE cursor in world coordinates
   const [aoeCursor, setAoeCursor] = useState<{ x: number; y: number } | null>(null);
@@ -623,26 +620,6 @@ export const BattleMapCanvas: React.FC = () => {
     pushToast(`已将【${character.name}】棋子放到战棋地图`, 'gold');
   };
 
-  const handleCreateCustomToken = (e: React.FormEvent) => {
-    e.preventDefault();
-    const name = newTokenName.trim() || (newTokenKind === 'Monster' ? '怪物' : '角色');
-    socket.emit('token:add', {
-      token: {
-        name,
-        kind: role === 'DM' ? newTokenKind : 'PC',
-        ownerClientId: newTokenKind === 'PC' ? clientId : undefined,
-        x: Math.round(gridSize * 6.5),
-        y: Math.round(gridSize * 5.5),
-        sizeInCells: newTokenSize,
-        color: newTokenColor,
-        isHidden: role === 'DM' ? newTokenHidden : false,
-        label: name.slice(0, 2),
-      },
-    });
-    setNewTokenName('');
-    setShowAddToken(false);
-  };
-
   // Compute 5e distance for ruler (1 cell = 5 ft)
   const rulerStats = ruler
     ? (() => {
@@ -776,7 +753,7 @@ export const BattleMapCanvas: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setShowAddToken((v) => !v)}
+                onClick={() => setBestiaryModalOpen(true)}
                 className="inline-flex items-center gap-1 rounded-lg border border-crimson-500/50 bg-crimson-900/40 px-2.5 py-1 font-semibold text-rose-200 hover:bg-crimson-700/50"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -924,78 +901,6 @@ export const BattleMapCanvas: React.FC = () => {
           {role === 'DM' && ' · 右键棋子隐藏/加先攻'}
         </span>
       </div>
-
-      {/* Add Monster/NPC Popover */}
-      {showAddToken && role === 'DM' && (
-        <form
-          onSubmit={handleCreateCustomToken}
-          className="absolute left-3 top-24 z-30 w-72 space-y-2.5 rounded-xl border border-gold-500/40 bg-obsidian-900/95 p-3.5 text-xs shadow-2xl"
-        >
-          <div className="font-bold text-gold-300">新增棋子 Token</div>
-          <input
-            type="text"
-            value={newTokenName}
-            onChange={(e) => setNewTokenName(e.target.value)}
-            placeholder="名称（如：熊地精）"
-            className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-slate-100"
-          />
-          <div className="grid grid-cols-2 gap-2">
-            <select
-              value={newTokenKind}
-              onChange={(e) => setNewTokenKind(e.target.value as 'PC' | 'NPC' | 'Monster')}
-              className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-100"
-            >
-              <option value="Monster">怪物 Monster</option>
-              <option value="NPC">中立 NPC</option>
-              <option value="PC">玩家 PC</option>
-            </select>
-            <select
-              value={newTokenSize}
-              onChange={(e) => setNewTokenSize(Number(e.target.value))}
-              className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-100"
-            >
-              <option value={1}>中/小型 (1×1)</option>
-              <option value={2}>大型 (2×2)</option>
-              <option value={3}>巨型 (3×3)</option>
-            </select>
-          </div>
-          <div className="flex items-center justify-between">
-            <label className="flex items-center gap-1.5">
-              <span className="text-slate-400">颜色</span>
-              <input
-                type="color"
-                value={newTokenColor}
-                onChange={(e) => setNewTokenColor(e.target.value)}
-                className="h-6 w-8 cursor-pointer rounded border-0 bg-transparent"
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-slate-300">
-              <input
-                type="checkbox"
-                checked={newTokenHidden}
-                onChange={(e) => setNewTokenHidden(e.target.checked)}
-                className="accent-gold-400"
-              />
-              默认对玩家隐藏
-            </label>
-          </div>
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setShowAddToken(false)}
-              className="rounded px-2.5 py-1 text-slate-400 hover:text-white"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              className="rounded-lg bg-gold-500 px-3 py-1 font-bold text-obsidian-950 hover:bg-gold-400"
-            >
-              放置棋子
-            </button>
-          </div>
-        </form>
-      )}
 
       {/* Interactive Viewport */}
       <div
@@ -1483,23 +1388,45 @@ export const BattleMapCanvas: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  const tok = contextMenu.token;
+                  const srdPreset = findSrdMonsterById(tok.monsterPresetId);
+                  const modEnt = tok.entityId
+                    ? module?.entities.find((e) => e.id === tok.entityId)
+                    : undefined;
+                  const resolvedSb =
+                    srdPreset
+                      ? { ...srdPreset, name: tok.name }
+                      : modEnt
+                        ? buildStatBlockFromEntity(modEnt)
+                        : tok.kind !== 'PC'
+                          ? resolveMonsterStatBlock({
+                              id: tok.id,
+                              name: tok.name,
+                              initBonus: 1,
+                            })
+                          : undefined;
                   socket.emit('combat:add-combatant', {
-                    name: contextMenu.token.name,
+                    name: tok.name,
                     type:
-                      contextMenu.token.kind === 'Monster'
+                      tok.kind === 'Monster'
                         ? 'monster'
-                        : contextMenu.token.kind === 'NPC'
+                        : tok.kind === 'NPC'
                           ? 'npc'
                           : 'pc',
-                    entityId: contextMenu.token.entityId,
-                    initBonus: 1,
-                    hp: 10,
-                    maxHp: 10,
-                    ac: 13,
+                    entityId: tok.entityId,
+                    initBonus: resolvedSb?.initBonus ?? 1,
+                    hp: resolvedSb?.hp ?? 10,
+                    maxHp: resolvedSb?.hp ?? 10,
+                    ac: resolvedSb?.ac ?? 13,
+                    speed: resolvedSb?.speed ?? 30,
+                    statBlock: resolvedSb,
                     rollNow: true,
-                    isHidden: contextMenu.token.isHidden,
+                    isHidden: tok.isHidden,
                   });
-                  pushToast(`已将【${contextMenu.token.name}】加入先攻追踪器并投掷先攻`, 'gold');
+                  pushToast(
+                    `已按 5e 图鉴数据将【${tok.name}】（HP ${resolvedSb?.hp ?? 10} / AC ${resolvedSb?.ac ?? 13}）加入先攻并掷骰`,
+                    'gold'
+                  );
                   setContextMenu(null);
                 }}
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-gold-300 hover:bg-obsidian-800"

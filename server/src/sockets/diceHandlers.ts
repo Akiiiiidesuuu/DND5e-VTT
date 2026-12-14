@@ -10,6 +10,7 @@ import {
 } from '@dnd-vtt/shared';
 import { appendLog, broadcastCombat, getAuthorizedRoom, requireDm } from './helpers.js';
 import {
+  applyConditionRespectingImmunity,
   applyDamageToSaveBatch,
   applyHpDeltaToCombatant,
   getEffectiveAc,
@@ -18,6 +19,7 @@ import {
   recordPcSaveResultInBatch,
   resolveTargetSavingThrow,
   undoCombatEffect,
+  useLegendaryResistanceOnSave,
 } from '../utils/combatResolution.js';
 
 export function registerDiceHandlers(io: Server, socket: Socket): void {
@@ -126,17 +128,19 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                 {
                   damageType: meta.damageType,
                   isCrit: meta.isCritDamage,
+                  lifestealActorId: meta.lifestealActorId,
+                  reduceMaxHp: meta.reduceMaxHp,
                 }
               );
-              // Optional forced push (e.g. Repelling Blast 10ft)
-              if (meta.pushDistanceFt && meta.pushDistanceFt > 0) {
+              // Optional forced push (>0) or pull (<0)
+              if (meta.pushDistanceFt && meta.pushDistanceFt !== 0) {
                 pushCombatantTokenAway(
                   io,
                   room,
                   entry.senderName,
                   targetCombatant,
                   meta.pushDistanceFt,
-                  payload.label?.trim() || '强制推离'
+                  payload.label?.trim() || '强制位移'
                 );
               }
               // If damage roll ALSO carries a rider saving throw (e.g. Battle Master Trip/Pushing Attack / Wolf Bite)
@@ -450,20 +454,24 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           applyConditionOnFail: payload.condition,
         });
       } else if (payload.kind === 'condition' && payload.condition) {
-        const condSet = new Set<ConditionTag>(target.conditions);
-        condSet.add(payload.condition);
-        if (INCAPACITATING_CONDITIONS.includes(payload.condition)) condSet.delete('专注');
-        target.conditions = Array.from(condSet);
-        broadcastCombat(io, room);
-        appendLog(io, room, {
-          id: `cond-add-${Date.now()}`,
-          timestamp: Date.now(),
-          kind: 'system',
-          visibility: target.isHidden ? 'dm' : 'public',
-          senderName: '状态结算',
-          senderRole: session.role,
-          content: `✨ ${sourceName} 对【${target.name}】施加了【${payload.condition}】（${payload.effectName}）！`,
-        });
+        const applied = applyConditionRespectingImmunity(
+          io,
+          room,
+          target,
+          payload.condition,
+          payload.effectName
+        );
+        if (applied) {
+          appendLog(io, room, {
+            id: `cond-add-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: target.isHidden ? 'dm' : 'public',
+            senderName: '状态结算',
+            senderRole: session.role,
+            content: `✨ ${sourceName} 对【${target.name}】施加了【${payload.condition}】（${payload.effectName}）！`,
+          });
+        }
       }
     }
   );
@@ -482,6 +490,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         damageType?: string;
         saveHalfOnSuccess?: boolean;
         applyConditionOnFail?: ConditionTag;
+        forcedMoveFt?: number;
+        reduceMaxHpOnFail?: boolean;
+        reduceMaxHpAmount?: number;
         contestedKind?: 'grapple' | 'shove';
       },
       ack?: (res: { ok: boolean; batchId?: string; error?: string }) => void
@@ -502,6 +513,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         damageType: payload.damageType,
         saveHalfOnSuccess: payload.saveHalfOnSuccess,
         applyConditionOnFail: payload.applyConditionOnFail,
+        forcedMoveFt: payload.forcedMoveFt,
+        reduceMaxHpOnFail: payload.reduceMaxHpOnFail,
+        reduceMaxHpAmount: payload.reduceMaxHpAmount,
         contestedKind: payload.contestedKind,
       });
       if (!batch) {
@@ -544,6 +558,23 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         return;
       }
       const res = undoCombatEffect(io, ctx.room, payload.undoToken);
+      ack?.(res);
+    }
+  );
+
+  // DM-only 5e Boss Legendary Resistance: flip a failed save in a SaveBatch to PASSED!
+  socket.on(
+    'combat:use-legendary-resistance',
+    (
+      payload: { batchId: string; combatantId: string },
+      ack?: (res: { ok: boolean; error?: string; remaining?: number }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.batchId || !payload?.combatantId) {
+        ack?.({ ok: false, error: '仅 DM 可触发传奇抗性' });
+        return;
+      }
+      const res = useLegendaryResistanceOnSave(io, ctx.room, payload.batchId, payload.combatantId);
       ack?.(res);
     }
   );

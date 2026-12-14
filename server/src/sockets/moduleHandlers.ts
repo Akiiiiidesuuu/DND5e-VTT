@@ -4,6 +4,7 @@ import {
   computeHealthTier,
   createDefaultTurnEconomy,
   inferMonsterMeleeReachFt,
+  initMonsterSpellSlots,
   rollDiceExpression,
   type CheckRequestPayload,
   type Combatant,
@@ -202,15 +203,28 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
         maxHp: entity.hp,
         tempHp: 0,
         ac: entity.ac,
+        hasEvasion: Boolean(statBlock.hasEvasion),
         meleeReachFt: inferMonsterMeleeReachFt(statBlock.actions),
         resistances: statBlock.resistances,
         immunities: statBlock.immunities,
         vulnerabilities: statBlock.vulnerabilities,
+        damageAbsorption: statBlock.damageAbsorption,
+        conditionImmunities: statBlock.conditionImmunities,
+        magicResistance: statBlock.magicResistance,
+        legendaryResistances: statBlock.legendaryResistancesMax
+          ? {
+              current: statBlock.legendaryResistancesMax,
+              max: statBlock.legendaryResistancesMax,
+            }
+          : undefined,
         healthTier: computeHealthTier(entity.hp, entity.hp),
         conditions: [],
         isHidden: false,
         turnEconomy: createDefaultTurnEconomy(statBlock.speed),
         statBlock,
+        rechargingActions: {},
+        monsterSpellSlots: initMonsterSpellSlots(statBlock),
+        regenSuppressed: false,
       };
       room.combat.combatants.push(combatant);
       added.push(combatant);

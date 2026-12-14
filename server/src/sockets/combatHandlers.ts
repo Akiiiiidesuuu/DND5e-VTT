@@ -7,11 +7,14 @@ import {
   findTokenForCombatant,
   INCAPACITATING_CONDITIONS,
   inferMonsterMeleeReachFt,
+  inferMonsterSizeInCells,
+  initMonsterSpellSlots,
   isTargetAllyOf,
   resolveMonsterStatBlock,
   rollDiceExpression,
   type Combatant,
   type ConditionTag,
+  type MapToken,
   type MonsterStatBlock,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
@@ -134,9 +137,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const maxHp = payload.maxHp ?? payload.hp ?? 10;
       const hp = payload.hp ?? maxHp;
 
-      // Auto-resolve SRD monster stat block if DM adds any monster
+      // Auto-resolve SRD monster/NPC stat block if DM adds any monster or NPC
       const resolvedStatBlock =
-        isDm && type === 'monster'
+        isDm && (type === 'monster' || type === 'npc')
           ? resolveMonsterStatBlock({
               id: `mon-${Date.now()}`,
               name: payload.name,
@@ -191,19 +194,31 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         tempHp: ownerSummary?.tempHp ?? 0,
         ac: payload.ac ?? 12,
         tempAcBonus: ownerSummary?.tempAcBonus ?? 0,
-        hasEvasion: ownerSummary?.hasEvasion ?? false,
+        hasEvasion: ownerSummary?.hasEvasion ?? Boolean(resolvedStatBlock?.hasEvasion),
         meleeReachFt:
-          type === 'monster'
+          type === 'monster' || type === 'npc'
             ? inferMonsterMeleeReachFt(resolvedStatBlock?.actions)
             : ownerSummary?.meleeReachFt ?? 5,
         resistances: resolvedStatBlock?.resistances || ownerSummary?.resistances,
         immunities: resolvedStatBlock?.immunities || ownerSummary?.immunities,
         vulnerabilities: resolvedStatBlock?.vulnerabilities || ownerSummary?.vulnerabilities,
+        damageAbsorption: resolvedStatBlock?.damageAbsorption,
+        conditionImmunities: resolvedStatBlock?.conditionImmunities,
+        magicResistance: resolvedStatBlock?.magicResistance,
+        legendaryResistances: resolvedStatBlock?.legendaryResistancesMax
+          ? {
+              current: resolvedStatBlock.legendaryResistancesMax,
+              max: resolvedStatBlock.legendaryResistancesMax,
+            }
+          : undefined,
         healthTier: computeHealthTier(hp, maxHp),
         conditions: (ownerSummary?.conditions as ConditionTag[] | undefined) || [],
         isHidden: isDm ? Boolean(payload.isHidden) : false,
         turnEconomy: createDefaultTurnEconomy(speed),
         statBlock: resolvedStatBlock,
+        rechargingActions: {},
+        monsterSpellSlots: initMonsterSpellSlots(resolvedStatBlock),
+        regenSuppressed: false,
       };
 
       const activeId =
@@ -459,6 +474,66 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     const active = room.combat.combatants[room.combat.activeTurnIndex];
     if (active && !isDeadMonster(active)) {
       resetCombatantTurnEconomy(io, room, active);
+
+      // 5e Start-of-Turn Automatic Recharge Rolls (e.g. Dragon Breath Recharge 5-6, Web 5-6)
+      if (active.rechargingActions && active.statBlock?.actions?.length) {
+        for (const [actId, isExpended] of Object.entries(active.rechargingActions)) {
+          if (!isExpended) continue;
+          const act = active.statBlock.actions.find((a) => a.id === actId);
+          if (!act?.rechargeMin) continue;
+          const roll = rollDiceExpression('1d6');
+          const ok = roll.total >= act.rechargeMin;
+          if (ok) {
+            active.rechargingActions[actId] = false;
+          }
+          appendLog(io, room, {
+            id: `rech-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: active.isHidden ? 'dm' : 'public',
+            senderName: '怪物充能检定',
+            senderRole: 'DM',
+            content: ok
+              ? `⚡【${active.name}】的【${act.name}】充能掷出 ${roll.total}（需 ${act.rechargeMin}+）→ 充能完成，本回合可用！`
+              : `⏳【${active.name}】的【${act.name}】充能掷出 ${roll.total}（需 ${act.rechargeMin}+）→ 尚未充能。`,
+          });
+        }
+      }
+
+      // 5e Start-of-Turn Automatic Regeneration (e.g. Troll +10 HP, Vampire Spawn +10 HP)
+      if (active.statBlock?.regeneration && (active.hp ?? 0) > 0) {
+        const regen = active.statBlock.regeneration;
+        if (active.regenSuppressed) {
+          active.regenSuppressed = false;
+          appendLog(io, room, {
+            id: `regen-sup-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: active.isHidden ? 'dm' : 'public',
+            senderName: '怪物特性自动结算',
+            senderRole: 'DM',
+            content: `🔥【${active.name}】因上轮受到克制伤害（${regen.suppressedBy.join('/')}），本回合【再生】被抑制！`,
+          });
+        } else {
+          const curHp = active.hp ?? 0;
+          const maxHp = active.maxHp ?? curHp;
+          if (curHp < maxHp) {
+            const healed = Math.min(regen.amount, maxHp - curHp);
+            active.hp = curHp + healed;
+            active.healthTier = computeHealthTier(active.hp, maxHp);
+            appendLog(io, room, {
+              id: `regen-${Date.now()}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: active.isHidden ? 'dm' : 'public',
+              senderName: '怪物特性自动结算',
+              senderRole: 'DM',
+              content: `💚【${active.name}】伤口迅速愈合，触发【再生】恢复 ${healed} 点生命值！`,
+            });
+          }
+        }
+      }
+
       if (!active.isHidden) {
         const condHint =
           active.conditions.length > 0
@@ -902,4 +977,236 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       content: '🏁 战斗已结束！现在恢复自由探索模式。',
     });
   });
+
+  // DM Atomic Batch Spawn from 5e Bestiary: places token(s) on Battle Map AND optionally adds to Initiative with full 5e statBlock!
+  socket.on(
+    'combat:spawn-from-bestiary',
+    (
+      payload: {
+        name: string;
+        kind: 'Monster' | 'NPC';
+        statBlock?: MonsterStatBlock;
+        count?: number;
+        hp?: number;
+        ac?: number;
+        initBonus?: number;
+        sizeInCells?: number;
+        color?: string;
+        isHidden?: boolean;
+        addToMap?: boolean;
+        addToInitiative?: boolean;
+        rollInitiative?: boolean;
+      },
+      ack?: (res: { ok: boolean; spawnedCount: number }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.name?.trim()) {
+        ack?.({ ok: false, spawnedCount: 0 });
+        return;
+      }
+      const { room } = ctx;
+      const count = Math.max(1, Math.min(6, Math.floor(payload.count || 1)));
+      const baseName = payload.name.trim();
+      const isMonster = payload.kind !== 'NPC';
+      const gridSize = room.battleMap.gridSize || 64;
+      const baseStatBlock = payload.statBlock
+        ? {
+            ...payload.statBlock,
+            hp: payload.hp ?? payload.statBlock.hp,
+            ac: payload.ac ?? payload.statBlock.ac,
+            initBonus: payload.initBonus ?? payload.statBlock.initBonus,
+          }
+        : resolveMonsterStatBlock({
+            id: `custom-${Date.now()}`,
+            name: baseName,
+            hp: payload.hp ?? 15,
+            maxHp: payload.hp ?? 15,
+            ac: payload.ac ?? 13,
+            initBonus: payload.initBonus ?? 1,
+          });
+      const sizeInCells = inferMonsterSizeInCells(
+        baseStatBlock.sizeAndType,
+        payload.sizeInCells ?? baseStatBlock.sizeInCells
+      );
+      const tokenColor = payload.color || (isMonster ? '#b91c1c' : '#0284c7');
+      const isHidden = Boolean(payload.isHidden);
+
+      const isCellOccupied = (cx: number, cy: number) =>
+        room.battleMap.tokens.some(
+          (t) => Math.abs(t.x - cx) < gridSize * 0.65 && Math.abs(t.y - cy) < gridSize * 0.65
+        );
+
+      const pickSpawnPosition = (idx: number): { x: number; y: number } => {
+        const startCol = 7;
+        const startRow = 4;
+        for (let ring = 0; ring < 36; ring++) {
+          const col = startCol + ((idx + ring) % 9) * Math.max(1, sizeInCells);
+          const row = startRow + Math.floor((idx + ring) / 9) * Math.max(1, sizeInCells);
+          const x = Math.round(Math.min(1480, Math.max(80, col * gridSize + (sizeInCells * gridSize) / 2)));
+          const y = Math.round(Math.min(940, Math.max(80, row * gridSize + (sizeInCells * gridSize) / 2)));
+          if (!isCellOccupied(x, y)) return { x, y };
+        }
+        return {
+          x: Math.round((7 + idx) * gridSize + gridSize / 2),
+          y: Math.round(5 * gridSize + gridSize / 2),
+        };
+      };
+
+      const activeId =
+        room.combat.activeTurnIndex >= 0
+          ? room.combat.combatants[room.combat.activeTurnIndex]?.id
+          : undefined;
+
+      let mapChanged = false;
+      let combatChanged = false;
+
+      for (let i = 0; i < count; i++) {
+        const instanceName = count > 1 ? `${baseName} ${i + 1}` : baseName;
+        const instanceEntityId = `inst-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+        const instanceStatBlock: MonsterStatBlock = {
+          ...baseStatBlock,
+          name: instanceName,
+        };
+
+        if (payload.addToMap !== false) {
+          const pos = pickSpawnPosition(i);
+          const token: MapToken = {
+            id: `tok-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            name: instanceName,
+            kind: isMonster ? 'Monster' : 'NPC',
+            entityId: instanceEntityId,
+            monsterPresetId: payload.statBlock?.id,
+            x: pos.x,
+            y: pos.y,
+            sizeInCells,
+            color: tokenColor,
+            isHidden,
+            label: count > 1 ? `${baseName.slice(0, 1)}${i + 1}` : baseName.slice(0, 2),
+          };
+          room.battleMap.tokens.push(token);
+          mapChanged = true;
+        }
+
+        if (payload.addToInitiative !== false) {
+          const initBonus = instanceStatBlock.initBonus;
+          let initiative: number | null = null;
+          if (payload.rollInitiative !== false) {
+            const roll = rollDiceExpression(`1d20${initBonus >= 0 ? `+${initBonus}` : initBonus}`);
+            initiative = roll.total;
+            appendLog(io, room, {
+              id: `init-sp-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: Date.now(),
+              kind: 'roll',
+              visibility: isMonster && isHidden ? 'dm' : 'public',
+              senderName: instanceName,
+              senderRole: 'DM',
+              title: '先攻检定',
+              roll,
+            });
+          }
+
+          const hp = instanceStatBlock.hp;
+          const combatant: Combatant = {
+            id: `cmb-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            name: instanceName,
+            type: isMonster ? 'monster' : 'npc',
+            entityId: instanceEntityId,
+            initiative,
+            initBonus,
+            hp,
+            maxHp: hp,
+            tempHp: 0,
+            ac: instanceStatBlock.ac,
+            tempAcBonus: 0,
+            hasEvasion: Boolean(instanceStatBlock.hasEvasion),
+            meleeReachFt: inferMonsterMeleeReachFt(instanceStatBlock.actions),
+            resistances: instanceStatBlock.resistances,
+            immunities: instanceStatBlock.immunities,
+            vulnerabilities: instanceStatBlock.vulnerabilities,
+            damageAbsorption: instanceStatBlock.damageAbsorption,
+            conditionImmunities: instanceStatBlock.conditionImmunities,
+            magicResistance: instanceStatBlock.magicResistance,
+            legendaryResistances: instanceStatBlock.legendaryResistancesMax
+              ? {
+                  current: instanceStatBlock.legendaryResistancesMax,
+                  max: instanceStatBlock.legendaryResistancesMax,
+                }
+              : undefined,
+            healthTier: computeHealthTier(hp, hp),
+            conditions: [],
+            isHidden,
+            turnEconomy: createDefaultTurnEconomy(instanceStatBlock.speed || 30),
+            statBlock: instanceStatBlock,
+            rechargingActions: {},
+            monsterSpellSlots: initMonsterSpellSlots(instanceStatBlock),
+            regenSuppressed: false,
+          };
+          room.combat.combatants.push(combatant);
+          combatChanged = true;
+        }
+      }
+
+      if (mapChanged) broadcastMap(io, room);
+      if (combatChanged) {
+        if (payload.rollInitiative !== false) {
+          room.combat.activeTurnIndex = sortCombatantsDesc(room.combat.combatants, activeId);
+        }
+        broadcastCombat(io, room);
+      }
+
+      ack?.({ ok: true, spawnedCount: count });
+    }
+  );
+
+  // DM Monster Recharge Action Expend (marks action expended until start-of-turn d6 recharge roll succeeds)
+  socket.on(
+    'combat:monster-use-recharge',
+    (payload: { combatantId: string; actionId: string; expended?: boolean }) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.combatantId || !payload?.actionId) return;
+      const { room } = ctx;
+      const c = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!c) return;
+      if (!c.rechargingActions) c.rechargingActions = {};
+      c.rechargingActions[payload.actionId] = payload.expended !== false;
+      broadcastCombat(io, room);
+    }
+  );
+
+  // DM Monster Spell Slot Spend / Restore
+  socket.on(
+    'combat:monster-spend-slot',
+    (
+      payload: { combatantId: string; level: number; delta?: number },
+      ack?: (res: { ok: boolean; remaining?: number; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.combatantId || !payload?.level) {
+        ack?.({ ok: false, error: '参数无效' });
+        return;
+      }
+      const { room } = ctx;
+      const c = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!c) {
+        ack?.({ ok: false, error: '未找到怪物' });
+        return;
+      }
+      if (!c.monsterSpellSlots) {
+        c.monsterSpellSlots = initMonsterSpellSlots(c.statBlock) || {};
+      }
+      const slot = c.monsterSpellSlots[payload.level];
+      if (!slot) {
+        ack?.({ ok: false, error: `该怪物没有 ${payload.level} 环法术位` });
+        return;
+      }
+      const delta = payload.delta ?? 1; // +1 means spend 1 slot, -1 means restore 1 slot
+      if (delta > 0 && slot.used + delta > slot.max) {
+        ack?.({ ok: false, remaining: 0, error: `${payload.level} 环法术位已耗尽！` });
+        return;
+      }
+      slot.used = Math.max(0, Math.min(slot.max, slot.used + delta));
+      broadcastCombat(io, room);
+      ack?.({ ok: true, remaining: slot.max - slot.used });
+    }
+  );
 }

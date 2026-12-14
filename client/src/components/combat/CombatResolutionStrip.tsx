@@ -474,8 +474,16 @@ export const PendingActionStrip: React.FC = () => {
     const saveAbility = pendingHitAttack.riderSaveAbility || pendingHitAttack.saveAbility;
     const saveDc = pendingHitAttack.riderSaveDc || pendingHitAttack.saveDc;
     const failCond = pendingHitAttack.riderFailCondition || pendingHitAttack.applyConditionOnFail;
+    const hasBatchFollowupSave = Boolean(
+      saveAbility &&
+        saveDc &&
+        pendingHitAttack.targetId &&
+        (pendingHitAttack.extraSaveDamageExpr ||
+          pendingHitAttack.forcedMoveFt ||
+          pendingHitAttack.reduceMaxHpOnFail)
+    );
 
-    await rollDice({
+    const primaryRollEntry = await rollDice({
       expression: finalExpr,
       label: `${pendingHitAttack.attackName}${
         pendingHitAttack.riderLabel ? ` + ${pendingHitAttack.riderLabel}` : ''
@@ -488,11 +496,70 @@ export const PendingActionStrip: React.FC = () => {
         targetCombatantId: pendingHitAttack.targetId,
         applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
         damageType: pendingHitAttack.damageType,
-        saveAbility,
-        saveDc,
-        applyConditionOnFail: failCond,
+        lifestealActorId:
+          pendingHitAttack.lifesteal === 'all' ? pendingHitAttack.actorId : undefined,
+        saveAbility: hasBatchFollowupSave ? undefined : saveAbility,
+        saveDc: hasBatchFollowupSave ? undefined : saveDc,
+        applyConditionOnFail: hasBatchFollowupSave ? undefined : failCond,
       },
     });
+
+    // Dual-Type Compound Damage (e.g. Dragon Bite +1d6 Fire, Mimic +1d8 Acid, Balor +3d8 Lightning, Vampire +2d6 Necrotic Lifesteal!)
+    if (pendingHitAttack.bonusDamageExpr && pendingHitAttack.bonusDamageType) {
+      const bonusExpr = effectiveCrit
+        ? doubleDamageDiceExpression(pendingHitAttack.bonusDamageExpr)
+        : pendingHitAttack.bonusDamageExpr;
+      await rollDice({
+        expression: bonusExpr,
+        label: `${pendingHitAttack.attackName} · ${effectiveCrit ? '重击' : ''}附加${pendingHitAttack.bonusDamageType}伤害`,
+        advantage: 'normal',
+        senderOverride: pendingHitAttack.actorName,
+        consumeInspiration: false,
+        meta: {
+          isCritDamage: effectiveCrit,
+          targetCombatantId: pendingHitAttack.targetId,
+          applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
+          damageType: pendingHitAttack.bonusDamageType,
+          lifestealActorId:
+            pendingHitAttack.lifesteal === 'bonus' || pendingHitAttack.lifesteal === 'all'
+              ? pendingHitAttack.actorId
+              : undefined,
+        },
+      });
+    }
+
+    // Auto-apply guaranteed on-hit condition (respecting target conditionImmunities via combat:apply-target-effect!)
+    if (pendingHitAttack.autoApplyConditionOnHit && pendingHitAttack.targetId) {
+      socket.emit('combat:apply-target-effect', {
+        targetCombatantId: pendingHitAttack.targetId,
+        kind: 'condition',
+        sourceName: pendingHitAttack.actorName,
+        effectName: pendingHitAttack.attackName,
+        condition: pendingHitAttack.autoApplyConditionOnHit,
+      });
+    }
+
+    // Secondary On-Hit Save: Extra Poison Damage (Giant Spider/Assassin) / Pull or Push (Balor Whip) / Reduce Max HP (Wight Life Drain)!
+    if (hasBatchFollowupSave && saveAbility && saveDc && pendingHitAttack.targetId) {
+      socket.emit('combat:initiate-save', {
+        sourceName: pendingHitAttack.actorName,
+        effectName: pendingHitAttack.extraSaveDamageExpr
+          ? `${pendingHitAttack.attackName} · 附加${pendingHitAttack.extraSaveDamageType || '毒素'}豁免`
+          : pendingHitAttack.attackName,
+        targetCombatantIds: [pendingHitAttack.targetId],
+        saveAbility,
+        saveDc,
+        damageExpr: pendingHitAttack.extraSaveDamageExpr,
+        damageType: pendingHitAttack.extraSaveDamageType || (pendingHitAttack.extraSaveDamageExpr ? '毒素' : undefined),
+        saveHalfOnSuccess: pendingHitAttack.saveHalfOnSuccess !== false,
+        applyConditionOnFail: failCond,
+        forcedMoveFt: pendingHitAttack.forcedMoveFt,
+        reduceMaxHpAmount: pendingHitAttack.reduceMaxHpOnFail
+          ? primaryRollEntry?.roll?.total || 0
+          : undefined,
+      });
+      pushToast(`🎲 已触发【${pendingHitAttack.attackName}】附带豁免（DC ${saveDc}）！`, 'gold');
+    }
 
     setCritAttack(pendingHitAttack.attackId, false);
     setPendingHitAttack(null);
@@ -947,7 +1014,15 @@ export const PendingActionStrip: React.FC = () => {
                 {pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
                   ? doubleDamageDiceExpression(pendingHitAttack.damageExpr)
                   : pendingHitAttack.damageExpr}
-                {pendingHitAttack.riderExtraDice ? `+${pendingHitAttack.riderExtraDice}` : ''})
+                {pendingHitAttack.riderExtraDice ? `+${pendingHitAttack.riderExtraDice}` : ''}
+                {pendingHitAttack.bonusDamageExpr
+                  ? ` + ${
+                      pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
+                        ? doubleDamageDiceExpression(pendingHitAttack.bonusDamageExpr)
+                        : pendingHitAttack.bonusDamageExpr
+                    }${pendingHitAttack.bonusDamageType || ''}`
+                  : ''}
+                )
               </button>
             )}
 
@@ -971,26 +1046,64 @@ export const PendingActionStrip: React.FC = () => {
             <span className="font-bold text-purple-100">
               【{activeSaveBatch.effectName}】豁免结果（DC {activeSaveBatch.saveDc}）
             </span>
-            <div className="flex flex-wrap gap-1">
-              {activeSaveBatch.targets.map((t) => (
-                <span
-                  key={t.combatantId}
-                  title={t.autoFailReason}
-                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
-                    t.status === 'pending'
-                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-200 animate-pulse'
-                      : t.status === 'failed'
-                        ? 'border-rose-400/60 bg-crimson-900/60 text-rose-200'
-                        : 'border-emerald-400/50 bg-emerald-950/50 text-emerald-200'
-                  }`}
-                >
-                  {t.status === 'pending'
-                    ? `⏳ ${t.name} 等待豁免…`
-                    : t.status === 'failed'
-                      ? `❌ ${t.name} 失败(${t.rollTotal ?? '自动'})`
-                      : `✅ ${t.name} 通过(${t.rollTotal ?? '-'})`}
-                </span>
-              ))}
+            <div className="flex flex-wrap gap-1.5">
+              {activeSaveBatch.targets.map((t) => {
+                const cmb = combat.combatants.find((c) => c.id === t.combatantId);
+                const canLegendary =
+                  role === 'DM' &&
+                  t.status === 'failed' &&
+                  !activeSaveBatch.resolved &&
+                  Boolean(cmb?.legendaryResistances && cmb.legendaryResistances.current > 0);
+                return (
+                  <span key={t.combatantId} className="inline-flex items-center gap-1">
+                    <span
+                      title={t.autoFailReason}
+                      className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                        t.status === 'pending'
+                          ? 'border-amber-400/50 bg-amber-500/15 text-amber-200 animate-pulse'
+                          : t.status === 'failed'
+                            ? 'border-rose-400/60 bg-crimson-900/60 text-rose-200'
+                            : 'border-emerald-400/50 bg-emerald-950/50 text-emerald-200'
+                      }`}
+                    >
+                      {t.status === 'pending'
+                        ? `⏳ ${t.name} 等待豁免…`
+                        : t.status === 'failed'
+                          ? `❌ ${t.name} 失败(${t.rollTotal ?? '自动'})`
+                          : t.legendaryUsed
+                            ? `👑 ${t.name} 传奇抗性改判通过`
+                            : `✅ ${t.name} 通过(${t.rollTotal ?? '-'})`}
+                      {t.magicResistanceAdv && (
+                        <span className="ml-1 text-[9px] text-sky-300">[魔抗优]</span>
+                      )}
+                    </span>
+                    {canLegendary && cmb?.legendaryResistances && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          socket.emit(
+                            'combat:use-legendary-resistance',
+                            { batchId: activeSaveBatch.id, combatantId: t.combatantId },
+                            (res: { ok: boolean; error?: string; remaining?: number }) => {
+                              if (res?.ok) {
+                                pushToast(
+                                  `👑 【${t.name}】消耗传奇抗性改判通过（剩余 ${res.remaining} 次）！`,
+                                  'gold'
+                                );
+                              } else if (res?.error) {
+                                pushToast(res.error, 'error');
+                              }
+                            }
+                          )
+                        }
+                        className="rounded-md border border-gold-400 bg-gold-500/25 px-1.5 py-0.5 text-[10px] font-extrabold text-gold-200 hover:bg-gold-500/40"
+                      >
+                        👑 传奇抗性 ({cmb.legendaryResistances.current}/{cmb.legendaryResistances.max}) 改判通过
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
             </div>
           </div>
 

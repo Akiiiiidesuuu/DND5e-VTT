@@ -60,12 +60,14 @@ export interface LogEntry {
     applyConditionOnFail?: string;
     saveBatchId?: string;
     pendingDamage?: number;
-    damageModifierTag?: 'resistant' | 'immune' | 'vulnerable';
+    damageModifierTag?: 'resistant' | 'immune' | 'vulnerable' | 'absorb';
     rangeNote?: string;
     conditionAdvNote?: string;
     critThreshold?: number;
     reliableMinRoll?: number;
     pushDistanceFt?: number;
+    lifestealActorId?: string;
+    reduceMaxHp?: boolean;
     undoToken?: string;
     undone?: boolean;
   };

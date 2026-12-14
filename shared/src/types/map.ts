@@ -4,6 +4,8 @@ export interface MapToken {
   kind: 'PC' | 'NPC' | 'Monster';
   ownerClientId?: string;
   entityId?: string;
+  /** Optional SRD monster/NPC preset ID so DM right-click "Join Initiative" loads real 5e stats */
+  monsterPresetId?: string;
   x: number;
   y: number;
   sizeInCells: number;

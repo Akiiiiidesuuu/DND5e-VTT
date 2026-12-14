@@ -48,11 +48,21 @@ export interface Combatant {
   resistances?: string[];
   immunities?: string[];
   vulnerabilities?: string[];
+  damageAbsorption?: string[];
+  conditionImmunities?: string[];
+  magicResistance?: boolean;
+  legendaryResistances?: { current: number; max: number };
   healthTier: HealthTier;
   conditions: ConditionTag[];
   isHidden?: boolean;
   turnEconomy?: TurnEconomy;
   statBlock?: MonsterStatBlock;
+  /** Action IDs currently expended and waiting for a start-of-turn 1d6 recharge roll */
+  rechargingActions?: Record<string, boolean>;
+  /** Live spell slot usage for spellcasting monsters/NPCs keyed by level (1..9) */
+  monsterSpellSlots?: Record<number, { max: number; used: number }>;
+  /** True when combatant took regeneration-suppressing damage (e.g. fire/acid for Troll) since last turn */
+  regenSuppressed?: boolean;
 }
 
 export interface OpportunityAttackWindow {
