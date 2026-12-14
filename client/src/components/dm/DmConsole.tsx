@@ -72,6 +72,7 @@ function normalizeModuleJson(raw: unknown): ModulePackage {
           actions: e.actions || '',
           personality: e.personality || '',
           avatar: e.avatar || '',
+          ...(e.statBlock ? { statBlock: e.statBlock } : {}),
         }))
       : [],
   };
