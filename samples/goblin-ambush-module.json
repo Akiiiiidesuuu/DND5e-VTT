@@ -1,0 +1,147 @@
+{
+  "meta": {
+    "title": "翡翠林道伏击战（标准模组 JSON 示例）",
+    "summary": "受雇护送补给马车前往灰石镇的冒险小队，在薄雾弥漫的翡翠林道上遭遇两匹倒毙的战马与隐藏在灌木丛中的哥布林伏兵。",
+    "levelRange": "1-2 级",
+    "dmNotes": "本文件符合标准模组 JSON 协议，可直接拖入或导入 DM 控制台测试。若 maps[].imageUrl 或 entities[].avatar 留空，界面会自动提供现场拖入本地图片的快捷槽位。"
+  },
+  "scenes": [
+    {
+      "id": "scene-1-tavern-road",
+      "chapter": "第一章 · 启程",
+      "title": "薄雾林道与倒毙骏马",
+      "status": "active",
+      "readAloud": "清晨的薄雾尚未散去，你们驾驶着装满矿工工具与麦酒的补给马车，沿着蜿蜒的翡翠林道向东前行。前方五十尺的泥土路中央，横躺着两匹身中黑羽箭的栗色骏马，四周的灌木丛静得反常。",
+      "dmSecrets": "察觉 DC 12：注意到灌木丛中的绿皮肤身影。调查 DC 10：黑羽箭为黑牙哥布林制式，路旁留有向北的拖拽痕迹。",
+      "linkedMapId": "map-forest-road",
+      "linkedEntityIds": ["npc-sildar-clue"],
+      "handouts": [
+        {
+          "title": "撕裂的补给清单与血迹徽记",
+          "content": "沾着血渍的羊皮纸单据写着：运往灰石镇·狮盾商行，货主：冈德伦·寻岩者。背面画有弯月与獠牙记号（黑牙哥布林部落）。"
+        }
+      ],
+      "branches": [
+        { "label": "靠近检查马匹 / 触发林道伏击战", "targetSceneId": "scene-2-goblin-ambush" },
+        { "label": "识破埋伏后潜行绕至黑牙洞窟", "targetSceneId": "scene-3-cave-trail" }
+      ]
+    },
+    {
+      "id": "scene-2-goblin-ambush",
+      "chapter": "第一章 · 遭遇战",
+      "title": "哥布林林道伏击",
+      "status": "unvisited",
+      "readAloud": "随着一声尖锐刺耳的哨响，道路两侧茂密的灌木猛然晃动！数支短箭破空而来，几道矮小佝偻、咧着尖牙的绿色身影挥舞着锈弯刀跃出树影！",
+      "dmSecrets": "两只弓手利用附赠动作躲藏远程骚扰，头目尖耳与斥候近战突袭；阵亡过半时最后一只哥布林会向东北逃跑，俘虏后威吓 DC 10 可问出洞窟情报。",
+      "linkedMapId": "map-forest-road",
+      "linkedEntityIds": [
+        "mon-goblin-boss",
+        "mon-goblin-scout-1",
+        "mon-goblin-archer-1",
+        "mon-goblin-archer-2"
+      ],
+      "handouts": [
+        {
+          "title": "头目腰间的铜哨与地图残片",
+          "content": "炭笔画出的溪流路线图，标注着林道北侧五里外一处被藤蔓遮掩的岩洞入口，并画有两个小叉标记陷阱。"
+        }
+      ],
+      "branches": [
+        { "label": "循血迹追踪至黑牙洞窟入口", "targetSceneId": "scene-3-cave-trail" }
+      ]
+    },
+    {
+      "id": "scene-3-cave-trail",
+      "chapter": "第二章 · 追踪",
+      "title": "黑牙洞窟入口与溪流哨岗",
+      "status": "unvisited",
+      "readAloud": "一条清澈浅溪从高耸的岩壁洞口汩汩流出。洞口被常春藤半遮半掩，东侧荆棘丛后隐约传来两只哥布林哨兵掷骨骰的咕哝声。",
+      "dmSecrets": "距洞口 30 尺有套索陷阱（察觉 DC 12，巧手 DC 10 拆除；敏捷豁免 DC 11）。洞内关押着护卫席尔达。",
+      "linkedMapId": "map-cave-entrance",
+      "linkedEntityIds": ["mon-goblin-scout-1", "mon-goblin-archer-1"],
+      "handouts": [],
+      "branches": []
+    }
+  ],
+  "maps": [
+    {
+      "id": "map-forest-road",
+      "name": "翡翠林道 · 伏击路段（可现场拖入本地底图）",
+      "imageUrl": "",
+      "gridSize": 64,
+      "presetTokens": [
+        { "entityId": "mon-goblin-boss", "label": "尖耳", "x": 10, "y": 9, "sizeInCells": 1, "isHidden": true },
+        { "entityId": "mon-goblin-scout-1", "label": "斥候", "x": 7, "y": 9, "sizeInCells": 1, "isHidden": true },
+        { "entityId": "mon-goblin-archer-1", "label": "弓1", "x": 8, "y": 3, "sizeInCells": 1, "isHidden": true },
+        { "entityId": "mon-goblin-archer-2", "label": "弓2", "x": 13, "y": 3, "sizeInCells": 1, "isHidden": true }
+      ]
+    },
+    {
+      "id": "map-cave-entrance",
+      "name": "黑牙洞窟入口（可现场拖入本地底图）",
+      "imageUrl": "",
+      "gridSize": 64,
+      "presetTokens": [
+        { "entityId": "mon-goblin-scout-1", "label": "哨1", "x": 14, "y": 8, "sizeInCells": 1, "isHidden": true },
+        { "entityId": "mon-goblin-archer-1", "label": "哨2", "x": 15, "y": 9, "sizeInCells": 1, "isHidden": true }
+      ]
+    }
+  ],
+  "entities": [
+    {
+      "id": "mon-goblin-boss",
+      "name": "哥布林头目「尖耳」",
+      "role": "Monster",
+      "hp": 15,
+      "ac": 16,
+      "initBonus": 2,
+      "actions": "弯刀：+4 命中，1d6+2 挥砍；短弓：+4 命中，1d6+2 穿刺；反应「借刀挡箭」。",
+      "personality": "狡诈贪生，爱站在树后发号施令。",
+      "avatar": ""
+    },
+    {
+      "id": "mon-goblin-scout-1",
+      "name": "哥布林伏击斥候",
+      "role": "Monster",
+      "hp": 7,
+      "ac": 15,
+      "initBonus": 2,
+      "actions": "弯刀：+4 命中，1d6+2 挥砍；附赠动作敏捷逃脱。",
+      "personality": "狂躁好战，陷入劣势便逃跑。",
+      "avatar": ""
+    },
+    {
+      "id": "mon-goblin-archer-1",
+      "name": "哥布林灌木弓手 A",
+      "role": "Monster",
+      "hp": 7,
+      "ac": 14,
+      "initBonus": 2,
+      "actions": "短弓：+4 命中，1d6+2 穿刺；附赠动作躲藏。",
+      "personality": "专挑看起来没穿重甲的施法者放冷箭。",
+      "avatar": ""
+    },
+    {
+      "id": "mon-goblin-archer-2",
+      "name": "哥布林灌木弓手 B",
+      "role": "Monster",
+      "hp": 7,
+      "ac": 14,
+      "initBonus": 2,
+      "actions": "短弓：+4 命中，1d6+2 穿刺；附赠动作躲藏。",
+      "personality": "眼神不佳但箭袋装满松脂箭。",
+      "avatar": ""
+    },
+    {
+      "id": "npc-sildar-clue",
+      "name": "失踪的商队护卫（线索）",
+      "role": "NPC",
+      "hp": 27,
+      "ac": 16,
+      "initBonus": 1,
+      "actions": "长剑：+3 命中，1d8+1 挥砍。",
+      "personality": "正直沉稳的退役骑兵。",
+      "avatar": ""
+    }
+  ]
+}

@@ -1,0 +1,145 @@
+import React, { useState } from 'react';
+import { EyeOff, Send } from 'lucide-react';
+import { getSocket } from '../../stores/socket';
+import { useVttStore } from '../../stores/useVttStore';
+
+const QUICK_DICE = [4, 6, 8, 10, 12, 20, 100] as const;
+
+export const DiceComposer: React.FC = () => {
+  const { role, defaultAdvantage, setDefaultAdvantage, rollDice } = useVttStore();
+  const [input, setInput] = useState('');
+  const [modifier, setModifier] = useState(0);
+  const [secretMode, setSecretMode] = useState(false);
+
+  const handleQuickDie = (sides: number) => {
+    const expr =
+      modifier === 0
+        ? `1d${sides}`
+        : `1d${sides}${modifier > 0 ? `+${modifier}` : modifier}`;
+    rollDice({
+      expression: expr,
+      label: `快捷 d${sides}`,
+      advantage: sides === 20 ? defaultAdvantage : 'normal',
+      isSecret: role === 'DM' && secretMode,
+    });
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text) return;
+    getSocket().emit('chat:send', {
+      text,
+      defaultAdvantage,
+    });
+    setInput('');
+  };
+
+  return (
+    <div className="border-t border-gold-600/25 bg-obsidian-900/95 p-3 space-y-2.5">
+      {/* Advantage / Disadvantage / Modifier / DM Secret Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+        <div className="inline-flex rounded-lg border border-obsidian-700 bg-obsidian-950 p-0.5">
+          <button
+            type="button"
+            onClick={() =>
+              setDefaultAdvantage(defaultAdvantage === 'advantage' ? 'normal' : 'advantage')
+            }
+            className={`rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+              defaultAdvantage === 'advantage'
+                ? 'bg-emerald-500/25 text-emerald-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            优势
+          </button>
+          <button
+            type="button"
+            onClick={() => setDefaultAdvantage('normal')}
+            className={`rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+              defaultAdvantage === 'normal'
+                ? 'bg-obsidian-700 text-slate-100'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            正常
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setDefaultAdvantage(defaultAdvantage === 'disadvantage' ? 'normal' : 'disadvantage')
+            }
+            className={`rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+              defaultAdvantage === 'disadvantage'
+                ? 'bg-rose-500/25 text-rose-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            劣势
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <label className="text-[11px] text-slate-400">加值</label>
+          <input
+            type="number"
+            value={modifier}
+            onChange={(e) => setModifier(parseInt(e.target.value || '0', 10) || 0)}
+            className="w-12 rounded-md border border-obsidian-700 bg-obsidian-950 px-1.5 py-0.5 text-center font-mono text-xs text-gold-300 focus:border-gold-500 focus:outline-none"
+          />
+          {role === 'DM' && (
+            <button
+              type="button"
+              onClick={() => setSecretMode(!secretMode)}
+              title="开启后快捷骰仅 DM 可见"
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                secretMode
+                  ? 'border-purple-400 bg-purple-500/25 text-purple-200'
+                  : 'border-obsidian-700 bg-obsidian-950 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <EyeOff className="h-3 w-3" />
+              暗骰
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Quick Dice Buttons */}
+      <div className="grid grid-cols-7 gap-1">
+        {QUICK_DICE.map((sides) => (
+          <button
+            key={sides}
+            type="button"
+            onClick={() => handleQuickDie(sides)}
+            className={`rounded-lg border py-1.5 font-mono text-xs font-bold transition ${
+              sides === 20
+                ? 'border-gold-500/60 bg-gold-500/15 text-gold-300 hover:bg-gold-500/30'
+                : 'border-obsidian-700 bg-obsidian-850 text-slate-200 hover:border-gold-500/40 hover:text-gold-300'
+            }`}
+          >
+            d{sides}
+          </button>
+        ))}
+      </div>
+
+      {/* Slash Command / Chat Input */}
+      <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
+        <input
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder={role === 'DM' ? '/r 2d6+3 挥砍 或 /gm 1d20 暗骰' : '/r 2d6+3 挥砍伤害 或聊天...'}
+          className="flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-gold-500 focus:outline-none"
+        />
+        <button
+          type="submit"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gold-500 text-obsidian-950 transition hover:bg-gold-400"
+          title="发送"
+        >
+          <Send className="h-4 w-4" />
+        </button>
+      </form>
+    </div>
+  );
+};

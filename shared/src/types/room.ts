@@ -1,0 +1,80 @@
+import type { BattleMapState } from './map.js';
+import type { CombatState } from './combat.js';
+import type { LogEntry } from './dice.js';
+import type { ModulePackage } from './module.js';
+
+export type MemberRole = 'DM' | 'PL';
+
+export interface CharacterSummary {
+  name: string;
+  className: string;
+  level: number;
+  hp: number;
+  maxHp: number;
+  tempHp: number;
+  ac: number;
+  initBonus: number;
+  concentrating?: boolean;
+}
+
+export interface RoomMember {
+  clientId: string;
+  socketId: string;
+  nickname: string;
+  role: MemberRole;
+  online: boolean;
+  characterSummary?: CharacterSummary;
+}
+
+export interface PublishedHandout {
+  id: string;
+  title: string;
+  content: string;
+  imageUrl?: string;
+  pushedAt: number;
+}
+
+export interface ServerRoomState {
+  roomCode: string;
+  createdAt: number;
+  members: Record<string, RoomMember>;
+  battleMap: BattleMapState;
+  combat: CombatState;
+  logs: LogEntry[];
+  publishedHandouts: PublishedHandout[];
+  // Protected DM-only data
+  module: ModulePackage | null;
+  activeSceneId: string | null;
+}
+
+export interface ClientRoomState {
+  roomCode: string;
+  createdAt: number;
+  members: RoomMember[];
+  battleMap: BattleMapState;
+  combat: CombatState;
+  logs: LogEntry[];
+  publishedHandouts: PublishedHandout[];
+  // Present ONLY for DM clients; undefined for PL clients
+  module?: ModulePackage | null;
+  activeSceneId?: string | null;
+}
+
+export interface RoomSnapshotExport {
+  version: 1;
+  exportedAt: number;
+  battleMap: BattleMapState;
+  combat: CombatState;
+  logs: LogEntry[];
+  publishedHandouts: PublishedHandout[];
+  module: ModulePackage | null;
+  activeSceneId: string | null;
+}
+
+export interface ConcentrationPromptPayload {
+  targetClientId?: string;
+  combatantId?: string;
+  characterName: string;
+  damage: number;
+  dc: number;
+}
