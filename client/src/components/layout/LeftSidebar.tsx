@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import {
   Check,
   Copy,
+  Crosshair,
   Crown,
   Download,
   Link2,
@@ -22,6 +23,9 @@ export const LeftSidebar: React.FC = () => {
     roomCode,
     role,
     members,
+    combat,
+    selectedTargetIds,
+    toggleSelectedTarget,
     publishedHandouts,
     setHandoutHistoryOpen,
     leaveRoom,
@@ -32,12 +36,25 @@ export const LeftSidebar: React.FC = () => {
 
   const copyText = async (text: string, key: 'code' | 'url') => {
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        // Fallback for LAN HTTP (e.g., http://192.168.x.x:3001)
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('fallback copy failed');
+      }
       setCopiedKey(key);
       pushToast(key === 'code' ? '房间号已复制' : '邀请链接已复制，发给朋友即可一键加入！', 'gold');
       setTimeout(() => setCopiedKey(null), 1800);
     } catch {
-      pushToast('复制失败，请手动选中复制', 'error');
+      pushToast('复制失败，请直接复制浏览器地址栏链接', 'error');
     }
   };
 
@@ -140,7 +157,7 @@ export const LeftSidebar: React.FC = () => {
                 title="导出当前整房状态 JSON"
                 className="inline-flex items-center gap-1 rounded-md border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:border-gold-500/40 hover:text-gold-300"
               >
-                <Download className="h-3 w-3" />
+                <Upload className="h-3 w-3" />
                 存房
               </button>
               <button
@@ -149,7 +166,7 @@ export const LeftSidebar: React.FC = () => {
                 title="导入整房状态 JSON"
                 className="inline-flex items-center gap-1 rounded-md border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:border-gold-500/40 hover:text-gold-300"
               >
-                <Upload className="h-3 w-3" />
+                <Download className="h-3 w-3" />
                 读房
               </button>
               <input
@@ -176,39 +193,95 @@ export const LeftSidebar: React.FC = () => {
           </span>
         </div>
         <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
-          {members.map((m) => (
-            <div
-              key={m.clientId}
-              className="flex items-center justify-between rounded-lg bg-obsidian-950/70 px-2 py-1 text-xs"
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span
-                  className={`h-2 w-2 shrink-0 rounded-full ${
-                    m.online ? 'bg-emerald-400' : 'bg-slate-600'
-                  }`}
-                />
-                {m.role === 'DM' ? (
-                  <Crown className="h-3.5 w-3.5 shrink-0 text-gold-400" />
-                ) : (
-                  <Shield className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                )}
-                <span className="truncate font-medium text-slate-200">{m.nickname}</span>
+          {members.map((m) => {
+            const pcCombatant =
+              m.role === 'PL'
+                ? combat.combatants.find((c) => c.type === 'pc' && c.ownerClientId === m.clientId)
+                : undefined;
+            const isTargeted = Boolean(pcCombatant && selectedTargetIds.includes(pcCombatant.id));
+            return (
+              <div
+                key={m.clientId}
+                className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-xs ${
+                  isTargeted
+                    ? 'bg-crimson-900/45 ring-1 ring-rose-400/70'
+                    : 'bg-obsidian-950/70'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      m.online ? 'bg-emerald-400' : 'bg-slate-600'
+                    }`}
+                  />
+                  {m.role === 'DM' ? (
+                    <Crown className="h-3.5 w-3.5 shrink-0 text-gold-400" />
+                  ) : (
+                    <Shield className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  )}
+                  <span className="truncate font-medium text-slate-200">
+                    {m.characterSummary?.name || m.nickname}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {m.role === 'DM' ? (
+                    <span className="rounded bg-gold-500/20 px-1.5 py-0.5 text-[10px] font-bold text-gold-300">
+                      DM
+                    </span>
+                  ) : (
+                    <>
+                      {m.characterSummary ? (
+                        <span className="font-mono text-[10px] text-slate-400">
+                          HP {m.characterSummary.hp}/{m.characterSummary.maxHp} · AC{' '}
+                          {m.characterSummary.ac + (m.characterSummary.tempAcBonus || 0)}
+                        </span>
+                      ) : (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                          PL
+                        </span>
+                      )}
+                      {role === 'DM' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (pcCombatant) {
+                              toggleSelectedTarget(pcCombatant.id, e.shiftKey);
+                            } else {
+                              getSocket().emit(
+                                'combat:add-all-online-pcs',
+                                { clientId: m.clientId },
+                                (res: { ok: boolean; combatantId?: string }) => {
+                                  if (res?.ok && res.combatantId) {
+                                    toggleSelectedTarget(res.combatantId, e.shiftKey);
+                                    pushToast(
+                                      `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
+                                      'gold'
+                                    );
+                                  }
+                                }
+                              );
+                            }
+                          }}
+                          title={
+                            pcCombatant
+                              ? '点击锁定此 PL 为目标（Shift+点击可多选 AoE）'
+                              : '一键将该 PL 拉入先攻并锁定为目标'
+                          }
+                          className={`rounded p-1 transition ${
+                            isTargeted
+                              ? 'bg-crimson-600 text-white'
+                              : 'text-slate-400 hover:bg-obsidian-800 hover:text-rose-300'
+                          }`}
+                        >
+                          <Crosshair className="h-3 w-3" />
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
-              {m.role === 'DM' ? (
-                <span className="rounded bg-gold-500/20 px-1.5 py-0.5 text-[10px] font-bold text-gold-300">
-                  DM
-                </span>
-              ) : m.characterSummary ? (
-                <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                  HP {m.characterSummary.hp}/{m.characterSummary.maxHp} · AC {m.characterSummary.ac}
-                </span>
-              ) : (
-                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
-                  PL
-                </span>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

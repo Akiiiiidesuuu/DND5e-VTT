@@ -1,3 +1,5 @@
+import type { MonsterStatBlock } from './monster.js';
+
 export type SceneStatus = 'unvisited' | 'active' | 'completed';
 
 export interface ModuleMeta {
@@ -58,6 +60,7 @@ export interface ModuleEntity {
   actions: string;
   personality: string;
   avatar?: string;
+  statBlock?: MonsterStatBlock;
 }
 
 export interface ModulePackage {

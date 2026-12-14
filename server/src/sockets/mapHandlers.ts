@@ -1,7 +1,16 @@
 import type { Server, Socket } from 'socket.io';
-import type { BattleMapState, MapToken } from '@dnd-vtt/shared';
+import {
+  calcTokenMoveCostFt,
+  createDefaultTurnEconomy,
+  findCombatantForToken,
+  findOpportunityAttackThreateners,
+  type BattleMapState,
+  type MapToken,
+} from '@dnd-vtt/shared';
 import {
   allChannel,
+  appendLog,
+  broadcastCombat,
   broadcastMap,
   dmChannel,
   getAuthorizedRoom,
@@ -61,7 +70,15 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
     }
   });
 
-  socket.on('token:move', (payload: { tokenId: string; x: number; y: number }) => {
+  socket.on(
+    'token:move',
+    (payload: {
+      tokenId: string;
+      x: number;
+      y: number;
+      dmRuleMode?: boolean;
+      dmFreeMode?: boolean;
+    }) => {
     const ctx = getAuthorizedRoom(socket);
     if (!ctx || !payload?.tokenId) return;
     const { room, session } = ctx;
@@ -69,16 +86,209 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
     const token = room.battleMap.tokens.find((t) => t.id === payload.tokenId);
     if (!token) return;
 
-    // PL may only move their own PC tokens (or unowned PC tokens)
+    const targetX = Math.round(payload.x);
+    const targetY = Math.round(payload.y);
+    const prevX = token.x;
+    const prevY = token.y;
+
+    // PL may only move their own PC tokens, and during active combat ONLY on their own turn within movementRemaining!
     if (session.role !== 'DM') {
       if (token.kind !== 'PC' || (token.ownerClientId && token.ownerClientId !== session.clientId)) {
+        socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
         return;
       }
       if (token.isHidden) return;
+
+      const combatActive =
+        room.combat.combatants.length > 0 && room.combat.activeTurnIndex >= 0;
+      if (combatActive) {
+        const active = room.combat.combatants[room.combat.activeTurnIndex];
+        const movedCmb = findCombatantForToken(token, room.combat.combatants);
+        const isMyTurn =
+          Boolean(active) &&
+          (active.ownerClientId === session.clientId || (movedCmb && movedCmb.id === active.id));
+
+        if (!isMyTurn) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', {
+            message: `当前是【${active?.name || '他人'}】的回合，仅可在自己的回合移动棋子`,
+          });
+          return;
+        }
+
+        const moveEval = calcTokenMoveCostFt(
+          prevX,
+          prevY,
+          targetX,
+          targetY,
+          room.battleMap.gridSize,
+          active.conditions
+        );
+
+        if (moveEval.immobilizedReason) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', { message: `无法移动：${moveEval.immobilizedReason}` });
+          return;
+        }
+
+        if (!active.turnEconomy) {
+          active.turnEconomy = createDefaultTurnEconomy(30);
+        }
+
+        if (moveEval.costFt > active.turnEconomy.movementRemaining) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', {
+            message: `移动消耗 ${moveEval.costFt} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}，超出剩余移动力（${active.turnEconomy.movementRemaining} 尺）`,
+          });
+          return;
+        }
+
+        if (moveEval.costFt > 0) {
+          active.turnEconomy.movementRemaining = Math.max(
+            0,
+            active.turnEconomy.movementRemaining - moveEval.costFt
+          );
+          broadcastCombat(io, room);
+
+          // Check Opportunity Attacks if leaving hostile 5ft reach without Disengaging!
+          const threateners = findOpportunityAttackThreateners({
+            mover: active,
+            moverToken: token,
+            fromX: prevX,
+            fromY: prevY,
+            toX: targetX,
+            toY: targetY,
+            battleMap: room.battleMap,
+            combatants: room.combat.combatants,
+          });
+          if (threateners.length > 0) {
+            const names = threateners.map((t) => `【${t.name}】`).join('、');
+            const oaWindow = {
+              id: `oa-mon-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              moverCombatantId: active.id,
+              moverName: active.name,
+              eligibleCombatantIds: threateners.map((t) => t.id),
+              createdAt: Date.now(),
+            };
+            io.to(dmChannel(room.roomCode)).emit('combat:oa-window', { window: oaWindow });
+            appendLog(io, room, {
+              id: `oa-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: 'public',
+              senderName: '借机攻击提醒',
+              senderRole: 'DM',
+              content: `⚔️【${active.name}】未撤离便离开了 ${names} 的近战触及范围，对方可消耗本轮反应发动借机攻击！`,
+            });
+          }
+        }
+      }
+    } else if (!payload.dmFreeMode) {
+      // DM moving a token during active combat:
+      // - If dmRuleMode is true: enforce strict 5e active-monster turn, alive check, movementRemaining deduction & OA!
+      // - If dmRuleMode is omitted/false (legacy): allow free move, still emit OA window for active monster.
+      const combatActive =
+        room.combat.combatants.length > 0 && room.combat.activeTurnIndex >= 0;
+      if (combatActive && (targetX !== prevX || targetY !== prevY)) {
+        const active = room.combat.combatants[room.combat.activeTurnIndex];
+        const movedCmb = findCombatantForToken(token, room.combat.combatants);
+
+        if (payload.dmRuleMode) {
+          if (movedCmb && movedCmb.type === 'monster' && (movedCmb.hp ?? 0) <= 0) {
+            socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+            socket.emit('error:toast', {
+              message: `💀【${movedCmb.name}】已阵亡，规则模式下无法移动（按住 Ctrl 或切至「自由场控」可调整位置）`,
+            });
+            return;
+          }
+          if (movedCmb && active && movedCmb.id !== active.id) {
+            socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+            socket.emit('error:toast', {
+              message: `当前是【${active.name}】的回合（规则模式仅可移动当前行动单位；按住 Ctrl 或切至「自由场控」可自由调整）`,
+            });
+            return;
+          }
+          if (active && movedCmb && movedCmb.id === active.id) {
+            const moveEval = calcTokenMoveCostFt(
+              prevX,
+              prevY,
+              targetX,
+              targetY,
+              room.battleMap.gridSize,
+              active.conditions
+            );
+            if (moveEval.immobilizedReason) {
+              socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+              socket.emit('error:toast', {
+                message: `无法移动：${moveEval.immobilizedReason}（按住 Ctrl 可强制调整）`,
+              });
+              return;
+            }
+            if (!active.turnEconomy) {
+              active.turnEconomy = createDefaultTurnEconomy(active.statBlock?.speed || 30);
+            }
+            if (moveEval.costFt > active.turnEconomy.movementRemaining) {
+              socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+              socket.emit('error:toast', {
+                message: `移动消耗 ${moveEval.costFt} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}，超出【${active.name}】剩余移动力（${active.turnEconomy.movementRemaining} 尺）（按住 Ctrl 可自由调整）`,
+              });
+              return;
+            }
+            if (moveEval.costFt > 0) {
+              active.turnEconomy.movementRemaining = Math.max(
+                0,
+                active.turnEconomy.movementRemaining - moveEval.costFt
+              );
+              broadcastCombat(io, room);
+            }
+          }
+        }
+
+        // Detect PL Opportunity Attack windows when active living Monster moves voluntarily!
+        if (
+          !token.isHidden &&
+          active &&
+          movedCmb &&
+          movedCmb.id === active.id &&
+          active.type === 'monster' &&
+          (active.hp ?? 0) > 0
+        ) {
+          const threateners = findOpportunityAttackThreateners({
+            mover: active,
+            moverToken: token,
+            fromX: prevX,
+            fromY: prevY,
+            toX: targetX,
+            toY: targetY,
+            battleMap: room.battleMap,
+            combatants: room.combat.combatants,
+          });
+          if (threateners.length > 0) {
+            const oaWindow = {
+              id: `oa-win-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              moverCombatantId: active.id,
+              moverName: active.name,
+              eligibleCombatantIds: threateners.map((t) => t.id),
+              createdAt: Date.now(),
+            };
+            io.to(allChannel(room.roomCode)).emit('combat:oa-window', { window: oaWindow });
+            const names = threateners.map((t) => `【${t.name}】`).join('、');
+            appendLog(io, room, {
+              id: `oa-dm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: 'public',
+              senderName: '借机攻击窗口',
+              senderRole: 'DM',
+              content: `⚡【${active.name}】未撤离便离开 ${names} 的近战触及范围，已为 ${names} 开启借机攻击窗口！`,
+            });
+          }
+        }
+      }
     }
 
-    token.x = Math.round(payload.x);
-    token.y = Math.round(payload.y);
+    token.x = targetX;
+    token.y = targetY;
 
     if (token.isHidden) {
       io.to(dmChannel(room.roomCode)).emit('token:moved', {
@@ -155,5 +365,19 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
 
     room.battleMap.tokens.splice(idx, 1);
     io.to(allChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
+  });
+
+  socket.on('map:ping', (payload: { x: number; y: number; color?: string }) => {
+    const ctx = getAuthorizedRoom(socket);
+    if (!ctx || !Number.isFinite(payload?.x) || !Number.isFinite(payload?.y)) return;
+    const { room, session } = ctx;
+    io.to(allChannel(room.roomCode)).emit('map:pinged', {
+      id: `ping-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      x: Math.round(payload.x),
+      y: Math.round(payload.y),
+      senderName: session.nickname,
+      color: payload.color || (session.role === 'DM' ? '#f59e0b' : '#38bdf8'),
+      timestamp: Date.now(),
+    });
   });
 }

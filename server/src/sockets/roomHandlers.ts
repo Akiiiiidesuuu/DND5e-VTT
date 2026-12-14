@@ -3,6 +3,7 @@ import {
   computeConcentrationDc,
   computeHealthTier,
   type CharacterSummary,
+  type ConditionTag,
   type MemberRole,
   type RoomSnapshotExport,
 } from '@dnd-vtt/shared';
@@ -133,19 +134,35 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         c.maxHp = summary.maxHp;
         c.tempHp = summary.tempHp;
         c.ac = summary.ac;
+        if (summary.tempAcBonus !== undefined) c.tempAcBonus = summary.tempAcBonus;
+        if (summary.hasEvasion !== undefined) c.hasEvasion = summary.hasEvasion;
+        if (summary.meleeReachFt !== undefined) c.meleeReachFt = summary.meleeReachFt;
+        if (summary.resistances !== undefined) c.resistances = summary.resistances;
+        if (summary.immunities !== undefined) c.immunities = summary.immunities;
+        if (summary.vulnerabilities !== undefined) c.vulnerabilities = summary.vulnerabilities;
         c.initBonus = summary.initBonus;
+        if (summary.speed && c.turnEconomy) {
+          c.turnEconomy.maxMovement = summary.speed;
+        }
         c.healthTier = computeHealthTier(summary.hp, summary.maxHp);
 
-        if (summary.concentrating && !c.conditions.includes('专注')) {
-          c.conditions.push('专注');
-        } else if (summary.concentrating === false && c.conditions.includes('专注')) {
-          c.conditions = c.conditions.filter((t) => t !== '专注');
+        const condSet = new Set<ConditionTag>(
+          Array.isArray(summary.conditions)
+            ? (summary.conditions as ConditionTag[])
+            : c.conditions
+        );
+        if (summary.concentrating) {
+          condSet.add('专注');
+        } else if (summary.concentrating === false) {
+          condSet.delete('专注');
         }
+        c.conditions = Array.from(condSet);
         combatChanged = true;
 
-        // If PC was concentrating and took HP damage, trigger Concentration Check reminder
+        // If PC was concentrating and took HP damage (and still > 0 HP), trigger Concentration Check reminder
         if (
           oldHp !== undefined &&
+          summary.hp > 0 &&
           summary.hp < oldHp &&
           (summary.concentrating || c.conditions.includes('专注'))
         ) {
@@ -163,7 +180,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
             timestamp: Date.now(),
             kind: 'concentration',
             visibility: 'public',
-            senderName: '5e 规则提醒',
+            senderName: '规则提醒',
             senderRole: 'DM',
             title: `${c.name} 专注检定提醒`,
             content: `${c.name} 在维持专注期间受到 ${damage} 点伤害，需进行体质豁免检定（DC ${dc}）以维持法术专注！`,
@@ -178,6 +195,17 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
     if (combatChanged) {
       broadcastCombat(io, room);
+    }
+
+    // Keep PC Battle Map token name & label in sync when character is renamed
+    if (summary.name) {
+      for (const tok of room.battleMap.tokens) {
+        if (tok.kind === 'PC' && tok.ownerClientId === session.clientId && tok.name !== summary.name) {
+          tok.name = summary.name;
+          tok.label = summary.name.slice(0, 2);
+          io.to(allChannel(room.roomCode)).emit('token:upserted', { token: tok });
+        }
+      }
     }
   });
 

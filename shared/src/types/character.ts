@@ -1,3 +1,5 @@
+import type { ActionCostType } from './monster.js';
+
 export type AbilityKey = 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
 export type ProficiencyLevel = 0 | 1 | 2; // 0: 未熟练, 1: 熟练(+PB), 2: 专精(+2*PB)
 export type HitDieSize = 6 | 8 | 10 | 12;
@@ -35,18 +37,116 @@ export interface ClassResource {
   current: number;
   max: number;
   resetOn: 'short' | 'long';
+  actionCost?: ActionCostType;
+  effectKind?:
+    | 'secondWind'
+    | 'actionSurge'
+    | 'rage'
+    | 'bardicInspiration'
+    | 'channelDivinity'
+    | 'wildShape'
+    | 'layOnHands'
+    | 'ki'
+    | 'sorceryPoints'
+    | 'arcaneRecovery'
+    | 'custom';
+  description?: string;
+}
+
+export type TargetMode5e = 'self' | 'single' | 'multi' | 'aoe';
+export type TargetDisposition5e = 'ally' | 'ally_other' | 'enemy' | 'any' | 'self';
+export type AoeShape5e = 'sphere' | 'cone' | 'cube' | 'aura';
+
+export interface SpellTargetSpec {
+  mode: TargetMode5e;
+  /** Faction constraint: ally (PC/NPC incl. self), ally_other (excl. self), enemy, self, or any */
+  targetDisposition?: TargetDisposition5e;
+  /** For 'multi': max distinct targets (e.g. Bless = 3, Hold Person = 1 + upcast) */
+  maxTargets?: number;
+  /** For 'aoe': geometric shape */
+  aoeShape?: AoeShape5e;
+  /** For 'aoe': radius (sphere/aura), length (cone), or side length (cube) in feet */
+  aoeSizeFt?: number;
+  /** For 'aoe': whether origin is anchored at caster ('self') or any point within range ('point') */
+  aoeOrigin?: 'self' | 'point';
+  /** For multi-beam / multi-dart spells (Scorching Ray, Eldritch Blast, Magic Missile) */
+  strikeCount?: number;
+  /** For 'multi' spells that require targets to be within N ft of each other (e.g. Hold Person 30ft) */
+  interTargetMaxFt?: number;
+}
+
+export interface CharacterSpell {
+  id: string;
+  name: string;
+  level: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9; // 0 = 戏法
+  actionCost: ActionCostType;
+  concentration?: boolean;
+  attackType?: 'spell' | 'save' | 'heal' | 'utility';
+  saveAbility?: AbilityKey;
+  saveHalfOnSuccess?: boolean;
+  applyConditionOnFail?: string;
+  damageExpr?: string;
+  damageType?: string;
+  /** True for spells like Spiritual Weapon that add spellcasting modifier to damage */
+  addSpellModToDamage?: boolean;
+  /** True for mark/buff spells (Hex, Hunter's Mark, Guidance) that should NOT deal immediate damage on cast */
+  isMarkBuff?: boolean;
+  targetSpec?: SpellTargetSpec;
+  range?: string;
+  summary: string;
+}
+
+export type FeatureTriggerMode =
+  | 'on_hit'
+  | 'on_miss'
+  | 'strike_queue'
+  | 'self_buff'
+  | 'target_debuff'
+  | 'aoe_save'
+  | 'utility';
+
+export interface CharacterFeatureAction {
+  id: string;
+  name: string;
+  actionCost: ActionCostType;
+  triggerMode?: FeatureTriggerMode;
+  strikeCount?: number;
+  isUnarmedStrike?: boolean;
+  /** True for Monk Martial Arts / Flurry of Blows: requires taking Attack action this turn first */
+  requiresAttackActionThisTurn?: boolean;
+  /** Target faction constraint */
+  targetDisposition?: TargetDisposition5e;
+  rangeFt?: number;
+  aoeRadiusFt?: number;
+  resourceNameMatch?: string;
+  resourceCost?: number;
+  spellSlotLevel?: SpellLevel;
+  rollExpr?: string; // supports placeholders: LVL, DEX, STR, WIS, CHA, BARD_DIE, SUP_DIE
+  rollLabel?: string;
+  damageType?: string;
+  saveAbility?: AbilityKey;
+  saveDcBasis?: AbilityKey | 'maxStrDex' | 'spell';
+  saveEffect?: string;
+  grantMovement?: boolean;
+  triggerWeaponAttack?: boolean;
+  summary: string;
 }
 
 export interface CharacterAttack {
   id: string;
   name: string;
   attackType: 'melee' | 'ranged' | 'spell';
+  actionCost?: ActionCostType;
   ability: AbilityKey | 'spell';
   proficient: boolean;
   extraAtkBonus: number;
   damageExpr: string; // e.g. "1d8" or "2d6+1"
   addAbilityToDamage: boolean;
   damageType: string; // e.g. "挥砍", "火焰"
+  /** Normal reach/range in feet (5ft melee, 10ft reach, 80ft shortbow, 120ft firebolt, etc.) */
+  rangeFt?: number;
+  /** Long range in feet for ranged weapons (causes Disadvantage beyond normal range) */
+  longRangeFt?: number;
 }
 
 export interface DeathSavesState {
@@ -60,6 +160,7 @@ export interface CharacterSheet {
   name: string;
   race: string;
   className: string;
+  subclass?: string;
   level: number;
   background: string;
   alignment: string;
@@ -74,6 +175,8 @@ export interface CharacterSheet {
     temp: number;
   };
   ac: number;
+  /** Temporary AC bonus (e.g. Shield +5), auto-cleared at start of next turn */
+  tempAcBonus?: number;
   speed: number;
   initBonusOverride: number | null;
   proficiencyBonusOverride: number | null;
@@ -89,6 +192,8 @@ export interface CharacterSheet {
   };
   resources: ClassResource[];
   attacks: CharacterAttack[];
+  knownSpells: CharacterSpell[];
+  featureActions: CharacterFeatureAction[];
   currency: {
     cp: number;
     sp: number;
@@ -100,6 +205,7 @@ export interface CharacterSheet {
   inspiration: boolean;
   concentrating: boolean;
   concentrationSpell: string;
+  conditions: string[];
   proficienciesText: string;
   equipment: string;
   featuresAndNotes: string;

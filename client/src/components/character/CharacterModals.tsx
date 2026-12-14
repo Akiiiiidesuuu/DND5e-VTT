@@ -1,11 +1,40 @@
-import React, { useState } from 'react';
-import { ArrowUpCircle, Coffee, Dices, Heart, Sparkles, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ArrowUpCircle, BookOpen, Check, Coffee, Dices, Flame, Heart, Sparkles, X } from 'lucide-react';
 import {
+  ABILITY_LIST,
+  ASI_ABILITIES,
+  BATTLE_MASTER_MANEUVERS,
+  buildBattleMasterManeuverAction,
+  buildClassFeatureKit,
+  buildSpellSlotsForClassLevel,
   calcAbilityMod,
   calcHitDieAverage,
   calcProficiencyBonus,
+  CLASS_FIGHTING_STYLES,
+  CLASS_SUBCLASSES,
+  ELDRITCH_INVOCATIONS,
+  FIGHTING_STYLES,
   formatSigned,
+  getBarbarianRageMax,
+  getBardInspirationDie,
+  getClassLevelUpInfo,
+  getSpellLearningQuota,
+  getSpellProgressionForLevel,
+  getSuperiorityDie,
+  getSuperiorityMax,
+  LUCKY_FEAT_ACTION,
+  LUCKY_FEAT_RESOURCE,
+  resolveClassIdByName,
+  SKILL_LIST,
+  SORCERER_METAMAGIC,
+  SRD_FEATS,
+  SRD_SPELLS,
+  WARLOCK_PACT_BOONS,
+  type AbilityKey,
+  type CharacterFeatureAction,
   type CharacterSheet,
+  type SkillKey,
+  type SpellLevel,
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -18,37 +47,594 @@ export const LevelUpModal: React.FC<{
   const { updateCharacter, rollDice, pushToast } = useVttStore();
   const [rolling, setRolling] = useState(false);
 
+  const nextLevel = Math.min(20, character.level + 1);
+  const classId = resolveClassIdByName(character.className);
+  const subclassMeta = CLASS_SUBCLASSES[classId];
+
+  const [pickedSubclass, setPickedSubclass] = useState<string>(
+    character.subclass || subclassMeta?.options[0]?.name || ''
+  );
+  const allowedStyleIds = CLASS_FIGHTING_STYLES[classId] || FIGHTING_STYLES.map((s) => s.id);
+  const classFightingStyles = FIGHTING_STYLES.filter((s) => allowedStyleIds.includes(s.id));
+
+  const [pickedFightingStyle, setPickedFightingStyle] = useState<string>(
+    classFightingStyles[0]?.id || FIGHTING_STYLES[0].id
+  );
+  const [pickedExpertise, setPickedExpertise] = useState<SkillKey[]>([]);
+  const [pickedLoreSkills, setPickedLoreSkills] = useState<SkillKey[]>([]);
+  const [pickedManeuvers, setPickedManeuvers] = useState<string[]>([]);
+  const [pickedInvocations, setPickedInvocations] = useState<string[]>([]);
+  const [pickedPactBoon, setPickedPactBoon] = useState<string>(WARLOCK_PACT_BOONS[0].id);
+  const [pickedTomeCantrips, setPickedTomeCantrips] = useState<string[]>([]);
+  const [pickedMetamagic, setPickedMetamagic] = useState<string[]>([]);
+  const [asiMode, setAsiMode] = useState<'asi' | 'feat'>('asi');
+  const [asiPick1, setAsiPick1] = useState<AbilityKey>('str');
+  const [asiPick2, setAsiPick2] = useState<AbilityKey>('con');
+  const [pickedFeatId, setPickedFeatId] = useState<string>(SRD_FEATS[0].id);
+  const [resilientAbility, setResilientAbility] = useState<AbilityKey>('con');
+  const [pickedNewSpellIds, setPickedNewSpellIds] = useState<string[]>([]);
+  const [pickedMagicalSecrets, setPickedMagicalSecrets] = useState<string[]>([]);
+  const [pickedArcanumId, setPickedArcanumId] = useState<string>('');
+  const [swapOutSpellId, setSwapOutSpellId] = useState<string>('');
+  const [swapInSpellId, setSwapInSpellId] = useState<string>('');
+
+  // Reset level-specific selections whenever modal opens for a new level
+  useEffect(() => {
+    if (!open) return;
+    setPickedSubclass(character.subclass || subclassMeta?.options[0]?.name || '');
+    setPickedFightingStyle(classFightingStyles[0]?.id || FIGHTING_STYLES[0].id);
+    setPickedExpertise([]);
+    setPickedLoreSkills([]);
+    setPickedManeuvers([]);
+    setPickedInvocations([]);
+    setPickedTomeCantrips([]);
+    setPickedMetamagic([]);
+    setPickedNewSpellIds([]);
+    setPickedMagicalSecrets([]);
+    setPickedArcanumId('');
+    setSwapOutSpellId('');
+    setSwapInSpellId('');
+  }, [open, nextLevel, classId, character.subclass, subclassMeta]);
+
   if (!open) return null;
 
-  const nextLevel = Math.min(20, character.level + 1);
+  const baseLevelInfo = getClassLevelUpInfo(classId, nextLevel, character.subclass);
+  const effectiveSubclass = baseLevelInfo.unlocksSubclass ? pickedSubclass : character.subclass;
+  const levelInfo = getClassLevelUpInfo(classId, nextLevel, effectiveSubclass);
+
+  const spellProg = getSpellProgressionForLevel(classId, nextLevel, effectiveSubclass);
+  const spellQuota = getSpellLearningQuota(classId, nextLevel, effectiveSubclass);
+  const previewSlotsResult = buildSpellSlotsForClassLevel(
+    character.className,
+    nextLevel,
+    effectiveSubclass,
+    character.spellSlots,
+    character.pactSlots
+  );
+
   const oldPb = calcProficiencyBonus(character.level);
   const nextPb = calcProficiencyBonus(nextLevel);
-  const conMod = calcAbilityMod(character.abilities.con);
-  const avgGain = Math.max(1, calcHitDieAverage(character.hitDie) + conMod);
+  const oldConMod = calcAbilityMod(character.abilities.con);
+
+  const chosenFeat = SRD_FEATS.find((f) => f.id === pickedFeatId);
+  const conBonusFromAsi =
+    levelInfo.unlocksAsiOrFeat && asiMode === 'asi'
+      ? (asiPick1 === 'con' ? 1 : 0) + (asiPick2 === 'con' ? 1 : 0)
+      : levelInfo.unlocksAsiOrFeat &&
+          asiMode === 'feat' &&
+          chosenFeat?.chooseSaveAbility &&
+          resilientAbility === 'con'
+        ? 1
+        : 0;
+  const effectiveCon = Math.min(20, character.abilities.con + conBonusFromAsi);
+  const conMod = calcAbilityMod(effectiveCon);
+  // Retroactive HP increase when Constitution modifier rises!
+  const retroactiveConHp = Math.max(0, (conMod - oldConMod) * character.level);
+  const toughBonus =
+    levelInfo.unlocksAsiOrFeat && asiMode === 'feat' && chosenFeat?.hpPerLevelAdd
+      ? chosenFeat.hpPerLevelAdd * nextLevel
+      : 0;
+  const draconicBonus = classId === 'sorcerer' && effectiveSubclass === '龙族血脉' ? 1 : 0;
+  const avgGain =
+    Math.max(1, calcHitDieAverage(character.hitDie) + conMod) +
+    retroactiveConHp +
+    toughBonus +
+    draconicBonus;
+
+  const existingSpellIds = new Set((character.knownSpells || []).map((s) => s.id));
+  const learnableCantrips =
+    spellQuota.cantrips > 0
+      ? SRD_SPELLS.filter(
+          (sp) =>
+            sp.classes.includes(spellProg.spellClassListId) &&
+            sp.level === 0 &&
+            !existingSpellIds.has(sp.id)
+        )
+      : [];
+  const learnableLeveled =
+    spellProg.maxSpellLevel > 0 && spellQuota.leveledSpells > 0
+      ? SRD_SPELLS.filter(
+          (sp) =>
+            sp.classes.includes(spellProg.spellClassListId) &&
+            sp.level >= 1 &&
+            sp.level <= spellProg.maxSpellLevel &&
+            !existingSpellIds.has(sp.id)
+        )
+      : [];
+
+  // Cross-class Magical Secrets candidates (Lore Bard Lv.6, All Bards Lv.10/14/18)
+  const magicalSecretCandidates =
+    levelInfo.magicalSecretsCount > 0
+      ? SRD_SPELLS.filter(
+          (sp) =>
+            sp.level <= spellProg.maxSpellLevel &&
+            !existingSpellIds.has(sp.id) &&
+            !pickedNewSpellIds.includes(sp.id)
+        )
+      : [];
+
+  // Pact of the Tome: 3 Cantrips from ANY class!
+  const tomeCantripCandidates =
+    levelInfo.unlocksPactBoon && pickedPactBoon === 'pact-tome'
+      ? SRD_SPELLS.filter(
+          (sp) =>
+            sp.level === 0 &&
+            !existingSpellIds.has(sp.id) &&
+            !pickedNewSpellIds.includes(sp.id)
+        )
+      : [];
+
+  // Warlock Mystic Arcanum (Lv.11/13/15/17 -> 6th/7th/8th/9th spell)
+  const arcanumCandidates = levelInfo.mysticArcanumLevel
+    ? SRD_SPELLS.filter(
+        (sp) =>
+          sp.level === levelInfo.mysticArcanumLevel &&
+          !existingSpellIds.has(sp.id)
+      )
+    : [];
+
+  // Spell Swap candidates for Known Casters
+  const swappableExistingSpells = (character.knownSpells || []).filter((s) => s.level >= 1);
+  const swapInCandidates =
+    levelInfo.canSwapSpell && swapOutSpellId
+      ? SRD_SPELLS.filter(
+          (sp) =>
+            sp.classes.includes(spellProg.spellClassListId) &&
+            sp.level >= 1 &&
+            sp.level <= spellProg.maxSpellLevel &&
+            !existingSpellIds.has(sp.id) &&
+            !pickedNewSpellIds.includes(sp.id)
+        )
+      : [];
+
+  const existingManeuverIds = new Set((character.featureActions || []).map((f) => f.id));
+  const availableManeuvers = BATTLE_MASTER_MANEUVERS.filter(
+    (m) => !existingManeuverIds.has(m.id)
+  );
+  const unproficientSkills = SKILL_LIST.filter((sk) => (character.skills[sk.key] || 0) === 0);
+
+  const pickedCantripCount = pickedNewSpellIds.filter((id) =>
+    learnableCantrips.some((s) => s.id === id)
+  ).length;
+  const pickedLeveledCount = pickedNewSpellIds.filter((id) =>
+    learnableLeveled.some((s) => s.id === id)
+  ).length;
+
+  const toggleQuotaSpell = (id: string, isCantrip: boolean) => {
+    setPickedNewSpellIds((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (isCantrip) {
+        if (pickedCantripCount >= spellQuota.cantrips) return prev;
+      } else {
+        if (pickedLeveledCount >= spellQuota.leveledSpells) return prev;
+      }
+      return [...prev, id];
+    });
+  };
+
+  // Proficient (level === 1) skills eligible to upgrade to Expertise (level === 2)
+  const expertiseCandidates = SKILL_LIST.filter((sk) => character.skills[sk.key] === 1);
+
+  // Required-choice validation so players don't accidentally skip mandatory selections!
+  const missingRequired: string[] = [];
+  if (levelInfo.expertiseChoicesCount > 0 && expertiseCandidates.length >= levelInfo.expertiseChoicesCount && pickedExpertise.length < levelInfo.expertiseChoicesCount) {
+    missingRequired.push(`专精技能（已选 ${pickedExpertise.length}/${levelInfo.expertiseChoicesCount}）`);
+  }
+  if (levelInfo.loreBonusSkillsCount > 0 && unproficientSkills.length >= levelInfo.loreBonusSkillsCount && pickedLoreSkills.length < levelInfo.loreBonusSkillsCount) {
+    missingRequired.push(`逸闻学院额外技能（已选 ${pickedLoreSkills.length}/${levelInfo.loreBonusSkillsCount}）`);
+  }
+  if (levelInfo.maneuverChoicesCount > 0 && availableManeuvers.length >= levelInfo.maneuverChoicesCount && pickedManeuvers.length < levelInfo.maneuverChoicesCount) {
+    missingRequired.push(`战斗大师战技（已选 ${pickedManeuvers.length}/${levelInfo.maneuverChoicesCount}）`);
+  }
+  if (levelInfo.invocationChoicesCount > 0 && pickedInvocations.length < levelInfo.invocationChoicesCount) {
+    missingRequired.push(`魔能祈唤（已选 ${pickedInvocations.length}/${levelInfo.invocationChoicesCount}）`);
+  }
+  if (levelInfo.unlocksPactBoon && pickedPactBoon === 'pact-tome' && tomeCantripCandidates.length >= 3 && pickedTomeCantrips.length < 3) {
+    missingRequired.push(`契约之书戏法（已选 ${pickedTomeCantrips.length}/3）`);
+  }
+  if (levelInfo.metamagicChoicesCount > 0 && pickedMetamagic.length < levelInfo.metamagicChoicesCount) {
+    missingRequired.push(`超魔法（已选 ${pickedMetamagic.length}/${levelInfo.metamagicChoicesCount}）`);
+  }
+  if (levelInfo.magicalSecretsCount > 0 && magicalSecretCandidates.length >= levelInfo.magicalSecretsCount && pickedMagicalSecrets.length < levelInfo.magicalSecretsCount) {
+    missingRequired.push(`魔法秘密法术（已选 ${pickedMagicalSecrets.length}/${levelInfo.magicalSecretsCount}）`);
+  }
+  if (levelInfo.mysticArcanumLevel && arcanumCandidates.length > 0 && !pickedArcanumId) {
+    missingRequired.push(`${levelInfo.mysticArcanumLevel}环秘法奥义`);
+  }
+
+  const toggleMultiPick = <T,>(
+    item: T,
+    list: T[],
+    setList: React.Dispatch<React.SetStateAction<T[]>>,
+    limit: number
+  ) => {
+    setList((prev) => {
+      if (prev.includes(item)) return prev.filter((x) => x !== item);
+      if (prev.length >= limit) return [...prev.slice(1), item];
+      return [...prev, item];
+    });
+  };
+
+  // Build readable Spell Slot Change Preview badges
+  const slotChanges: Array<{ label: string; before: string; after: string }> = [];
+  if (previewSlotsResult.pactSlots.max > 0) {
+    const beforeStr =
+      character.pactSlots.max > 0
+        ? `${character.pactSlots.max}格 (${character.pactSlots.level}环)`
+        : '无';
+    const afterStr = `${previewSlotsResult.pactSlots.max}格 (${previewSlotsResult.pactSlots.level}环 · 短休)`;
+    slotChanges.push({ label: '邪术师契约位', before: beforeStr, after: afterStr });
+  }
+  for (const lvl of [1, 2, 3, 4, 5, 6, 7, 8, 9] as SpellLevel[]) {
+    const oldMax = character.spellSlots[lvl]?.max ?? 0;
+    const newMax = previewSlotsResult.spellSlots[lvl]?.max ?? 0;
+    if (newMax > 0 || oldMax !== newMax) {
+      slotChanges.push({ label: `${lvl}环法术位`, before: `${oldMax}`, after: `${newMax}` });
+    }
+  }
 
   const applyLevelUp = (hpGain: number, methodLabel: string) => {
-    updateCharacter((prev) => ({
-      ...prev,
-      level: nextLevel,
-      hp: {
-        ...prev.hp,
-        max: prev.hp.max + hpGain,
-        current: prev.hp.current + hpGain,
-      },
-      hitDice: {
-        current: prev.hitDice.current + 1,
-        max: nextLevel,
-      },
-    }));
+    if (missingRequired.length > 0) {
+      pushToast(`请先完成以下必选项：${missingRequired.join('、')}`, 'warn');
+      return;
+    }
+
+    const allPickedSpellIds = new Set<string>([
+      ...pickedNewSpellIds,
+      ...pickedMagicalSecrets,
+      ...pickedTomeCantrips,
+      ...(pickedArcanumId ? [pickedArcanumId] : []),
+      ...(swapOutSpellId && swapInSpellId ? [swapInSpellId] : []),
+    ]);
+
+    const newSpells = SRD_SPELLS.filter((sp) => allPickedSpellIds.has(sp.id)).map(
+      ({ classes: _c, ...sp }) => sp
+    );
+
+    const logNotes: string[] = [];
+    if (levelInfo.unlocksSubclass && pickedSubclass) logNotes.push(`子职业：${pickedSubclass}`);
+
+    const styleObj = levelInfo.unlocksFightingStyle
+      ? classFightingStyles.find((s) => s.id === pickedFightingStyle)
+      : undefined;
+    if (styleObj) logNotes.push(`战斗风格：${styleObj.name}`);
+
+    if (levelInfo.expertiseChoicesCount > 0 && pickedExpertise.length > 0) {
+      const names = pickedExpertise.map((k) => SKILL_LIST.find((s) => s.key === k)?.label || k);
+      logNotes.push(`专精技能：${names.join('、')}`);
+    }
+    if (levelInfo.loreBonusSkillsCount > 0 && pickedLoreSkills.length > 0) {
+      const names = pickedLoreSkills.map((k) => SKILL_LIST.find((s) => s.key === k)?.label || k);
+      logNotes.push(`逸闻额外技能：${names.join('、')}`);
+    }
+    if (levelInfo.maneuverChoicesCount > 0 && pickedManeuvers.length > 0) {
+      const names = pickedManeuvers.map(
+        (id) => BATTLE_MASTER_MANEUVERS.find((m) => m.id === id)?.name || id
+      );
+      logNotes.push(`战技：${names.join('、')}`);
+    }
+
+    if (levelInfo.invocationChoicesCount > 0 && pickedInvocations.length > 0) {
+      const names = pickedInvocations.map(
+        (id) => ELDRITCH_INVOCATIONS.find((x) => x.id === id)?.name || id
+      );
+      logNotes.push(`魔能祈唤：${names.join('、')}`);
+    }
+
+    if (levelInfo.unlocksPactBoon) {
+      const boon = WARLOCK_PACT_BOONS.find((b) => b.id === pickedPactBoon);
+      if (boon) logNotes.push(`魔契恩赐：${boon.name}`);
+    }
+
+    if (levelInfo.metamagicChoicesCount > 0 && pickedMetamagic.length > 0) {
+      const names = pickedMetamagic.map(
+        (id) => SORCERER_METAMAGIC.find((x) => x.id === id)?.name || id
+      );
+      logNotes.push(`超魔法：${names.join('、')}`);
+    }
+
+    if (levelInfo.unlocksAsiOrFeat) {
+      if (asiMode === 'asi') {
+        const l1 = ABILITY_LIST.find((a) => a.key === asiPick1)?.label;
+        const l2 = ABILITY_LIST.find((a) => a.key === asiPick2)?.label;
+        logNotes.push(asiPick1 === asiPick2 ? `属性提升：${l1} +2` : `属性提升：${l1} +1、${l2} +1`);
+      } else if (chosenFeat) {
+        const resSuffix = chosenFeat.chooseSaveAbility
+          ? `（${ABILITY_LIST.find((a) => a.key === resilientAbility)?.label} +1 与豁免熟练）`
+          : '';
+        logNotes.push(`专长：${chosenFeat.name}${resSuffix}`);
+      }
+    }
+
+    if (swapOutSpellId && swapInSpellId) {
+      const oldSp = character.knownSpells.find((s) => s.id === swapOutSpellId);
+      const newSp = SRD_SPELLS.find((s) => s.id === swapInSpellId);
+      if (oldSp && newSp) logNotes.push(`法术替换：${oldSp.name} → ${newSp.name}`);
+    }
+
+    if (newSpells.length > 0) {
+      logNotes.push(`新习得法术：${newSpells.map((s) => s.name).join('、')}`);
+    }
+
+    updateCharacter((prev) => {
+      const nextAbilities = { ...prev.abilities };
+      const nextSaves = { ...prev.savingThrows };
+      let nextInitOverride = prev.initBonusOverride;
+      let nextAc = prev.ac + (styleObj?.acBonus || 0);
+      let nextSpeed = prev.speed + levelInfo.monkSpeedIncrement;
+
+      if (classId === 'barbarian' && nextLevel === 5) nextSpeed += 10;
+
+      // Monk Lv.14 Diamond Soul: proficient in ALL 6 saving throws!
+      if (levelInfo.monkDiamondSoul) {
+        for (const ab of ABILITY_LIST) {
+          if ((nextSaves[ab.key] || 0) < 1) nextSaves[ab.key] = 1;
+        }
+      }
+      // Rogue Lv.15 Slippery Mind: proficient in Wisdom saving throws!
+      if (classId === 'rogue' && nextLevel === 15 && (nextSaves.wis || 0) < 1) {
+        nextSaves.wis = 1;
+      }
+
+      if (levelInfo.unlocksAsiOrFeat) {
+        if (asiMode === 'asi') {
+          nextAbilities[asiPick1] = Math.min(20, nextAbilities[asiPick1] + 1);
+          nextAbilities[asiPick2] = Math.min(20, nextAbilities[asiPick2] + 1);
+        } else if (chosenFeat) {
+          if (chosenFeat.initBonusAdd) {
+            const baseInit = prev.initBonusOverride ?? calcAbilityMod(nextAbilities.dex);
+            nextInitOverride = baseInit + chosenFeat.initBonusAdd;
+          }
+          if (chosenFeat.speedBonusAdd) {
+            nextSpeed += chosenFeat.speedBonusAdd;
+          }
+          if (chosenFeat.chooseSaveAbility) {
+            nextAbilities[resilientAbility] = Math.min(20, nextAbilities[resilientAbility] + 1);
+            if ((nextSaves[resilientAbility] || 0) < 1) {
+              nextSaves[resilientAbility] = 1;
+            }
+          }
+        }
+      }
+
+      // Upgrade chosen Expertise skills to 2 (+2*PB) & Lore Bard bonus skills to 1 (+PB)
+      const nextSkills = { ...prev.skills };
+      for (const sk of pickedExpertise) {
+        nextSkills[sk] = 2;
+      }
+      for (const sk of pickedLoreSkills) {
+        if ((nextSkills[sk] || 0) < 1) nextSkills[sk] = 1;
+      }
+
+      // Auto-set Spellcasting Ability if Eldritch Knight / Arcane Trickster / Paladin Lv.2 / Ranger Lv.2
+      let nextSpellAbility = prev.spellcastingAbility;
+      if (!nextSpellAbility) {
+        if (effectiveSubclass === '奥法骑士' || effectiveSubclass === '诡术师') {
+          nextSpellAbility = 'int';
+        } else if (classId === 'paladin') {
+          nextSpellAbility = 'cha';
+        } else if (classId === 'ranger') {
+          nextSpellAbility = 'wis';
+        }
+      }
+
+      const { spellSlots, pactSlots } = buildSpellSlotsForClassLevel(
+        prev.className,
+        nextLevel,
+        effectiveSubclass,
+        prev.spellSlots,
+        prev.pactSlots
+      );
+
+      // Auto-scale ALL class resources through Lv.20
+      const scaledResources = prev.resources.map((r) => {
+        if (classId === 'monk' && r.name.includes('气点')) {
+          return { ...r, max: nextLevel, current: nextLevel };
+        }
+        if (classId === 'sorcerer' && r.name.includes('术法点')) {
+          return { ...r, max: nextLevel, current: nextLevel };
+        }
+        if (classId === 'paladin' && r.name.includes('圣疗')) {
+          return { ...r, max: nextLevel * 5, current: nextLevel * 5 };
+        }
+        if (classId === 'barbarian' && r.name.includes('狂暴')) {
+          const rMax = getBarbarianRageMax(nextLevel);
+          return { ...r, max: rMax, current: rMax };
+        }
+        if (classId === 'bard' && r.name.includes('诗人激励')) {
+          const die = getBardInspirationDie(nextLevel);
+          return {
+            ...r,
+            name: `诗人激励 (d${die})`,
+            resetOn: nextLevel >= 5 ? ('short' as const) : ('long' as const),
+          };
+        }
+        if (classId === 'fighter' && r.name.includes('卓越骰')) {
+          const sDie = getSuperiorityDie(nextLevel);
+          const sMax = getSuperiorityMax(nextLevel);
+          return { ...r, name: `卓越骰 (d${sDie})`, max: sMax, current: sMax };
+        }
+        if (classId === 'fighter' && r.name.includes('动作如潮')) {
+          const surgeMax = nextLevel >= 17 ? 2 : 1;
+          return { ...r, max: surgeMax, current: surgeMax };
+        }
+        if (classId === 'fighter' && r.name.includes('不屈')) {
+          const indMax = nextLevel >= 17 ? 3 : nextLevel >= 13 ? 2 : 1;
+          return { ...r, max: indMax, current: indMax };
+        }
+        if (classId === 'cleric' && r.name.includes('引导神力')) {
+          const cdMax = nextLevel >= 18 ? 3 : nextLevel >= 6 ? 2 : 1;
+          return { ...r, max: cdMax, current: cdMax };
+        }
+        return r;
+      });
+
+      const kit = buildClassFeatureKit(
+        prev.className,
+        nextLevel,
+        effectiveSubclass,
+        nextAbilities
+      );
+      const existingResPrefixes = new Set(scaledResources.map((r) => r.name.split(' ')[0]));
+      const kitAddedRes = [...levelInfo.newResources, ...kit.resources]
+        .filter((r) => {
+          const key = r.name.split(' ')[0];
+          if (existingResPrefixes.has(key)) return false;
+          existingResPrefixes.add(key);
+          return true;
+        })
+        .map((r, idx) => ({ ...r, id: `res-lv${nextLevel}-${Date.now()}-${idx}` }));
+
+      const extraResources = [...kitAddedRes];
+
+      // For Battle Master: respect exact player-chosen maneuvers instead of dumping all 5!
+      const nonBmKitActions =
+        classId === 'fighter' && effectiveSubclass === '战斗大师'
+          ? kit.featureActions.filter((a) => !a.id.startsWith('bm-'))
+          : kit.featureActions;
+      const extraFeatureActions: CharacterFeatureAction[] = [...nonBmKitActions];
+
+      for (const mId of pickedManeuvers) {
+        const built = buildBattleMasterManeuverAction(mId, nextLevel);
+        if (built) extraFeatureActions.push(built);
+      }
+
+      if (levelInfo.unlocksAsiOrFeat && asiMode === 'feat' && chosenFeat?.id === 'lucky') {
+        if (!existingResPrefixes.has('幸运点')) {
+          extraResources.push({ ...LUCKY_FEAT_RESOURCE, id: `res-lucky-${Date.now()}` });
+        }
+        extraFeatureActions.push(LUCKY_FEAT_ACTION);
+      }
+
+      for (const mmId of pickedMetamagic) {
+        const mm = SORCERER_METAMAGIC.find((m) => m.id === mmId);
+        if (!mm) continue;
+        extraFeatureActions.push({
+          id: `mm-${mm.id}`,
+          name: `超魔法：${mm.name.split('（')[0]}`,
+          actionCost: 'free',
+          resourceNameMatch: '术法点',
+          resourceCost: mm.id === 'quickened' ? 2 : 1,
+          summary: mm.summary,
+        });
+      }
+
+      const nextAttacks = prev.attacks.map((a) => {
+        if (classId === 'rogue' && a.name.includes('偷袭')) {
+          return { ...a, actionCost: 'free' as const, damageExpr: `${Math.ceil(nextLevel / 2)}d6` };
+        }
+        if (pickedInvocations.includes('agonizing-blast') && a.name.includes('魔能爆')) {
+          return { ...a, addAbilityToDamage: true };
+        }
+        if (styleObj?.id === 'archery' && a.attackType === 'ranged') {
+          return { ...a, extraAtkBonus: (a.extraAtkBonus || 0) + 2 };
+        }
+        return a;
+      });
+
+      const invocationSpells = [...newSpells];
+      if (pickedInvocations.includes('armor-of-shadows')) {
+        invocationSpells.push({
+          id: 'sp-armor-of-shadows',
+          name: '法师护甲 (阴影护甲·免费)',
+          level: 0,
+          actionCost: 'action',
+          attackType: 'utility',
+          range: '自身',
+          summary: '魔能祈唤：随意对自己施放法师护甲，AC 变为 13 + 敏捷调整值，不消耗法术位！',
+        });
+      }
+
+      // Refresh superiority die size on previously learned Battle Master maneuvers
+      const prevActsMap = new Map<string, CharacterFeatureAction>();
+      for (const a of prev.featureActions || []) {
+        if (a.id.startsWith('bm-')) {
+          const refreshed = buildBattleMasterManeuverAction(a.id, nextLevel);
+          prevActsMap.set(a.id, refreshed || a);
+        } else {
+          prevActsMap.set(a.id, a);
+        }
+      }
+      for (const a of extraFeatureActions) prevActsMap.set(a.id, a);
+      const mergedFeatureActions = Array.from(prevActsMap.values());
+
+      // Apply Spell Swap removal if selected, then merge newly learned spells
+      const existingSpellMap = new Map<string, (typeof invocationSpells)[number]>();
+      for (const sp of prev.knownSpells || []) {
+        if (swapOutSpellId && swapInSpellId && sp.id === swapOutSpellId) continue;
+        existingSpellMap.set(sp.id, sp);
+      }
+      for (const sp of invocationSpells) existingSpellMap.set(sp.id, sp);
+
+      const appendedNotes = [
+        `\n【Lv.${nextLevel} 升级记录】`,
+        ...levelInfo.features.map((f) => `• ${f.name}：${f.description}`),
+        ...logNotes.map((n) => `• ${n}`),
+      ].join('\n');
+
+      return {
+        ...prev,
+        level: nextLevel,
+        subclass: effectiveSubclass,
+        abilities: nextAbilities,
+        savingThrows: nextSaves,
+        skills: nextSkills,
+        ac: nextAc,
+        speed: nextSpeed,
+        initBonusOverride: nextInitOverride,
+        spellcastingAbility: nextSpellAbility,
+        hp: {
+          ...prev.hp,
+          max: prev.hp.max + hpGain,
+          current: prev.hp.current + hpGain,
+        },
+        hitDice: {
+          current: prev.hitDice.current + 1,
+          max: nextLevel,
+        },
+        spellSlots,
+        pactSlots,
+        attacks: nextAttacks,
+        resources: [...scaledResources, ...extraResources],
+        knownSpells: Array.from(existingSpellMap.values()),
+        featureActions: mergedFeatureActions,
+        featuresAndNotes: `${prev.featuresAndNotes}${appendedNotes}`.trim(),
+      };
+    });
+
     getSocket().emit('log:system-note', {
       title: '角色升级',
-      content: `${character.name} 升至 Lv.${nextLevel}！通过【${methodLabel}】增加了 ${hpGain} 点最大生命值（当前熟练加值 +${nextPb}）。`,
+      content: `${character.name} 升至 Lv.${nextLevel}！通过【${methodLabel}】增加 ${hpGain} 最大 HP（熟练加值 +${nextPb}）${logNotes.length ? `；${logNotes.join('，')}` : ''}。`,
     });
-    pushToast(`已升级至 Lv.${nextLevel}，最大 HP +${hpGain}！`, 'gold');
+    pushToast(`🎉 已升级至 Lv.${nextLevel}，最大 HP +${hpGain}！`, 'gold');
     onClose();
   };
 
   const handleRollHitDie = async () => {
+    if (missingRequired.length > 0) {
+      pushToast(`请先完成以下必选项：${missingRequired.join('、')}`, 'warn');
+      return;
+    }
     setRolling(true);
     const expr = `1d${character.hitDie}${formatSigned(conMod)}`;
     const entry = await rollDice({
@@ -60,70 +646,755 @@ export const LevelUpModal: React.FC<{
     });
     setRolling(false);
     if (entry?.roll) {
-      const gain = Math.max(1, entry.roll.total);
+      const gain = Math.max(1, entry.roll.total) + retroactiveConHp + toughBonus + draconicBonus;
       applyLevelUp(gain, `掷生命骰 ${expr}`);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="fantasy-panel w-full max-w-md rounded-2xl p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-gold-500/30 pb-3">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+      <div className="fantasy-panel flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl shadow-2xl">
+        <div className="flex items-center justify-between border-b border-gold-500/30 bg-obsidian-950/90 px-5 py-3.5">
           <div className="flex items-center gap-2 text-gold-300">
             <ArrowUpCircle className="h-5 w-5" />
-            <h3 className="font-fantasy text-base font-bold">5e 升级助手</h3>
+            <h3 className="font-fantasy text-base font-bold">
+              角色升级向导（Lv.{character.level} → Lv.{nextLevel} · {character.className}）
+            </h3>
           </div>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="mt-4 space-y-3 text-xs text-slate-300">
-          <div className="flex items-center justify-between rounded-xl bg-obsidian-950 p-3 border border-obsidian-700">
-            <span>等级提升</span>
-            <span className="font-mono text-base font-bold text-gold-300">
-              Lv.{character.level} → Lv.{nextLevel}
-            </span>
+        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs text-slate-300">
+          {/* Core Progression Strip */}
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-2.5">
+              <div className="text-[10px] text-slate-400">角色等级</div>
+              <div className="mt-0.5 font-mono text-base font-extrabold text-gold-300">
+                Lv.{character.level} → Lv.{nextLevel}
+              </div>
+            </div>
+            <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-2.5">
+              <div className="text-[10px] text-slate-400">熟练加值 (PB)</div>
+              <div className="mt-0.5 font-mono text-base font-extrabold text-emerald-300">
+                +{oldPb} → +{nextPb} {nextPb > oldPb && '⬆'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-2.5">
+              <div className="text-[10px] text-slate-400">生命骰上限</div>
+              <div className="mt-0.5 font-mono text-base font-extrabold text-rose-300">
+                {character.level}d{character.hitDie} → {nextLevel}d{character.hitDie}
+              </div>
+            </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-xl bg-obsidian-950 p-3 border border-obsidian-700">
-            <span>熟练加值 (PB)</span>
-            <span className="font-mono text-sm font-bold text-emerald-300">
-              +{oldPb} → +{nextPb} {nextPb > oldPb && '（已提升！）'}
-            </span>
-          </div>
+          {/* Automatic 5e Spell Slot Progression Preview */}
+          {slotChanges.length > 0 && (
+            <div className="rounded-xl border border-sky-500/40 bg-sky-950/25 p-3 space-y-2">
+              <div className="font-bold text-sky-300">
+                ✨ 法术位成长预览
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {slotChanges.map((sc) => (
+                  <div
+                    key={sc.label}
+                    className="rounded-lg border border-sky-500/30 bg-obsidian-950 px-2.5 py-1.5 font-mono"
+                  >
+                    <span className="text-slate-400">{sc.label}：</span>
+                    <span className="text-slate-300">{sc.before}</span>
+                    <span className="mx-1 text-gold-400">→</span>
+                    <strong className="text-sky-300">{sc.after}</strong>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
-          <div className="rounded-xl bg-obsidian-950 p-3 border border-obsidian-700 space-y-1">
-            <div className="text-slate-400">选择本次升级增加最大 HP 的方式（生命骰 d{character.hitDie}，体质修正 {formatSigned(conMod)}，保底 +1）：</div>
-            <div className="mt-2 grid grid-cols-2 gap-2.5 pt-1">
+          {/* Unlocked Class Features */}
+          {levelInfo.features.length > 0 && (
+            <div className="rounded-xl border border-gold-500/35 bg-gold-500/10 p-3.5 space-y-2">
+              <div className="flex items-center gap-1.5 font-bold text-gold-300">
+                <Sparkles className="h-4 w-4" />
+                Lv.{nextLevel} 解锁的职业特性
+              </div>
+              {levelInfo.features.map((f, i) => (
+                <div key={i} className="rounded-lg bg-obsidian-950/80 p-2.5">
+                  <div className="font-bold text-gold-200">{f.name}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-300">{f.description}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Fighting Style Choice (Filtered by Class!) */}
+          {levelInfo.unlocksFightingStyle && (
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-3.5 space-y-2">
+              <div className="font-bold text-emerald-300">选择战斗风格</div>
+              <div className="grid grid-cols-2 gap-2">
+                {classFightingStyles.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setPickedFightingStyle(st.id)}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      pickedFightingStyle === st.id
+                        ? 'border-emerald-400 bg-emerald-500/20'
+                        : 'border-obsidian-700 bg-obsidian-950/80 hover:border-emerald-400/50'
+                    }`}
+                  >
+                    <div className="font-bold text-emerald-200">{st.name}</div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">{st.summary}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Subclass Selection */}
+          {levelInfo.unlocksSubclass && subclassMeta && (
+            <div className="rounded-xl border border-sky-500/40 bg-sky-950/20 p-3.5 space-y-2">
+              <div className="font-bold text-sky-300">
+                选择子职业 / 专精道途（{character.className}）
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {subclassMeta.options.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPickedSubclass(opt.name)}
+                    className={`rounded-xl border p-3 text-left transition ${
+                      pickedSubclass === opt.name
+                        ? 'border-gold-400 bg-gold-500/15 shadow-gold'
+                        : 'border-obsidian-700 bg-obsidian-950/80 hover:border-sky-400/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-bold text-gold-200">
+                      {opt.name}
+                      {pickedSubclass === opt.name && <Check className="h-4 w-4 text-gold-400" />}
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">{opt.summary}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Battle Master Maneuver Selection (Lv.3 pick 3; Lv.7/10/15 pick 2) */}
+          {levelInfo.maneuverChoicesCount > 0 && availableManeuvers.length > 0 && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-amber-200">
+                  战斗大师战技（自选 {levelInfo.maneuverChoicesCount} 项）
+                </span>
+                <span className="font-mono text-amber-300">
+                  {pickedManeuvers.length} / {levelInfo.maneuverChoicesCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {availableManeuvers.map((m) => {
+                  const active = pickedManeuvers.includes(m.id);
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() =>
+                        toggleMultiPick(
+                          m.id,
+                          pickedManeuvers,
+                          setPickedManeuvers,
+                          levelInfo.maneuverChoicesCount
+                        )
+                      }
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        active
+                          ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                          : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300 hover:border-amber-400/50'
+                      }`}
+                    >
+                      <div className="font-bold">{m.name}</div>
+                      <p className="mt-0.5 text-[10px] text-slate-400">{m.shortDesc}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Lore Bard Lv.3 Bonus 3 Skills */}
+          {levelInfo.loreBonusSkillsCount > 0 && unproficientSkills.length > 0 && (
+            <div className="rounded-xl border border-sky-500/40 bg-sky-950/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-sky-200">
+                  逸闻学院额外技能熟练（任选 {levelInfo.loreBonusSkillsCount} 项）
+                </span>
+                <span className="font-mono text-sky-300">
+                  {pickedLoreSkills.length} / {levelInfo.loreBonusSkillsCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {unproficientSkills.map((sk) => {
+                  const active = pickedLoreSkills.includes(sk.key);
+                  return (
+                    <button
+                      key={sk.key}
+                      type="button"
+                      onClick={() =>
+                        toggleMultiPick(
+                          sk.key,
+                          pickedLoreSkills,
+                          setPickedLoreSkills,
+                          levelInfo.loreBonusSkillsCount
+                        )
+                      }
+                      className={`rounded-lg border px-2 py-1.5 font-semibold transition ${
+                        active
+                          ? 'border-sky-400 bg-sky-500/25 text-sky-100'
+                          : 'border-obsidian-700 bg-obsidian-900 text-slate-300'
+                      }`}
+                    >
+                      {active ? '✓ ' : ''}
+                      {sk.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Expertise Skill Upgrades (Rogue Lv.6 / Bard Lv.3,10) */}
+          {levelInfo.expertiseChoicesCount > 0 && (
+            <div className="rounded-xl border border-gold-500/40 bg-obsidian-950/85 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-gold-300">
+                  专精升级（选择 {levelInfo.expertiseChoicesCount} 项已熟练技能升为专精 +2×PB）
+                </span>
+                <span className="font-mono text-gold-300">
+                  {pickedExpertise.length} / {levelInfo.expertiseChoicesCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {expertiseCandidates.map((sk) => {
+                  const active = pickedExpertise.includes(sk.key);
+                  return (
+                    <button
+                      key={sk.key}
+                      type="button"
+                      onClick={() =>
+                        toggleMultiPick(
+                          sk.key,
+                          pickedExpertise,
+                          setPickedExpertise,
+                          levelInfo.expertiseChoicesCount
+                        )
+                      }
+                      className={`rounded-lg border px-2 py-1.5 font-semibold transition ${
+                        active
+                          ? 'border-gold-400 bg-gold-500/25 text-gold-200'
+                          : 'border-obsidian-700 bg-obsidian-900 text-slate-300'
+                      }`}
+                    >
+                      {active ? '★ ' : ''}
+                      {sk.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Warlock Eldritch Invocations */}
+          {levelInfo.invocationChoicesCount > 0 && (
+            <div className="rounded-xl border border-purple-500/40 bg-purple-950/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-purple-200">
+                  邪术师魔能祈唤（选择 {levelInfo.invocationChoicesCount} 项）
+                </span>
+                <span className="font-mono text-purple-300">
+                  {pickedInvocations.length} / {levelInfo.invocationChoicesCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {ELDRITCH_INVOCATIONS.map((inv) => {
+                  const active = pickedInvocations.includes(inv.id);
+                  return (
+                    <button
+                      key={inv.id}
+                      type="button"
+                      onClick={() =>
+                        toggleMultiPick(
+                          inv.id,
+                          pickedInvocations,
+                          setPickedInvocations,
+                          levelInfo.invocationChoicesCount
+                        )
+                      }
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        active
+                          ? 'border-purple-400 bg-purple-500/25 text-purple-100'
+                          : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300 hover:border-purple-400/50'
+                      }`}
+                    >
+                      <div className="font-bold">{inv.name}</div>
+                      <p className="mt-0.5 text-[10px] text-slate-400">{inv.summary}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Warlock Pact Boon (Lv.3) + Pact of the Tome 3 Cross-Class Cantrips */}
+          {levelInfo.unlocksPactBoon && (
+            <div className="rounded-xl border border-purple-500/40 bg-purple-950/20 p-3.5 space-y-3">
+              <div className="font-bold text-purple-200">魔契恩赐（三选一）</div>
+              <div className="grid grid-cols-3 gap-2">
+                {WARLOCK_PACT_BOONS.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setPickedPactBoon(b.id)}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      pickedPactBoon === b.id
+                        ? 'border-purple-400 bg-purple-500/25 text-purple-100'
+                        : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                    }`}
+                  >
+                    <div className="font-bold">{b.name}</div>
+                    <p className="mt-1 text-[10px] text-slate-400">{b.summary}</p>
+                  </button>
+                ))}
+              </div>
+              {pickedPactBoon === 'pact-tome' && tomeCantripCandidates.length > 0 && (
+                <div className="space-y-1.5 border-t border-purple-500/30 pt-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-purple-200">契约之书：从任意职业额外选择 3 道戏法</span>
+                    <span className="font-mono text-purple-300">{pickedTomeCantrips.length} / 3</span>
+                  </div>
+                  <div className="grid max-h-36 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+                    {tomeCantripCandidates.map((sp) => {
+                      const active = pickedTomeCantrips.includes(sp.id);
+                      return (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => toggleMultiPick(sp.id, pickedTomeCantrips, setPickedTomeCantrips, 3)}
+                          className={`rounded-lg border p-2 text-left transition ${
+                            active
+                              ? 'border-purple-400 bg-purple-500/25 text-purple-100'
+                              : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                          }`}
+                        >
+                          <div className="font-bold">{sp.name}</div>
+                          <p className="line-clamp-1 text-[10px] text-slate-400">{sp.summary}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Sorcerer Metamagic (Lv.3 / 10 / 17) */}
+          {levelInfo.metamagicChoicesCount > 0 && (
+            <div className="rounded-xl border border-rose-500/40 bg-crimson-900/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-rose-200">
+                  术士超魔法（Metamagic · 选择 {levelInfo.metamagicChoicesCount} 项）
+                </span>
+                <span className="font-mono text-rose-300">
+                  {pickedMetamagic.length} / {levelInfo.metamagicChoicesCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {SORCERER_METAMAGIC.map((mm) => {
+                  const active = pickedMetamagic.includes(mm.id);
+                  return (
+                    <button
+                      key={mm.id}
+                      type="button"
+                      onClick={() =>
+                        toggleMultiPick(
+                          mm.id,
+                          pickedMetamagic,
+                          setPickedMetamagic,
+                          levelInfo.metamagicChoicesCount
+                        )
+                      }
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        active
+                          ? 'border-rose-400 bg-rose-500/20 text-rose-100'
+                          : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                      }`}
+                    >
+                      <div className="font-bold">{mm.name}</div>
+                      <p className="mt-0.5 text-[10px] text-slate-400">{mm.summary}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* ASI or Feat Selection */}
+          {levelInfo.unlocksAsiOrFeat && (
+            <div className="rounded-xl border border-amber-500/40 bg-obsidian-950/85 p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-amber-300">属性值提升（ASI +2）或 经典专长二选一</span>
+                <div className="inline-flex rounded-lg border border-obsidian-700 bg-obsidian-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setAsiMode('asi')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      asiMode === 'asi' ? 'bg-gold-500 text-obsidian-950' : 'text-slate-400'
+                    }`}
+                  >
+                    属性提升 (+2)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAsiMode('feat')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      asiMode === 'feat' ? 'bg-gold-500 text-obsidian-950' : 'text-slate-400'
+                    }`}
+                  >
+                    选择专长 (Feat)
+                  </button>
+                </div>
+              </div>
+
+              {asiMode === 'asi' ? (
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-slate-400">属性点 +1（第一项）</span>
+                    <select
+                      value={asiPick1}
+                      onChange={(e) => setAsiPick1(e.target.value as AbilityKey)}
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1.5 text-slate-100"
+                    >
+                      {ASI_ABILITIES.map((k) => (
+                        <option key={k} value={k}>
+                          {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}）
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-slate-400">属性点 +1（第二项，可重复选同一项 +2）</span>
+                    <select
+                      value={asiPick2}
+                      onChange={(e) => setAsiPick2(e.target.value as AbilityKey)}
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1.5 text-slate-100"
+                    >
+                      {ASI_ABILITIES.map((k) => (
+                        <option key={k} value={k}>
+                          {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}）
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    {SRD_FEATS.map((ft) => (
+                      <button
+                        key={ft.id}
+                        type="button"
+                        onClick={() => setPickedFeatId(ft.id)}
+                        className={`rounded-xl border p-2.5 text-left transition ${
+                          pickedFeatId === ft.id
+                            ? 'border-gold-400 bg-gold-500/15'
+                            : 'border-obsidian-700 bg-obsidian-900 hover:border-gold-500/40'
+                        }`}
+                      >
+                        <div className="font-bold text-gold-200">{ft.name}</div>
+                        <p className="mt-0.5 text-[11px] text-slate-400">{ft.summary}</p>
+                      </button>
+                    ))}
+                  </div>
+                  {chosenFeat?.chooseSaveAbility && (
+                    <div className="flex items-center gap-2 rounded-lg border border-gold-500/40 bg-obsidian-900 px-3 py-2">
+                      <span className="font-bold text-gold-300">强韧专长属性 +1 并获得该项豁免熟练：</span>
+                      <select
+                        value={resilientAbility}
+                        onChange={(e) => setResilientAbility(e.target.value as AbilityKey)}
+                        className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1 text-slate-100"
+                      >
+                        {ASI_ABILITIES.map((k) => (
+                          <option key={k} value={k}>
+                            {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}）
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* New Spells Learning for Casters */}
+          {(learnableCantrips.length > 0 || learnableLeveled.length > 0) && (
+            <div className="rounded-xl border border-purple-500/35 bg-purple-950/15 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-bold text-purple-200">
+                  <BookOpen className="h-4 w-4 text-purple-400" />
+                  本级新学习法术
+                </span>
+                <span className="text-[11px] text-purple-300/90">
+                  {spellQuota.cantrips > 0 ? `戏法最多选 ${spellQuota.cantrips} 道` : ''}
+                  {spellQuota.cantrips > 0 && spellQuota.leveledSpells > 0 ? ' · ' : ''}
+                  {spellQuota.leveledSpells > 0 ? `环阶法术最多选 ${spellQuota.leveledSpells} 道` : ''}
+                </span>
+              </div>
+
+              {learnableCantrips.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-300">0 环戏法</span>
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono font-bold ${
+                        pickedCantripCount >= spellQuota.cantrips
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-purple-500/20 text-purple-200'
+                      }`}
+                    >
+                      已选 {pickedCantripCount} / {spellQuota.cantrips}
+                    </span>
+                  </div>
+                  <div className="grid max-h-32 grid-cols-2 gap-2 overflow-y-auto pr-1">
+                    {learnableCantrips.map((sp) => {
+                      const checked = pickedNewSpellIds.includes(sp.id);
+                      const locked = !checked && pickedCantripCount >= spellQuota.cantrips;
+                      return (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          disabled={locked}
+                          onClick={() => toggleQuotaSpell(sp.id, true)}
+                          className={`flex flex-col items-start rounded-xl border p-2 text-left transition ${
+                            checked
+                              ? 'border-purple-400 bg-purple-500/25 text-purple-100'
+                              : locked
+                                ? 'border-obsidian-800 bg-obsidian-950/40 text-slate-500 opacity-45 cursor-not-allowed'
+                                : 'border-obsidian-700 bg-obsidian-900/90 text-slate-300 hover:border-purple-500/40'
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between">
+                            <span className="font-bold">{sp.name}</span>
+                            {sp.concentration && <Flame className="h-3 w-3 text-amber-400" />}
+                          </div>
+                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">{sp.summary}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {learnableLeveled.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-300">
+                      有环法术（最高 {spellProg.maxSpellLevel} 环）
+                    </span>
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono font-bold ${
+                        pickedLeveledCount >= spellQuota.leveledSpells
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-purple-500/20 text-purple-200'
+                      }`}
+                    >
+                      已选 {pickedLeveledCount} / {spellQuota.leveledSpells}
+                    </span>
+                  </div>
+                  <div className="grid max-h-48 grid-cols-2 gap-2 overflow-y-auto pr-1">
+                    {learnableLeveled.map((sp) => {
+                      const checked = pickedNewSpellIds.includes(sp.id);
+                      const locked = !checked && pickedLeveledCount >= spellQuota.leveledSpells;
+                      return (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          disabled={locked}
+                          onClick={() => toggleQuotaSpell(sp.id, false)}
+                          className={`flex flex-col items-start rounded-xl border p-2 text-left transition ${
+                            checked
+                              ? 'border-purple-400 bg-purple-500/25 text-purple-100'
+                              : locked
+                                ? 'border-obsidian-800 bg-obsidian-950/40 text-slate-500 opacity-45 cursor-not-allowed'
+                                : 'border-obsidian-700 bg-obsidian-900/90 text-slate-300 hover:border-purple-500/40'
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between">
+                            <span className="font-bold">
+                              {sp.name}{' '}
+                              <span className="rounded bg-obsidian-950 px-1 text-[10px] text-purple-300">
+                                {sp.level}环
+                              </span>
+                            </span>
+                            {sp.concentration && <Flame className="h-3 w-3 text-amber-400" />}
+                          </div>
+                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">{sp.summary}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Bard Magical Secrets (Cross-Class 2 Spells!) */}
+          {levelInfo.magicalSecretsCount > 0 && magicalSecretCandidates.length > 0 && (
+            <div className="rounded-xl border border-gold-500/40 bg-gold-500/10 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-gold-200">
+                  ✨ 魔法秘密（跨职业任选 {levelInfo.magicalSecretsCount} 道法术，最高 {spellProg.maxSpellLevel} 环）
+                </span>
+                <span className="font-mono text-gold-300">
+                  {pickedMagicalSecrets.length} / {levelInfo.magicalSecretsCount}
+                </span>
+              </div>
+              <div className="grid max-h-44 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+                {magicalSecretCandidates.map((sp) => {
+                  const active = pickedMagicalSecrets.includes(sp.id);
+                  return (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() =>
+                        toggleMultiPick(
+                          sp.id,
+                          pickedMagicalSecrets,
+                          setPickedMagicalSecrets,
+                          levelInfo.magicalSecretsCount
+                        )
+                      }
+                      className={`rounded-lg border p-2 text-left transition ${
+                        active
+                          ? 'border-gold-400 bg-gold-500/20 text-gold-100'
+                          : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-bold">
+                        <span>{sp.name}</span>
+                        <span className="text-[10px] text-gold-300">{sp.level === 0 ? '戏法' : `${sp.level}环`}</span>
+                      </div>
+                      <p className="line-clamp-1 text-[10px] text-slate-400">{sp.summary}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Warlock Mystic Arcanum (Lv.11/13/15/17 -> 6/7/8/9th Spell) */}
+          {levelInfo.mysticArcanumLevel && arcanumCandidates.length > 0 && (
+            <div className="rounded-xl border border-purple-500/50 bg-purple-950/30 p-3.5 space-y-2">
+              <div className="font-bold text-purple-200">
+                🔮 秘法奥义（选择 1 道 {levelInfo.mysticArcanumLevel} 环法术，每长休免费施放 1 次）
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {arcanumCandidates.map((sp) => (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => setPickedArcanumId(sp.id)}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      pickedArcanumId === sp.id
+                        ? 'border-purple-400 bg-purple-500/25 text-purple-100'
+                        : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                    }`}
+                  >
+                    <div className="font-bold">{sp.name}</div>
+                    <p className="mt-0.5 text-[10px] text-slate-400">{sp.summary}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Known-Caster Optional 1-for-1 Spell Swap */}
+          {levelInfo.canSwapSpell && swappableExistingSpells.length > 0 && (
+            <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-3 space-y-2">
+              <div className="font-bold text-slate-200">可选：替换 1 道旧法术</div>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={swapOutSpellId}
+                  onChange={(e) => {
+                    setSwapOutSpellId(e.target.value);
+                    setSwapInSpellId('');
+                  }}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1.5 text-slate-200"
+                >
+                  <option value="">不替换旧法术</option>
+                  {swappableExistingSpells.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      遗忘：{sp.name} ({sp.level}环)
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={swapInSpellId}
+                  disabled={!swapOutSpellId}
+                  onChange={(e) => setSwapInSpellId(e.target.value)}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1.5 text-slate-200 disabled:opacity-40"
+                >
+                  <option value="">选择替换为的新法术…</option>
+                  {swapInCandidates.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      习得：{sp.name} ({sp.level}环)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {/* Final Step: HP Gain Choice */}
+          <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-3.5 space-y-2">
+            {missingRequired.length > 0 && (
+              <div className="rounded-lg border border-rose-500/50 bg-crimson-950/50 px-3 py-1.5 text-[11px] font-semibold text-rose-200">
+                请先完成必选项：{missingRequired.join('、')}
+              </div>
+            )}
+            <div className="font-bold text-slate-200">
+              选择生命值成长方式并完成升级（生命骰 d{character.hitDie}，体质修正 {formatSigned(conMod)}
+              {retroactiveConHp > 0 ? `，体质提升追溯 +${retroactiveConHp} HP` : ''}
+              {toughBonus > 0 ? `，健壮专长 +${toughBonus} HP` : ''}）：
+            </div>
+            <div className="grid grid-cols-2 gap-3 pt-1">
               <button
                 type="button"
+                disabled={missingRequired.length > 0}
                 onClick={() => applyLevelUp(avgGain, '取平均值')}
-                className="flex flex-col items-center rounded-xl border border-emerald-500/50 bg-emerald-500/15 p-3 text-emerald-200 hover:bg-emerald-500/25"
+                className="flex flex-col items-center rounded-xl border border-emerald-500/50 bg-emerald-500/15 p-3 text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <span className="font-bold">取 5e 平均值</span>
+                <span className="font-bold">取平均值并完成升级</span>
                 <span className="mt-1 font-mono text-lg font-extrabold text-emerald-300">
                   +{avgGain} HP
-                </span>
-                <span className="text-[10px] text-emerald-200/70">
-                  ({calcHitDieAverage(character.hitDie)} {formatSigned(conMod)})
                 </span>
               </button>
 
               <button
                 type="button"
-                disabled={rolling}
+                disabled={rolling || missingRequired.length > 0}
                 onClick={handleRollHitDie}
-                className="flex flex-col items-center rounded-xl border border-gold-500/50 bg-gold-500/15 p-3 text-gold-200 hover:bg-gold-500/25 disabled:opacity-50"
+                className="flex flex-col items-center rounded-xl border border-gold-500/50 bg-gold-500/15 p-3 text-gold-200 transition hover:bg-gold-500/25 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <span className="flex items-center gap-1 font-bold">
                   <Dices className="h-3.5 w-3.5" />
-                  掷生命骰
+                  掷生命骰并完成升级
                 </span>
                 <span className="mt-1 font-mono text-lg font-extrabold text-gold-300">
                   1d{character.hitDie}{formatSigned(conMod)}
+                  {retroactiveConHp + toughBonus + draconicBonus > 0
+                    ? `+${retroactiveConHp + toughBonus + draconicBonus}`
+                    : ''}
                 </span>
-                <span className="text-[10px] text-gold-200/70">公开掷骰结算</span>
               </button>
             </div>
           </div>
@@ -162,17 +1433,27 @@ export const ShortRestModal: React.FC<{
     });
     if (!entry?.roll) return;
     const heal = Math.max(1, entry.roll.total);
-    updateCharacter((prev) => ({
-      ...prev,
-      hp: {
-        ...prev.hp,
-        current: Math.min(prev.hp.max, prev.hp.current + heal),
-      },
-      hitDice: {
-        ...prev.hitDice,
-        current: Math.max(0, prev.hitDice.current - 1),
-      },
-    }));
+    updateCharacter((prev) => {
+      const nextHp = Math.min(prev.hp.max, prev.hp.current + heal);
+      const wokeUp = prev.hp.current === 0 && nextHp > 0;
+      return {
+        ...prev,
+        hp: {
+          ...prev.hp,
+          current: nextHp,
+        },
+        hitDice: {
+          ...prev.hitDice,
+          current: Math.max(0, prev.hitDice.current - 1),
+        },
+        ...(wokeUp
+          ? {
+              conditions: (prev.conditions || []).filter((c) => c !== '昏迷'),
+              deathSaves: { successes: 0, failures: 0, stable: false },
+            }
+          : {}),
+      };
+    });
     setTotalHealed((h) => h + heal);
     setDiceSpent((d) => d + 1);
   };
@@ -235,7 +1516,6 @@ export const ShortRestModal: React.FC<{
             消耗 1 枚生命骰掷骰回血（1d{character.hitDie}{formatSigned(conMod)}）
           </button>
 
-          {/* Short Rest Recoverable Resources */}
           <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-3">
             <div className="mb-1.5 font-semibold text-slate-300">本次短休将恢复以下资源：</div>
             <ul className="space-y-1 text-slate-400">

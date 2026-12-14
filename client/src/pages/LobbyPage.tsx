@@ -176,7 +176,7 @@ export const LobbyPage: React.FC = () => {
                     PL 冒险玩家
                   </div>
                   <span className="mt-1 text-xs text-slate-400">
-                    5e 车卡向导、交互人物卡、移动己方棋子与防剧透视角
+                    角色创建向导、交互人物卡、操控己方棋子与战斗热键栏
                   </span>
                 </button>
               </div>

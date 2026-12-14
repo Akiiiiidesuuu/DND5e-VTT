@@ -1,0 +1,3321 @@
+import React, { useState } from 'react';
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Circle,
+  Dices,
+  Flame,
+  Footprints,
+  Heart,
+  RotateCcw,
+  Shield,
+  SkipForward,
+  Skull,
+  Sparkles,
+  Swords,
+  Triangle,
+  Zap,
+} from 'lucide-react';
+import {
+  ABILITY_LIST,
+  calcAbilityMod,
+  calcProficiencyBonus,
+  computeAttackAdvantage5e,
+  CONDITION_RULES,
+  createDefaultTurnEconomy,
+  doubleDamageDiceExpression,
+  evaluateActionRange5e,
+  evaluateOpportunityAttack5e,
+  formatSigned,
+  getBarbarianRageDamageBonus,
+  getChampionCritThreshold5e,
+  getCharacterMeleeReachFt,
+  getCharacterSkillBonus5e,
+  getMonkUnarmedDamageExpr,
+  hasPackTacticsAdvantage5e,
+  inferAttackRangeFt,
+  inferMultiattackCount,
+  isCombatantDead,
+  isCombatantIncapacitated,
+  parseRangeStringFt,
+  resolveMonsterActionTargetSpec,
+  resolveMonsterStatBlock,
+  resolveSpellMeta5e,
+  validateManualTargets5e,
+  validateTargetDisposition5e,
+  type ActionCostType,
+  type CharacterAttack,
+  type CharacterSpell,
+  type ClassResource,
+  type Combatant,
+  type ConditionTag,
+  type MonsterAction,
+  type SpellLevel,
+} from '@dnd-vtt/shared';
+import { getSocket } from '../../stores/socket';
+import { useVttStore } from '../../stores/useVttStore';
+import { PendingActionStrip, TargetSelectorBar } from './CombatResolutionStrip';
+
+const SPELL_LEVELS: SpellLevel[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+function actionCostBadge(cost?: ActionCostType): { label: string; cls: string } {
+  if (cost === 'bonus') return { label: '附赠', cls: 'bg-amber-500/25 text-amber-300 border-amber-400/50' };
+  if (cost === 'reaction') return { label: '反应', cls: 'bg-purple-500/25 text-purple-200 border-purple-400/50' };
+  if (cost === 'free') return { label: '免费', cls: 'bg-slate-700/60 text-slate-300 border-slate-500/40' };
+  return { label: '动作', cls: 'bg-emerald-500/25 text-emerald-300 border-emerald-400/50' };
+}
+
+export const CombatTurnDock: React.FC = () => {
+  const {
+    combat,
+    battleMap,
+    role,
+    clientId,
+    nickname,
+    character,
+    updateCharacter,
+    rollDice,
+    defaultAdvantage,
+    critAttackIds,
+    setCritAttack,
+    inspectedMonsterId,
+    setInspectedMonsterId,
+    selectedTargetId,
+    selectedTargetIds,
+    pendingHitAttack,
+    setPendingHitAttack,
+    setActiveStrikeQueue,
+    activeCombatBuffs,
+    setActiveCombatBuffs,
+    setAoePlacement,
+    oaWindow,
+    setOaWindow,
+    bardicInspirationDie,
+    bardicInspirationArmed,
+    setBardicInspirationArmed,
+    standUpFromProne,
+    spendTurnEconomy,
+    extraAttacksRemaining,
+    canAffordMyAction,
+    tryConsumeMyAction,
+    triggerClassResource,
+    canAffordFeatureAction,
+    triggerFeatureAction,
+    pushToast,
+    setActiveTab,
+  } = useVttStore();
+
+  const [collapsed, setCollapsed] = useState(false);
+  const [plTab, setPlTab] = useState<'actions' | 'spells' | 'resources'>('actions');
+  const [dmTab, setDmTab] = useState<'actions' | 'statblock'>('actions');
+  const [spellCastLevels, setSpellCastLevels] = useState<Record<string, SpellLevel>>({});
+  const [layOnHandsAmt, setLayOnHandsAmt] = useState(5);
+
+  const socket = getSocket();
+
+  const activeCombatant: Combatant | undefined =
+    combat.activeTurnIndex >= 0 ? combat.combatants[combat.activeTurnIndex] : undefined;
+
+  const inspectedMonster =
+    role === 'DM' && inspectedMonsterId
+      ? combat.combatants.find((c) => c.id === inspectedMonsterId && c.type === 'monster')
+      : undefined;
+
+  const myPcCombatant =
+    combat.combatants.find((c) => c.type === 'pc' && c.ownerClientId === clientId) ||
+    combat.combatants.find(
+      (c) => c.type === 'pc' && (c.name === character.name || c.name === nickname)
+    );
+
+  if (!activeCombatant && !inspectedMonster) {
+    return null;
+  }
+
+  const targetMonster =
+    role === 'DM'
+      ? inspectedMonster || (activeCombatant?.type === 'monster' ? activeCombatant : undefined)
+      : undefined;
+
+  const isMyPcTurn = Boolean(
+    activeCombatant &&
+      myPcCombatant &&
+      activeCombatant.id === myPcCombatant.id
+  );
+
+  // Shared DM Monster Opportunity Attack Handler & Banner (visible in both Mode A and Mode B during PL turns!)
+  const dmEligibleOaMonsters =
+    role === 'DM' && oaWindow
+      ? combat.combatants.filter(
+          (c) =>
+            c.type === 'monster' &&
+            oaWindow.eligibleCombatantIds.includes(c.id) &&
+            !isCombatantIncapacitated(c.conditions, c.hp).incapacitated &&
+            !c.conditions.includes('失明') &&
+            (c.turnEconomy?.reactions ?? 1) > 0
+        )
+      : [];
+
+  const handleDmMonsterOpportunityAttack = async (monster: Combatant, targetId: string) => {
+    const incap = isCombatantIncapacitated(monster.conditions, monster.hp);
+    if (incap.incapacitated) {
+      pushToast(`🚫 【${monster.name}】${incap.reason}，无法借机攻击`, 'error');
+      return;
+    }
+    if (monster.conditions.includes('失明')) {
+      pushToast(`🚫 【${monster.name}】处于失明状态，无法借机攻击`, 'error');
+      return;
+    }
+    const monEco = monster.turnEconomy || createDefaultTurnEconomy(monster.statBlock?.speed || 30);
+    if (monEco.reactions <= 0) {
+      pushToast(`🚫 【${monster.name}】本轮反应已用尽`, 'error');
+      return;
+    }
+    const targetCmb = combat.combatants.find((c) => c.id === targetId);
+    if (!targetCmb) return;
+
+    const monSb = resolveMonsterStatBlock(monster);
+    const meleeAct =
+      monSb.actions.find(
+        (a) => a.attackBonus !== undefined && parseRangeStringFt(a.range, 'melee').kind === 'melee'
+      ) || monSb.actions.find((a) => a.attackBonus !== undefined);
+    if (!meleeAct || meleeAct.attackBonus === undefined) {
+      pushToast(`【${monster.name}】没有可用的近战攻击动作`, 'warn');
+      return;
+    }
+
+    spendTurnEconomy(monster.id, 'reaction', -1);
+    setOaWindow(null);
+
+    const packAdv = hasPackTacticsAdvantage5e({
+      attacker: monster,
+      target: targetCmb,
+      battleMap,
+      combatants: combat.combatants,
+    });
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: monster.conditions,
+      targetConditions: targetCmb.conditions,
+      isMelee: true,
+      distanceFt: monster.meleeReachFt || 5,
+      userOverride:
+        defaultAdvantage !== 'normal' ? defaultAdvantage : packAdv ? 'advantage' : undefined,
+    });
+
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(meleeAct.attackBonus)}`,
+      label: `借机攻击 · ${meleeAct.name}命中检定`,
+      advantage: condEval.mode,
+      senderOverride: monster.name,
+      consumeInspiration: false,
+      meta: {
+        isAttack: true,
+        targetCombatantId: targetCmb.id,
+        attackAutoCrit: condEval.autoCritOnHit,
+        conditionAdvNote:
+          [condEval.summary, packAdv ? '集群战术优势' : ''].filter(Boolean).join(' | ') ||
+          undefined,
+      },
+    });
+
+    if (entry?.roll && meleeAct.damageExpr) {
+      const outcome: 'hit' | 'miss' = entry.meta?.attackHit ? 'hit' : 'miss';
+      setPendingHitAttack({
+        id: `ph-moa-${Date.now()}`,
+        actorKind: 'monster',
+        actorId: monster.id,
+        actorName: monster.name,
+        attackId: meleeAct.id,
+        attackName: `借机攻击 · ${meleeAct.name}`,
+        targetId: targetCmb.id,
+        targetName: targetCmb.name,
+        outcome,
+        rollTotal: entry.roll.total,
+        isCrit: Boolean(entry.roll.isCritSuccess),
+        isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
+        damageExpr: meleeAct.damageExpr,
+        damageType: meleeAct.damageType || '物理',
+        isWeaponAttack: true,
+        isMelee: true,
+      });
+      if (outcome === 'miss') {
+        pushToast(`❌ 【${monster.name}】借机攻击未命中【${targetCmb.name}】AC`, 'info');
+      }
+    }
+  };
+
+  const dmOaBanner =
+    role === 'DM' && oaWindow && dmEligibleOaMonsters.length > 0 ? (
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-400/50 bg-crimson-950/75 px-4 py-2 text-xs">
+        <div className="flex items-center gap-2 text-rose-100">
+          <Swords className="h-4 w-4 text-gold-300 animate-bounce" />
+          <span className="font-bold">
+            ⚡ 怪物借机攻击触发！【{oaWindow.moverName}】未撤离便离开怪物近战触及！
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {dmEligibleOaMonsters.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => handleDmMonsterOpportunityAttack(m, oaWindow.moverCombatantId)}
+              className="rounded-lg bg-gradient-to-r from-rose-500 to-gold-500 px-3 py-1 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+            >
+              ⚔️ {m.name} 借机攻击 [反应]
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setOaWindow(null)}
+            className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+          >
+            放弃
+          </button>
+        </div>
+      </div>
+    ) : null;
+
+  // ==========================================================
+  // MODE A: DM MONSTER STAT BLOCK & FULL 5E ACTION DOCK
+  // ==========================================================
+  if (role === 'DM' && targetMonster) {
+    // Always resolve a rich 5e StatBlock even for custom or legacy monsters
+    const sb = resolveMonsterStatBlock(targetMonster);
+    const eco = targetMonster.turnEconomy || createDefaultTurnEconomy(sb.speed || 30);
+    const isActiveTurn = activeCombatant?.id === targetMonster.id;
+    const monsterDead = (targetMonster.hp ?? 0) <= 0;
+    const monsterIncap = isCombatantIncapacitated(targetMonster.conditions, targetMonster.hp);
+    const primaryMelee =
+      sb.actions.find(
+        (a) => a.attackBonus !== undefined && parseRangeStringFt(a.range, 'melee').kind === 'melee'
+      ) || sb.actions.find((a) => a.attackBonus !== undefined) || sb.actions[0];
+    const multiLeft = targetMonster.multiattackRemaining || 0;
+    const primaryTarget = selectedTargetId
+      ? combat.combatants.find((c) => c.id === selectedTargetId)
+      : undefined;
+
+    const getMonsterActionRangeCheck = (act: MonsterAction) => {
+      if (!primaryTarget) return { status: 'no_tokens' as const };
+      const parsed = parseRangeStringFt(
+        act.range,
+        act.range && /远程|锥|球|线/.test(act.range) ? 'ranged' : 'melee'
+      );
+      return evaluateActionRange5e({
+        attacker: targetMonster,
+        target: primaryTarget,
+        battleMap,
+        combatants: combat.combatants,
+        range: parsed,
+        isAttackRoll: act.attackBonus !== undefined,
+      });
+    };
+
+    const canMonsterAfford = (act: MonsterAction | ActionCostType): boolean => {
+      if (monsterDead || monsterIncap.incapacitated) return false;
+      const cost = typeof act === 'string' ? act : act.actionCost;
+      if (!isActiveTurn && combat.activeTurnIndex >= 0 && cost !== 'reaction') {
+        return false;
+      }
+      const isWeaponAtk = typeof act !== 'string' && act.attackBonus !== undefined;
+      if (cost === 'free') return true;
+      if (cost === 'bonus') return eco.bonusActions > 0;
+      if (cost === 'reaction') return eco.reactions > 0;
+      if (isWeaponAtk && multiLeft > 0) return true;
+      return eco.actions > 0;
+    };
+
+    const spendMonsterCost = (act: MonsterAction | ActionCostType): boolean => {
+      if (monsterDead) {
+        pushToast(`💀 【${targetMonster.name}】已阵亡（0 HP），无法执行任何行动！`, 'error');
+        return false;
+      }
+      if (monsterIncap.incapacitated) {
+        pushToast(`🚫 【${targetMonster.name}】${monsterIncap.reason}，无法执行行动！`, 'error');
+        return false;
+      }
+      const cost = typeof act === 'string' ? act : act.actionCost;
+      if (!isActiveTurn && combat.activeTurnIndex >= 0 && cost !== 'reaction') {
+        pushToast(`⏳ 查阅模式：当前不是【${targetMonster.name}】的回合，仅可使用反应动作！`, 'warn');
+        return false;
+      }
+      const isWeaponAtk = typeof act !== 'string' && act.attackBonus !== undefined;
+      if (cost === 'free') return true;
+      if (cost === 'bonus') {
+        if (eco.bonusActions <= 0) {
+          pushToast('🚫 该怪物本回合附赠动作已用尽（可点橙三角手动恢复）', 'error');
+          return false;
+        }
+        spendTurnEconomy(targetMonster.id, 'bonus', -1);
+        return true;
+      }
+      if (cost === 'reaction') {
+        if (eco.reactions <= 0) {
+          pushToast('🚫 该怪物本轮反应已用尽（可点紫反应图标手动恢复）', 'error');
+          return false;
+        }
+        spendTurnEconomy(targetMonster.id, 'reaction', -1);
+        return true;
+      }
+      if (isWeaponAtk && multiLeft > 0) {
+        socket.emit('combat:set-turn-flags', {
+          combatantId: targetMonster.id,
+          multiattackRemaining: Math.max(0, multiLeft - 1),
+        });
+        return true;
+      }
+      if (eco.actions <= 0) {
+        pushToast('🚫 该怪物本回合标准动作已用尽（多重攻击可先点多重攻击或点绿点恢复）', 'error');
+        return false;
+      }
+      spendTurnEconomy(targetMonster.id, 'action', -1);
+      return true;
+    };
+
+    const handleMonsterAttackHit = async (act: MonsterAction, forceMapAoe = false) => {
+      // Multiattack action: spends 1 Action and unlocks N follow-up weapon attacks!
+      const multiCount = inferMultiattackCount(act);
+      if (multiCount > 0 && act.attackBonus === undefined) {
+        if (!spendMonsterCost('action')) return;
+        socket.emit('combat:set-turn-flags', {
+          combatantId: targetMonster.id,
+          multiattackRemaining: multiCount,
+        });
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `${targetMonster.name} 发动【${act.name}】，本回合解锁 ${multiCount} 次武器攻击！`,
+        });
+        pushToast(`⚔️ ${targetMonster.name} 多重攻击已解锁 ${multiCount} 次攻击！`, 'gold');
+        return;
+      }
+
+      const { spec: monSpec, castRangeFt: monRangeFt } = resolveMonsterActionTargetSpec(act);
+      const lockedCombatants = selectedTargetIds
+        .map((id) => combat.combatants.find((c) => c.id === id))
+        .filter((c): c is Combatant => Boolean(c));
+
+      // AoE Monster Ability (e.g. Young Red Dragon 30ft Cone Fire Breath!)
+      if (act.saveAbility && act.saveDc && monSpec.mode === 'aoe') {
+        const executeBreath = (targetIds: string[]) => {
+          if (!spendMonsterCost(act)) return;
+          if (targetIds.length > 0) {
+            const inferredCond = act.description?.includes('倒地')
+              ? ('倒地' as ConditionTag)
+              : act.description?.includes('麻痹')
+                ? ('麻痹' as ConditionTag)
+                : act.description?.includes('恐慌')
+                  ? ('恐慌' as ConditionTag)
+                  : undefined;
+            socket.emit('combat:initiate-save', {
+              sourceName: targetMonster.name,
+              effectName: act.name,
+              targetCombatantIds: targetIds,
+              saveAbility: act.saveAbility!,
+              saveDc: act.saveDc!,
+              damageExpr: act.damageExpr,
+              damageType: act.damageType,
+              saveHalfOnSuccess: true,
+              applyConditionOnFail: inferredCond,
+            });
+            pushToast(`🔥 已对 ${targetIds.length} 个目标发起【${act.name}】豁免！`, 'gold');
+          } else if (act.damageExpr) {
+            rollDice({
+              expression: act.damageExpr,
+              label: `${act.name}（DC ${act.saveDc} · 范围内无目标）`,
+              advantage: 'normal',
+              senderOverride: targetMonster.name,
+              consumeInspiration: false,
+            });
+          }
+        };
+
+        const hasMapTokens = Boolean(battleMap && battleMap.tokens.length > 0);
+        if (hasMapTokens && (forceMapAoe || lockedCombatants.length === 0)) {
+          setActiveTab('map');
+          setAoePlacement({
+            id: `aoe-mon-${Date.now()}`,
+            label: `${targetMonster.name} · ${act.name}`,
+            shape: monSpec.aoeShape || 'cone',
+            sizeFt: monSpec.aoeSizeFt || 30,
+            castRangeFt: monRangeFt,
+            originMode: monSpec.aoeOrigin || 'self',
+            actorCombatantId: targetMonster.id,
+            actorName: targetMonster.name,
+            excludeCaster: true,
+            onConfirm: executeBreath,
+          });
+          pushToast(`🗺️ 请在战棋地图旋转/定位【${act.name}】范围模板（左键确认 / Esc 取消）`, 'gold');
+          return;
+        }
+
+        // Manual multi-target geometric check!
+        const geoCheck = validateManualTargets5e({
+          actionName: act.name,
+          attacker: targetMonster,
+          targets: lockedCombatants,
+          battleMap,
+          spec: monSpec,
+          castRangeFt: monRangeFt,
+        });
+        if (!geoCheck.ok) {
+          pushToast(`🚫 范围不合法：${geoCheck.reason}`, 'error');
+          return;
+        }
+        executeBreath(selectedTargetIds);
+        return;
+      }
+
+      // Single-target enforcement for monster weapon attacks!
+      if (act.attackBonus !== undefined && lockedCombatants.length > 1) {
+        pushToast(`🚫 【${act.name}】为单体攻击，不能同时锁定 ${lockedCombatants.length} 个目标！`, 'error');
+        return;
+      }
+
+      // Check 5e Range/Reach BEFORE spending resources!
+      const rangeCheck = getMonsterActionRangeCheck(act);
+      if (rangeCheck.status === 'out_of_range') {
+        pushToast(`🚫 超出射程/触及：${rangeCheck.reason}`, 'error');
+        return;
+      }
+
+      if (!spendMonsterCost(act)) return;
+
+      if (act.attackBonus !== undefined) {
+        const parsed = parseRangeStringFt(act.range, 'melee');
+        const packAdv = hasPackTacticsAdvantage5e({
+          attacker: targetMonster,
+          target: primaryTarget,
+          battleMap,
+          combatants: combat.combatants,
+        });
+        const condEval = computeAttackAdvantage5e({
+          attackerConditions: targetMonster.conditions,
+          targetConditions: primaryTarget?.conditions,
+          isMelee: parsed.kind === 'melee',
+          distanceFt: rangeCheck.distanceFt,
+          rangeDisadvantageReason:
+            rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+          userOverride:
+            defaultAdvantage !== 'normal'
+              ? defaultAdvantage
+              : packAdv
+                ? 'advantage'
+                : undefined,
+        });
+
+        const entry = await rollDice({
+          expression: `1d20${formatSigned(act.attackBonus)}`,
+          label: `${act.name} · 命中检定`,
+          advantage: condEval.mode,
+          senderOverride: targetMonster.name,
+          consumeInspiration: false,
+          meta: {
+            isAttack: true,
+            targetCombatantId: selectedTargetId || undefined,
+            attackAutoCrit: condEval.autoCritOnHit,
+            rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+            conditionAdvNote:
+              [condEval.summary, packAdv ? '集群战术优势' : ''].filter(Boolean).join(' | ') ||
+              undefined,
+          },
+        });
+
+        if (entry?.roll) {
+          const hitOutcome: 'hit' | 'miss' | 'untargeted' = !selectedTargetId
+            ? 'untargeted'
+            : entry.meta?.attackHit
+              ? 'hit'
+              : 'miss';
+          const inferredCond = act.description?.includes('倒地')
+            ? ('倒地' as ConditionTag)
+            : act.description?.includes('麻痹')
+              ? ('麻痹' as ConditionTag)
+              : undefined;
+
+          if (act.damageExpr) {
+            setPendingHitAttack({
+              id: `ph-${Date.now()}`,
+              actorKind: 'monster',
+              actorId: targetMonster.id,
+              actorName: targetMonster.name,
+              attackId: act.id,
+              attackName: act.name,
+              targetId: selectedTargetId || undefined,
+              targetName: primaryTarget?.name,
+              outcome: hitOutcome,
+              rollTotal: entry.roll.total,
+              isCrit: Boolean(entry.roll.isCritSuccess),
+              isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
+              damageExpr: act.damageExpr,
+              damageType: act.damageType || '物理',
+              isWeaponAttack: true,
+              isMelee: parsed.kind === 'melee',
+              saveAbility: act.saveAbility,
+              saveDc: act.saveDc,
+              applyConditionOnFail: inferredCond,
+            });
+          }
+
+          if (hitOutcome === 'hit' && (entry.roll.isCritSuccess || condEval.autoCritOnHit)) {
+            pushToast(`🔥 ${targetMonster.name} 的【${act.name}】重击命中！请点击上方「掷重击伤害」！`, 'gold');
+          } else if (hitOutcome === 'miss') {
+            pushToast(`❌ ${targetMonster.name} 的【${act.name}】未命中目标 AC，伤害已锁定`, 'info');
+          }
+        }
+      } else if (act.saveAbility && act.saveDc) {
+        // Save-First & Multi-Target (AoE) Monster Breath / Special!
+        const targets = selectedTargetIds.length > 0 ? selectedTargetIds : [];
+        if (targets.length > 0) {
+          const inferredCond = act.description?.includes('倒地')
+            ? ('倒地' as ConditionTag)
+            : act.description?.includes('麻痹')
+              ? ('麻痹' as ConditionTag)
+              : act.description?.includes('恐慌')
+                ? ('恐慌' as ConditionTag)
+                : undefined;
+          socket.emit('combat:initiate-save', {
+            sourceName: targetMonster.name,
+            effectName: act.name,
+            targetCombatantIds: targets,
+            saveAbility: act.saveAbility,
+            saveDc: act.saveDc,
+            damageExpr: act.damageExpr,
+            damageType: act.damageType,
+            saveHalfOnSuccess: true,
+            applyConditionOnFail: inferredCond,
+          });
+          pushToast(`🔥 已对 ${targets.length} 个目标发起【${act.name}】豁免（豁免后统一掷伤）！`, 'gold');
+        } else if (act.damageExpr) {
+          await rollDice({
+            expression: act.damageExpr,
+            label: `${act.name}（DC ${act.saveDc} · 未锁定目标）`,
+            advantage: 'normal',
+            senderOverride: targetMonster.name,
+            consumeInspiration: false,
+          });
+        }
+      } else if (/躲藏/.test(act.name)) {
+        const stealth =
+          sb.skills?.find((s) => s.key === 'stealth')?.bonus ??
+          calcAbilityMod(sb.abilities.dex);
+        await rollDice({
+          expression: `1d20${formatSigned(stealth)}`,
+          label: `${act.name}（隐匿检定）`,
+          senderOverride: targetMonster.name,
+          consumeInspiration: false,
+        });
+      } else if (/撤离/.test(act.name)) {
+        socket.emit('combat:set-turn-flags', {
+          combatantId: targetMonster.id,
+          disengaged: true,
+        });
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `${targetMonster.name} 使用【${act.name}】，本回合移动不触发借机攻击！`,
+        });
+        pushToast(`🏃 ${targetMonster.name} 已进入撤离状态（本回合免借机）`, 'gold');
+      } else if (/冲锋/.test(act.name)) {
+        spendTurnEconomy(targetMonster.id, 'movement', eco.maxMovement);
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `${targetMonster.name} 使用【${act.name}】，向敌人额外获得 +${eco.maxMovement} 尺移动力！`,
+        });
+      } else {
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} 执行动作`,
+          content: `${targetMonster.name} 使用了【${act.name}】${act.description ? `：${act.description}` : ''}`,
+        });
+      }
+    };
+
+    const handleMonsterContested = async (
+      kind: 'grapple' | 'shove',
+      shoveMode: 'prone' | 'push' = 'prone'
+    ) => {
+      const actionLabel =
+        kind === 'grapple' ? '擒抱' : shoveMode === 'push' ? '推撞击退' : '推撞倒地';
+      if (selectedTargetIds.length !== 1 || !primaryTarget) {
+        pushToast(`🚫 【${actionLabel}】须先锁定且仅锁定 1 名 5 尺内的敌对目标！`, 'error');
+        return;
+      }
+      const disp = validateTargetDisposition5e({
+        actionName: actionLabel,
+        actor: targetMonster,
+        target: primaryTarget,
+        disposition: 'enemy',
+        allowDeadTarget: false,
+      });
+      if (!disp.ok) {
+        pushToast(`🚫 ${disp.reason}`, 'error');
+        return;
+      }
+      const rangeRes = evaluateActionRange5e({
+        attacker: targetMonster,
+        target: primaryTarget,
+        battleMap,
+        combatants: combat.combatants,
+        range: { kind: 'melee', normalFt: 5 },
+        isAttackRoll: false,
+      });
+      if (rangeRes.status === 'out_of_range') {
+        pushToast(`🚫 【${actionLabel}】须在 5 尺近战触及内：${rangeRes.reason}`, 'error');
+        return;
+      }
+      if (!spendMonsterCost('action')) return;
+      const entry = await rollDice({
+        expression: `1d20${formatSigned(monsterAthBonus)}`,
+        label:
+          kind === 'grapple'
+            ? '擒抱对抗 (运动检定)'
+            : shoveMode === 'push'
+              ? '推撞击退 5尺 (运动对抗)'
+              : '推撞倒地 (运动对抗)',
+        senderOverride: targetMonster.name,
+        consumeInspiration: false,
+      });
+      if (entry?.roll && primaryTarget) {
+        socket.emit('combat:initiate-save', {
+          sourceName: targetMonster.name,
+          effectName: actionLabel,
+          targetCombatantIds: [primaryTarget.id],
+          saveAbility: 'str',
+          saveDc: entry.roll.total,
+          applyConditionOnFail:
+            kind === 'grapple' ? '被擒抱' : shoveMode === 'prone' ? '倒地' : undefined,
+          contestedKind: kind,
+        });
+      }
+    };
+
+    const monsterAthBonus =
+      sb.skills?.find((s) => s.key === 'athletics')?.bonus ?? calcAbilityMod(sb.abilities.str);
+    const monsterStealthBonus =
+      sb.skills?.find((s) => s.key === 'stealth')?.bonus ?? calcAbilityMod(sb.abilities.dex);
+
+    return (
+      <div className="shrink-0 border-t-2 border-crimson-500/80 bg-gradient-to-b from-obsidian-900 via-obsidian-950 to-black text-xs shadow-2xl">
+        {/* Top Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-1.5">
+              <Skull className="h-4 w-4 text-rose-400" />
+              <span className="font-fantasy text-sm font-bold text-rose-200">
+                {targetMonster.name}
+              </span>
+              <span className="rounded bg-crimson-900/70 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                CR {sb.cr}
+              </span>
+              {isActiveTurn ? (
+                <span className="rounded bg-gold-500/25 px-1.5 py-0.5 text-[10px] font-bold text-gold-300 animate-pulse">
+                  ▶ 当前怪物回合
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setInspectedMonsterId(null)}
+                  className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                >
+                  查阅模式 · 关闭
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1 font-mono">
+              <Heart className="h-3.5 w-3.5 text-rose-400" />
+              <span className="font-bold text-white">
+                {targetMonster.hp ?? 0}/{targetMonster.maxHp ?? 0}
+              </span>
+              <Shield className="ml-1 h-3.5 w-3.5 text-sky-400" />
+              <span className="text-sky-200">{targetMonster.ac ?? sb.ac}</span>
+            </div>
+
+            <EconomyGemsBar
+              eco={eco}
+              onSpend={(kind, delta) => spendTurnEconomy(targetMonster.id, kind, delta)}
+            />
+
+            {multiLeft > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-gold-400 bg-gold-500/20 px-2 py-1 font-mono text-[11px] font-bold text-gold-300">
+                ⚔️ 多重攻击剩余 {multiLeft} 次
+              </span>
+            )}
+
+            {targetMonster.disengaged && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-sky-400/60 bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                🏃 已撤离 · 免借机
+              </span>
+            )}
+
+            {isCombatantIncapacitated(targetMonster.conditions, targetMonster.hp).incapacitated && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-rose-400/70 bg-crimson-900/70 px-2 py-0.5 text-[10px] font-bold text-rose-200">
+                ⚠️ {isCombatantIncapacitated(targetMonster.conditions, targetMonster.hp).reason}
+              </span>
+            )}
+
+            {targetMonster.conditions.includes('倒地') &&
+              isActiveTurn &&
+              !monsterDead &&
+              !monsterIncap.incapacitated && (
+                <button
+                  type="button"
+                  disabled={eco.movementRemaining < Math.ceil(eco.maxMovement / 2)}
+                  onClick={() =>
+                    socket.emit('combat:stand-up-prone', { combatantId: targetMonster.id })
+                  }
+                  title={`消耗一半移动速度（${Math.ceil(eco.maxMovement / 2)} 尺）从倒地起身`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  🧍 起身 (-{Math.ceil(eco.maxMovement / 2)}尺)
+                </button>
+              )}
+
+            {/* Multi-Target Selector & DM Quick-Pull Online PLs */}
+            <TargetSelectorBar actorCombatant={targetMonster} />
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <div className="inline-flex rounded-lg border border-obsidian-700 bg-obsidian-950 p-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDmTab('actions');
+                  setCollapsed(false);
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold ${
+                  dmTab === 'actions' ? 'bg-crimson-700/70 text-rose-100' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                ⚔️ 怪物动作与 5e 战术 ({sb.actions.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDmTab('statblock');
+                  setCollapsed(false);
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold ${
+                  dmTab === 'statblock' ? 'bg-crimson-700/70 text-rose-100' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                📜 属性 / 豁免 / 技能 / 特质
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => socket.emit('combat:next-turn')}
+              className="inline-flex items-center gap-1 rounded-xl bg-gradient-to-r from-gold-600 to-gold-500 px-3 py-1.5 font-extrabold text-obsidian-950 shadow-gold hover:brightness-110"
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+              下一回合
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCollapsed((v) => !v)}
+              className="rounded-lg border border-obsidian-700 bg-obsidian-900 p-1.5 text-slate-400 hover:text-white"
+            >
+              {collapsed ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Two-Step Gated Hit & Save-First AoE Confirmation Strip */}
+        <PendingActionStrip />
+        {dmOaBanner}
+
+        {/* Dead Monster Exclusive Lock Banner (0 HP -> cannot act, move, or react) */}
+        {!collapsed && dmTab === 'actions' && monsterDead && (
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-crimson-950/60 px-4 py-3">
+            <div className="flex items-center gap-2 text-rose-200">
+              <Skull className="h-5 w-5 text-rose-400" />
+              <div>
+                <div className="font-bold">
+                  💀【{targetMonster.name}】已阵亡（0 HP）— 无法再执行任何动作、移动或反应
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  先攻推进将自动跳过已阵亡怪物；如需复活或撤销误伤，可在日志点「撤销」或在先攻栏加血
+                </div>
+              </div>
+            </div>
+            {isActiveTurn && (
+              <button
+                type="button"
+                onClick={() => socket.emit('combat:next-turn')}
+                className="inline-flex items-center gap-1 rounded-xl bg-gold-500 px-3.5 py-1.5 font-extrabold text-obsidian-950 hover:bg-gold-400"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+                跳过至下一回合
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Full-HP Incapacitated Monster Lock Banner (Paralyzed / Stunned / Unconscious) */}
+        {!collapsed && dmTab === 'actions' && !monsterDead && monsterIncap.incapacitated && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-crimson-950/45 px-4 py-2.5">
+            <span className="font-bold text-rose-200">
+              🚫【{targetMonster.name}】{monsterIncap.reason} — 无法执行动作、附赠动作或反应（可切至属性页进行回合末摆脱豁免）
+            </span>
+          </div>
+        )}
+
+        {/* Expanded Monster Body */}
+        {!collapsed && (dmTab === 'statblock' || (!monsterDead && !monsterIncap.incapacitated)) && (
+          <div className="max-h-60 space-y-2.5 overflow-y-auto px-3 py-2.5">
+            {dmTab === 'actions' && (
+              <>
+                {!isActiveTurn && combat.activeTurnIndex >= 0 && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-950/35 px-2.5 py-1 text-[11px] text-amber-200">
+                    ⏳ 查阅模式：当前是【{activeCombatant?.name}】的回合，非本怪物回合仅可触发反应技（主动作与附赠动作已锁定）。
+                  </div>
+                )}
+                {/* Monster-Specific Attacks & Special Actions */}
+                <div className="flex flex-wrap items-stretch gap-2">
+                  {sb.actions.map((act) => {
+                    const badge = actionCostBadge(act.actionCost);
+                    const rangeCheck = getMonsterActionRangeCheck(act);
+                    const outOfRange = rangeCheck.status === 'out_of_range';
+                    const affordable = canMonsterAfford(act);
+                    const isMultiBtn = inferMultiattackCount(act) > 0 && act.attackBonus === undefined;
+                    const isPendingHitForThis =
+                      pendingHitAttack?.actorId === targetMonster.id &&
+                      pendingHitAttack?.attackId === act.id &&
+                      pendingHitAttack?.outcome !== 'miss';
+
+                    return (
+                      <div
+                        key={act.id}
+                        className={`flex min-w-[205px] max-w-[270px] flex-col justify-between rounded-xl border p-2.5 transition ${
+                          isPendingHitForThis
+                            ? 'border-emerald-400 bg-emerald-950/30 shadow-gold'
+                            : outOfRange
+                              ? 'border-obsidian-800 bg-obsidian-950/60 opacity-75'
+                              : 'border-obsidian-700 bg-obsidian-900/90'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="truncate font-bold text-slate-100">{act.name}</span>
+                            <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                              {badge.label}
+                            </span>
+                          </div>
+                          {act.range && <div className="text-[10px] text-slate-400">{act.range}</div>}
+                          {rangeCheck.status === 'out_of_range' && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-rose-400">
+                              🚫 {rangeCheck.reason}
+                            </div>
+                          )}
+                          {rangeCheck.status === 'disadvantage' && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-amber-300">
+                              ⚠️ {rangeCheck.reason}
+                            </div>
+                          )}
+                          {act.description && (
+                            <p className="mt-1 line-clamp-2 text-[10px] text-slate-400">{act.description}</p>
+                          )}
+                        </div>
+
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!affordable || outOfRange}
+                            title={
+                              outOfRange
+                                ? rangeCheck.reason
+                                : !affordable
+                                  ? '动作资源不足'
+                                  : undefined
+                            }
+                            onClick={() => handleMonsterAttackHit(act)}
+                            className={`flex-1 rounded-lg border px-2 py-1 font-mono font-bold transition disabled:cursor-not-allowed disabled:opacity-35 ${
+                              isMultiBtn
+                                ? 'border-gold-500/60 bg-gold-500/20 text-gold-200 hover:bg-gold-500/35'
+                                : 'border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/30'
+                            }`}
+                          >
+                            {outOfRange
+                              ? '超出射程'
+                              : !affordable
+                                ? '资源不足'
+                                : act.attackBonus !== undefined
+                                  ? `① 掷命中 ${formatSigned(act.attackBonus)}`
+                                  : act.saveDc
+                                    ? `① 发起豁免 (DC ${act.saveDc})`
+                                    : '执行'}
+                          </button>
+                          {resolveMonsterActionTargetSpec(act).spec.mode === 'aoe' &&
+                            battleMap &&
+                            battleMap.tokens.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={!affordable}
+                                onClick={() => handleMonsterAttackHit(act, true)}
+                                title="在战棋地图上直接旋转/放置可视化范围圈框选目标"
+                                className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-35"
+                              >
+                                🗺️ 放圈
+                              </button>
+                            )}
+                          {act.damageExpr && (
+                            <span
+                              title="命中或豁免结算后请在上方结算条点击「掷伤害」"
+                              className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-[10px] text-slate-400"
+                            >
+                              {act.damageExpr}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Complete D&D 5e PHB Chapter 9 Universal Combat Actions */}
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-obsidian-800 bg-obsidian-900/70 px-2.5 py-2">
+                  <span className="mr-1 text-[10px] font-bold text-slate-400">标准战斗动作：</span>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => {
+                      if (!spendMonsterCost('action')) return;
+                      spendTurnEconomy(targetMonster.id, 'movement', eco.maxMovement);
+                      socket.emit('log:system-note', {
+                        title: '疾走 (Dash)',
+                        content: `${targetMonster.name} 消耗 1 动作疾走，获得 +${eco.maxMovement} 尺移动力。`,
+                      });
+                    }}
+                    className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-900/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    疾走 (+{eco.maxMovement}尺)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => {
+                      if (!spendMonsterCost('action')) return;
+                      socket.emit('combat:set-turn-flags', {
+                        combatantId: targetMonster.id,
+                        disengaged: true,
+                      });
+                      socket.emit('log:system-note', {
+                        title: '撤离 (Disengage)',
+                        content: `${targetMonster.name} 消耗 1 动作撤离，本回合移动不触发借机攻击。`,
+                      });
+                      pushToast(`🏃 ${targetMonster.name} 已撤离（本回合免借机）`, 'gold');
+                    }}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    撤离
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => {
+                      if (!spendMonsterCost('action')) return;
+                      const nextConds = Array.from(new Set([...targetMonster.conditions, '回避' as ConditionTag]));
+                      socket.emit('combat:update-combatant', {
+                        combatantId: targetMonster.id,
+                        patch: { conditions: nextConds },
+                      });
+                      socket.emit('log:system-note', {
+                        title: '回避 (Dodge)',
+                        content: `${targetMonster.name} 消耗 1 动作进入【回避】状态：下回合前对其攻击自动劣势、敏捷豁免自动优势！`,
+                      });
+                    }}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    回避
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => {
+                      if (!spendMonsterCost('action')) return;
+                      socket.emit('log:system-note', {
+                        title: '协助 (Help)',
+                        content: `${targetMonster.name} 消耗 1 动作协助盟友，令下一次对 5 尺内敌人的攻击获得优势。`,
+                      });
+                    }}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    协助
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => {
+                      if (!spendMonsterCost('action')) return;
+                      rollDice({
+                        expression: `1d20${formatSigned(monsterStealthBonus)}`,
+                        label: '躲藏 (隐匿检定)',
+                        senderOverride: targetMonster.name,
+                        consumeInspiration: false,
+                      });
+                    }}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    躲藏 (隐匿{formatSigned(monsterStealthBonus)})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => handleMonsterContested('grapple')}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-amber-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    擒抱 (运动{formatSigned(monsterAthBonus)})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => handleMonsterContested('shove', 'prone')}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-amber-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    推撞倒地 (运动{formatSigned(monsterAthBonus)})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => handleMonsterContested('shove', 'push')}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-amber-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    推撞击退5尺
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMonsterAfford('action')}
+                    onClick={() => {
+                      if (!spendMonsterCost('action')) return;
+                      socket.emit('log:system-note', {
+                        title: '预备动作 (Ready)',
+                        content: `${targetMonster.name} 消耗 1 动作进入【预备】状态，将在触发条件满足时以反应行动。`,
+                      });
+                    }}
+                    className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    预备
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      !canMonsterAfford('reaction') ||
+                      targetMonster.conditions.includes('失明') ||
+                      !primaryTarget
+                    }
+                    title={
+                      !canMonsterAfford('reaction')
+                        ? '本轮反应已用尽或处于失能'
+                        : targetMonster.conditions.includes('失明')
+                          ? '失明状态无法发动借机攻击'
+                          : !primaryTarget
+                            ? '请先锁定 1 名处于近战触及内的敌对目标'
+                            : `用 ${primaryMelee?.name || '近战攻击'} 对【${primaryTarget.name}】发动借机攻击`
+                    }
+                    onClick={() => {
+                      if (primaryTarget) {
+                        void handleDmMonsterOpportunityAttack(targetMonster, primaryTarget.id);
+                      }
+                    }}
+                    className="rounded-lg border border-purple-500/40 bg-purple-950/40 px-2 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-900/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    借机攻击 [反应]
+                  </button>
+                  {targetMonster.conditions.includes('倒地') && isActiveTurn && (
+                    <button
+                      type="button"
+                      disabled={eco.movementRemaining < Math.ceil(eco.maxMovement / 2)}
+                      onClick={() =>
+                        socket.emit('combat:stand-up-prone', { combatantId: targetMonster.id })
+                      }
+                      className="rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      🧍 起身 (-{Math.ceil(eco.maxMovement / 2)}尺)
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {dmTab === 'statblock' && (
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+                <div className="lg:col-span-7 space-y-2">
+                  <div className="grid grid-cols-6 gap-1.5 text-center">
+                    {ABILITY_LIST.map((ab) => {
+                      const score = sb.abilities[ab.key];
+                      const mod = calcAbilityMod(score);
+                      const saveBonus = sb.savingThrows?.[ab.key] ?? mod;
+                      return (
+                        <div
+                          key={ab.key}
+                          className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-1.5"
+                        >
+                          <div className="text-[10px] font-bold text-gold-400">{ab.label}</div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              rollDice({
+                                expression: `1d20${formatSigned(mod)}`,
+                                label: `${ab.label}属性检定`,
+                                senderOverride: targetMonster.name,
+                                consumeInspiration: false,
+                              })
+                            }
+                            className="my-0.5 block w-full rounded bg-obsidian-950 py-0.5 font-mono text-sm font-extrabold text-white hover:text-gold-300"
+                          >
+                            {score} ({formatSigned(mod)})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              rollDice({
+                                expression: `1d20${formatSigned(saveBonus)}`,
+                                label: `${ab.label}豁免检定`,
+                                senderOverride: targetMonster.name,
+                                consumeInspiration: false,
+                              })
+                            }
+                            className="w-full rounded bg-sky-500/15 py-0.5 font-mono text-[10px] font-bold text-sky-300 hover:bg-sky-500/30"
+                          >
+                            豁免 {formatSigned(saveBonus)}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {sb.skills && sb.skills.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-slate-400">特长技能（点击掷骰）：</span>
+                      {sb.skills.map((sk) => (
+                        <button
+                          key={sk.key}
+                          type="button"
+                          onClick={() =>
+                            rollDice({
+                              expression: `1d20${formatSigned(sk.bonus)}`,
+                              label: `${sk.label}检定`,
+                              senderOverride: targetMonster.name,
+                              consumeInspiration: false,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-gold-500/15 px-2 py-1 font-mono text-[11px] font-bold text-gold-200 hover:bg-gold-500/30"
+                        >
+                          <Dices className="h-3 w-3" />
+                          {sk.label} {formatSigned(sk.bonus)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="lg:col-span-5 space-y-1.5 rounded-xl border border-obsidian-700 bg-obsidian-900/80 p-2.5">
+                  <div className="text-[11px] text-slate-400">
+                    {sb.sizeAndType} · 移速 {sb.speed} 尺 {sb.senses ? `· ${sb.senses}` : ''}
+                  </div>
+                  {sb.traits.length === 0 ? (
+                    <div className="text-slate-500">无特殊被动特质</div>
+                  ) : (
+                    sb.traits.map((tr, i) => (
+                      <div key={i} className="text-[11px] leading-relaxed text-slate-300">
+                        <strong className="text-gold-300">【{tr.name}】</strong>
+                        {tr.description}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ==========================================================
+  // MODE B: PL BG3-STYLE TACTICAL TURN HOTBAR DOCK
+  // ==========================================================
+  const eco = myPcCombatant?.turnEconomy || createDefaultTurnEconomy(character.speed || 30);
+  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+  const spellMod = character.spellcastingAbility
+    ? calcAbilityMod(character.abilities[character.spellcastingAbility])
+    : 0;
+  const spellSaveDc = 8 + pb + spellMod;
+  const spellAtkBonus = pb + spellMod;
+  const athBonus = getCharacterSkillBonus5e(character, 'athletics').bonus;
+  const stealthBonus = getCharacterSkillBonus5e(character, 'stealth').bonus;
+  const champCritThreshold = getChampionCritThreshold5e(character);
+
+  const activeConditions = Array.from(
+    new Set([
+      ...(character.conditions || []),
+      ...(character.concentrating ? ['专注'] : []),
+    ])
+  ) as ConditionTag[];
+
+  const getAttackBonus = (atk: CharacterAttack): number => {
+    const abMod =
+      atk.ability === 'spell' ? spellMod : calcAbilityMod(character.abilities[atk.ability]);
+    const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+    const sacredBonus =
+      isWeapon && activeCombatBuffs.sacredWeaponActive
+        ? Math.max(1, calcAbilityMod(character.abilities.cha))
+        : 0;
+    return abMod + (atk.proficient ? pb : 0) + (atk.extraAtkBonus || 0) + sacredBonus;
+  };
+
+  const getAttackDamage = (atk: CharacterAttack, isCrit: boolean): string => {
+    const base = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    let totalMod = 0;
+    if (atk.addAbilityToDamage) {
+      totalMod +=
+        atk.ability === 'spell' ? spellMod : calcAbilityMod(character.abilities[atk.ability]);
+    }
+    // 5e Barbarian Rage bonus damage on melee Strength weapon attacks
+    if (
+      activeConditions.includes('狂暴') &&
+      atk.attackType === 'melee' &&
+      atk.ability === 'str'
+    ) {
+      totalMod += getBarbarianRageDamageBonus(character.level);
+    }
+    return totalMod === 0 ? base : `${base}${formatSigned(totalMod)}`;
+  };
+
+  const primaryTarget = selectedTargetId
+    ? combat.combatants.find((c) => c.id === selectedTargetId)
+    : undefined;
+
+  const myReachFt = getCharacterMeleeReachFt(character);
+  const incapState = isCombatantIncapacitated(activeConditions, character.hp.current);
+  const activeOaForMe =
+    Boolean(
+      oaWindow &&
+        myPcCombatant &&
+        oaWindow.eligibleCombatantIds.includes(myPcCombatant.id)
+    )
+      ? oaWindow
+      : null;
+  const oaTargetCandidate =
+    primaryTarget ||
+    (activeOaForMe
+      ? combat.combatants.find((c) => c.id === activeOaForMe.moverCombatantId)
+      : undefined);
+  const oaEval = evaluateOpportunityAttack5e({
+    attacker: myPcCombatant,
+    attackerConditions: activeConditions,
+    attackerHp: character.hp.current,
+    attackerReachFt: myReachFt,
+    target: oaTargetCandidate,
+    battleMap,
+    activeOaWindow: activeOaForMe,
+  });
+
+  const getPlAttackRangeCheck = (atk: CharacterAttack) => {
+    if (!primaryTarget) return { status: 'no_tokens' as const };
+    const parsed = inferAttackRangeFt(atk);
+    return evaluateActionRange5e({
+      attacker: myPcCombatant,
+      target: primaryTarget,
+      battleMap,
+      combatants: combat.combatants,
+      range: parsed,
+      isAttackRoll: true,
+    });
+  };
+
+  const getSpellRangeCheck = (spell: CharacterSpell) => {
+    const targets = selectedTargetIds
+      .map((id) => combat.combatants.find((c) => c.id === id))
+      .filter((c): c is Combatant => Boolean(c));
+    if (targets.length === 0) return { status: 'no_tokens' as const };
+    const parsed = parseRangeStringFt(
+      spell.range,
+      spell.attackType === 'heal' && !spell.range ? 'melee' : 'ranged'
+    );
+    // Check primary target (or worst-case out-of-range among locked targets)
+    for (const t of targets) {
+      const check = evaluateActionRange5e({
+        attacker: myPcCombatant,
+        target: t,
+        battleMap,
+        combatants: combat.combatants,
+        range: parsed,
+        isAttackRoll: spell.attackType === 'spell',
+      });
+      if (check.status === 'out_of_range') return check;
+    }
+    return evaluateActionRange5e({
+      attacker: myPcCombatant,
+      target: targets[0],
+      battleMap,
+      combatants: combat.combatants,
+      range: parsed,
+      isAttackRoll: spell.attackType === 'spell',
+    });
+  };
+
+  const handlePlAttackHit = async (atk: CharacterAttack) => {
+    if (incapState.incapacitated) {
+      pushToast(`🚫 ${incapState.reason}，无法发动攻击！`, 'error');
+      return;
+    }
+    if (selectedTargetIds.length > 1) {
+      pushToast(
+        `🚫 【${atk.name}】为单体攻击，无法同时锁定 ${selectedTargetIds.length} 个目标（请仅保留 1 个目标）！`,
+        'error'
+      );
+      return;
+    }
+    if (primaryTarget) {
+      if (myPcCombatant && primaryTarget.id === myPcCombatant.id) {
+        pushToast('🚫 不能以自身作为攻击目标！', 'error');
+        return;
+      }
+      if (primaryTarget.type === 'monster' && isCombatantDead(primaryTarget)) {
+        pushToast(`💀 目标【${primaryTarget.name}】已阵亡，无法继续攻击！`, 'error');
+        return;
+      }
+    }
+    const rangeCheck = getPlAttackRangeCheck(atk);
+    if (rangeCheck.status === 'out_of_range') {
+      pushToast(`🚫 超出武器射程/触及：${rangeCheck.reason}`, 'error');
+      return;
+    }
+
+    const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+    if (!tryConsumeMyAction(atk.actionCost || 'action', { isWeaponAttack: isWeapon })) {
+      return;
+    }
+
+    const recklessAdv =
+      activeCombatBuffs.recklessAttackTurn && atk.attackType === 'melee' && atk.ability === 'str';
+    const vowAdv = Boolean(
+      primaryTarget && activeCombatBuffs.vowOfEnmityTargetId === primaryTarget.id
+    );
+    const buffAdvReasons: string[] = [];
+    if (recklessAdv) buffAdvReasons.push('鲁莽攻击优势');
+    if (vowAdv) buffAdvReasons.push('仇敌誓言优势');
+
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: activeConditions,
+      targetConditions: primaryTarget?.conditions,
+      isMelee: atk.attackType === 'melee',
+      distanceFt: rangeCheck.distanceFt,
+      rangeDisadvantageReason:
+        rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+      userOverride:
+        defaultAdvantage !== 'normal'
+          ? defaultAdvantage
+          : recklessAdv || vowAdv
+            ? 'advantage'
+            : undefined,
+    });
+
+    const bonus = getAttackBonus(atk);
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(bonus)}`,
+      label: `${atk.name} · 命中检定`,
+      advantage: condEval.mode,
+      senderOverride: character.name,
+      meta: {
+        isAttack: true,
+        attackId: atk.id,
+        targetCombatantId: selectedTargetId || undefined,
+        critThreshold: isWeapon ? champCritThreshold : undefined,
+        attackAutoCrit: condEval.autoCritOnHit,
+        rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+        conditionAdvNote: [condEval.summary, ...buffAdvReasons].filter(Boolean).join(' | ') || undefined,
+      },
+    });
+
+    if (entry?.roll) {
+      const hitOutcome: 'hit' | 'miss' | 'untargeted' = !selectedTargetId
+        ? 'untargeted'
+        : entry.meta?.attackHit
+          ? 'hit'
+          : 'miss';
+      const isCrit = Boolean(entry.roll.isCritSuccess);
+      setCritAttack(atk.id, hitOutcome !== 'miss' && (isCrit || condEval.autoCritOnHit));
+
+      // Auto-attach active Hex / Hunter's Mark (+1d6) if target is marked and attack hits!
+      const mark = activeCombatBuffs.markedTarget;
+      const markApplies =
+        hitOutcome !== 'miss' &&
+        mark &&
+        primaryTarget &&
+        mark.targetId === primaryTarget.id &&
+        (mark.kind === 'hex' || isWeapon);
+
+      setPendingHitAttack({
+        id: `ph-${Date.now()}`,
+        actorKind: 'pc',
+        actorId: myPcCombatant?.id,
+        actorName: character.name,
+        attackId: atk.id,
+        attackName: atk.name,
+        targetId: selectedTargetId || undefined,
+        targetName: primaryTarget?.name,
+        outcome: hitOutcome,
+        rollTotal: entry.roll.total,
+        isCrit,
+        isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
+        damageExpr: getAttackDamage(atk, false),
+        damageType: atk.damageType,
+        isWeaponAttack: isWeapon,
+        isMelee: atk.attackType === 'melee',
+        riderLabel: markApplies && mark ? (mark.kind === 'hex' ? '脆弱诅咒' : '猎人印记') : undefined,
+        riderExtraDice: markApplies && mark ? mark.extraDice : undefined,
+      });
+
+      if (hitOutcome === 'hit' && (isCrit || condEval.autoCritOnHit)) {
+        pushToast(`🔥 ${atk.name} 重击命中！请点击上方确认条「掷重击伤害」！`, 'gold');
+      } else if (hitOutcome === 'miss') {
+        pushToast(`❌ ${atk.name} 未穿透目标 AC（伤害已锁定；战斗大师可用精准攻击补救）`, 'info');
+      }
+    }
+  };
+
+  const getAvailableCastLevels = (spell: CharacterSpell): SpellLevel[] => {
+    if (spell.level === 0) return [];
+    const levels: SpellLevel[] = [];
+    for (const lvl of SPELL_LEVELS) {
+      if (lvl < spell.level) continue;
+      const reg = character.spellSlots[lvl];
+      const hasReg = Boolean(reg && reg.used < reg.max);
+      const hasPact =
+        character.pactSlots.max > 0 &&
+        character.pactSlots.used < character.pactSlots.max &&
+        character.pactSlots.level === lvl;
+      if (hasReg || hasPact) levels.push(lvl);
+    }
+    return levels;
+  };
+
+  const canAffordSpellSlot = (spell: CharacterSpell): boolean => {
+    if (spell.level === 0) return true;
+    return getAvailableCastLevels(spell).length > 0;
+  };
+
+  const bonusSpellLockActive = Boolean(myPcCombatant?.bonusLeveledSpellCast);
+  const isBlockedByBonusSpellRule = (spell: CharacterSpell): boolean =>
+    bonusSpellLockActive && spell.actionCost === 'action' && spell.level >= 1;
+
+  const handleCastSpell = async (spell: CharacterSpell, forceMapAoe = false) => {
+    if (incapState.incapacitated) {
+      pushToast(`🚫 ${incapState.reason}，无法施放法术！`, 'error');
+      return;
+    }
+    if (activeConditions.includes('狂暴')) {
+      pushToast('🚫 处于【狂暴】状态时无法施放法术或维持专注！', 'error');
+      return;
+    }
+    if (isBlockedByBonusSpellRule(spell)) {
+      pushToast(
+        '🚫 本回合已使用附赠动作施法，标准动作仅可施放【戏法】！',
+        'error'
+      );
+      return;
+    }
+
+    const availLevels = getAvailableCastLevels(spell);
+    if (spell.level >= 1 && availLevels.length === 0) {
+      pushToast(`🚫 ${spell.level} 环及以上法术位已耗尽，无法施放【${spell.name}】！`, 'error');
+      return;
+    }
+    if (!canAffordMyAction(spell.actionCost)) {
+      pushToast('🚫 本回合动作资源不足，无法施法！', 'error');
+      return;
+    }
+
+    const chosenLevel: number =
+      spell.level === 0
+        ? 0
+        : availLevels.includes(spellCastLevels[spell.id] as SpellLevel)
+          ? spellCastLevels[spell.id]
+          : availLevels[0];
+
+    const meta5e = resolveSpellMeta5e(spell, chosenLevel, character.level);
+    const lockedCombatants = selectedTargetIds
+      .map((id) => combat.combatants.find((c) => c.id === id))
+      .filter((c): c is Combatant => Boolean(c));
+
+    // Helper that actually consumes slot + action + applies spell effect on finalized targetIds
+    const executeCast = async (finalTargetIds: string[]) => {
+      if (!tryConsumeMyAction(spell.actionCost)) {
+        return;
+      }
+
+      if (spell.level >= 1) {
+        const lvl = chosenLevel as SpellLevel;
+        const regularSlot = character.spellSlots[lvl];
+        const hasRegular = regularSlot && regularSlot.used < regularSlot.max;
+        if (hasRegular) {
+          updateCharacter((prev) => ({
+            ...prev,
+            spellSlots: {
+              ...prev.spellSlots,
+              [lvl]: { ...prev.spellSlots[lvl], used: prev.spellSlots[lvl].used + 1 },
+            },
+          }));
+        } else {
+          updateCharacter((prev) => ({
+            ...prev,
+            pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
+          }));
+        }
+      }
+
+      // PHB p.202: Casting ANY Bonus Action spell restricts remaining Action spells this turn to Cantrips!
+      if (spell.actionCost === 'bonus' && myPcCombatant) {
+        socket.emit('combat:set-turn-flags', {
+          combatantId: myPcCombatant.id,
+          bonusLeveledSpellCast: true,
+        });
+      }
+
+      if (spell.concentration) {
+        const prevConcSpell = character.concentrating ? character.concentrationSpell : '';
+        updateCharacter((prev) => {
+          const set = new Set<string>(prev.conditions || []);
+          set.add('专注');
+          return {
+            ...prev,
+            concentrating: true,
+            concentrationSpell: spell.name,
+            conditions: Array.from(set),
+          };
+        });
+        if (prevConcSpell && prevConcSpell !== spell.name) {
+          socket.emit('log:system-note', {
+            title: '专注切换',
+            content: `${character.name} 开始专注【${spell.name}】，原专注法术【${prevConcSpell}】已自动终止！`,
+          });
+        }
+        pushToast(`已自动开启【专注】：${spell.name}`, 'gold');
+      }
+
+      const targetId = finalTargetIds[0] || undefined;
+      const targetCmb = targetId ? combat.combatants.find((c) => c.id === targetId) : undefined;
+      const castTag = chosenLevel > spell.level ? ` (${chosenLevel}环升阶)` : '';
+      const effectiveDmgExpr = meta5e.scaledDamageExpr || spell.damageExpr;
+
+      // ---- A. MARK / BUFF SPELLS (Hex, Hunter's Mark, Guidance, Bless) — NEVER deal damage on cast! ----
+      if (meta5e.isMarkBuff) {
+        if (spell.id === 'sp-hex' || spell.id === 'sp-hunters-mark') {
+          if (targetCmb) {
+            setActiveCombatBuffs({
+              markedTarget: {
+                targetId: targetCmb.id,
+                targetName: targetCmb.name,
+                kind: spell.id === 'sp-hex' ? 'hex' : 'hunters_mark',
+                extraDice: '1d6',
+                damageType: spell.id === 'sp-hex' ? '暗蚀' : '印记附加',
+              },
+            });
+            socket.emit('log:system-note', {
+              title: `施放标记法术 · ${spell.name}`,
+              content: `${character.name} 对【${targetCmb.name}】施加【${spell.name}】（专注）：之后每次命中该目标将自动附加 +1d6 ${
+                spell.id === 'sp-hex' ? '暗蚀' : '额外'
+              }伤害！`,
+            });
+            pushToast(`🔮 已对【${targetCmb.name}】挂上【${spell.name}】标记（命中自动 +1d6）！`, 'gold');
+          } else {
+            socket.emit('log:system-note', {
+              title: `施放法术 · ${spell.name}`,
+              content: `${character.name} 施放【${spell.name}】（专注）：每次命中标记目标额外造成 1d6 伤害。`,
+            });
+          }
+          return;
+        }
+        if (spell.id === 'sp-guidance') {
+          const allyName = targetCmb?.name || character.name;
+          socket.emit('log:system-note', {
+            title: '神导术 (Guidance)',
+            content: `${character.name} 对【${allyName}】施放【神导术】（专注 1 分钟）：下一次属性/技能检定可额外加上 +1d4！`,
+          });
+          pushToast(`✨ 神导术已赋予【${allyName}】（下次检定 +1d4）`, 'gold');
+          return;
+        }
+        const names = finalTargetIds
+          .map((id) => combat.combatants.find((c) => c.id === id)?.name)
+          .filter(Boolean);
+        socket.emit('log:system-note', {
+          title: `施放增益法术 · ${spell.name}${castTag}`,
+          content: `${character.name} 对${names.length > 0 ? `【${names.join('、')}】` : '盟友'}施放【${spell.name}${castTag}】：${spell.summary}`,
+        });
+        return;
+      }
+
+      // ---- B. MULTI-BEAM / MULTI-DART STRIKE QUEUE (Eldritch Blast Lv.5+, Scorching Ray, Magic Missile) ----
+      if (
+        spell.id === 'sp-magic-missile' ||
+        spell.id === 'sp-scorching-ray' ||
+        (spell.id === 'sp-eldritch-blast' && meta5e.strikeCount > 1)
+      ) {
+        const isAutoHit = spell.id === 'sp-magic-missile';
+        setActiveStrikeQueue({
+          id: `sq-sp-${Date.now()}`,
+          kind:
+            spell.id === 'sp-magic-missile'
+              ? 'magic_missile'
+              : spell.id === 'sp-scorching-ray'
+                ? 'scorching_ray'
+                : 'eldritch_blast',
+          label: `${spell.name}${castTag}`,
+          remaining: meta5e.strikeCount,
+          total: meta5e.strikeCount,
+          isAutoHit,
+          attackBonus: spellAtkBonus,
+          damageExpr: effectiveDmgExpr || '1d10',
+          damageType: spell.damageType || '力场',
+          range: { kind: 'ranged', normalFt: meta5e.castRangeFt || 120 },
+          isMelee: false,
+          isWeaponAttack: false,
+        });
+        socket.emit('log:system-note', {
+          title: `施放多段法术 · ${spell.name}${castTag}`,
+          content: `${character.name} 施放【${spell.name}${castTag}】，激活 ${meta5e.strikeCount} ${
+            isAutoHit ? '发必中飞弹' : '道独立法术攻击'
+          }（可在队列中逐发指定或切换目标）！`,
+        });
+        pushToast(`✨ 【${spell.name}】已激活 ${meta5e.strikeCount} 次发射队列，请在上方逐发结算！`, 'gold');
+        return;
+      }
+
+      // ---- C. ICONIC NUMERIC BUFF SPELLS ----
+      if (spell.id === 'sp-mage-armor' || spell.id === 'sp-armor-of-shadows') {
+        if (!targetId || targetId === myPcCombatant?.id) {
+          const targetAc = 13 + calcAbilityMod(character.abilities.dex);
+          if (targetAc > character.ac) {
+            updateCharacter((prev) => ({ ...prev, ac: targetAc }));
+            pushToast(`🛡️ 法师护甲生效：你的基础 AC 自动提升至 ${targetAc}！`, 'gold');
+          }
+        } else if (targetCmb) {
+          pushToast(`🛡️ 已对盟友【${targetCmb.name}】施放法师护甲（未着甲 AC = 13 + 敏捷调整值）`, 'gold');
+        }
+      } else if (spell.id === 'sp-shield') {
+        updateCharacter((prev) => ({ ...prev, tempAcBonus: 5 }));
+        if (myPcCombatant) {
+          socket.emit('combat:set-turn-flags', {
+            combatantId: myPcCombatant.id,
+            tempAcBonus: 5,
+          });
+        }
+        pushToast(`🛡️ 护盾术生效：AC 临时 +5（当前 ${character.ac + 5}，下回合开始自动还原）！`, 'gold');
+      } else if (spell.id === 'sp-armor-of-agathys') {
+        const tempGain = meta5e.tempHp || 5 * Math.max(1, chosenLevel);
+        updateCharacter((prev) => ({
+          ...prev,
+          hp: { ...prev.hp, temp: Math.max(prev.hp.temp, tempGain) },
+        }));
+        pushToast(`❄️ 艾嘉西斯之铠(${chosenLevel}环)生效：自动获得 ${tempGain} 点临时 HP！`, 'gold');
+      } else if (spell.id === 'sp-invisibility' || spell.id === 'sp-greater-invisibility') {
+        const invTargets = finalTargetIds.length > 0 ? finalTargetIds : [myPcCombatant?.id].filter(Boolean) as string[];
+        for (const tid of invTargets) {
+          if (tid !== myPcCombatant?.id) {
+            socket.emit('combat:apply-target-effect', {
+              targetCombatantId: tid,
+              kind: 'condition',
+              condition: '隐形',
+              effectName: `${spell.name}${castTag}`,
+              sourceName: character.name,
+            });
+          } else {
+            updateCharacter((prev) => ({
+              ...prev,
+              conditions: Array.from(new Set([...(prev.conditions || []), '隐形'])),
+            }));
+          }
+        }
+      } else if (spell.id === 'sp-haste') {
+        const hasteTarget = targetCmb || myPcCombatant;
+        if (hasteTarget) {
+          const targetMaxMove = hasteTarget.turnEconomy?.maxMovement || eco.maxMovement;
+          spendTurnEconomy(hasteTarget.id, 'action', 1);
+          spendTurnEconomy(hasteTarget.id, 'movement', targetMaxMove);
+          pushToast(`⚡ 加速术生效：【${hasteTarget.name}】标准动作 +1、移动力翻倍！`, 'gold');
+        }
+      }
+
+      // ---- D. SINGLE-BEAM SPELL ATTACK -> Two-Step Gated Hit -> Damage Flow! ----
+      if (spell.attackType === 'spell') {
+        const parsed = parseRangeStringFt(spell.range, 'ranged');
+        const rc = targetCmb
+          ? evaluateActionRange5e({
+              attacker: myPcCombatant,
+              target: targetCmb,
+              battleMap,
+              combatants: combat.combatants,
+              range: parsed,
+              isAttackRoll: true,
+            })
+          : { status: 'no_tokens' as const };
+        const vowAdv = Boolean(targetCmb && activeCombatBuffs.vowOfEnmityTargetId === targetCmb.id);
+        const condEval = computeAttackAdvantage5e({
+          attackerConditions: activeConditions,
+          targetConditions: targetCmb?.conditions,
+          isMelee: parsed.kind === 'melee',
+          distanceFt: rc.distanceFt,
+          rangeDisadvantageReason: rc.status === 'disadvantage' ? rc.reason : undefined,
+          userOverride:
+            defaultAdvantage !== 'normal' ? defaultAdvantage : vowAdv ? 'advantage' : undefined,
+        });
+
+        const hitEntry = await rollDice({
+          expression: `1d20${formatSigned(spellAtkBonus)}`,
+          label: `施放【${spell.name}${castTag}】· 法术攻击`,
+          advantage: condEval.mode,
+          senderOverride: character.name,
+          meta: {
+            isAttack: true,
+            targetCombatantId: targetId,
+            attackAutoCrit: condEval.autoCritOnHit,
+            rangeNote: rc.status === 'disadvantage' ? rc.reason : undefined,
+            conditionAdvNote: condEval.summary || undefined,
+          },
+        });
+
+        if (hitEntry?.roll && effectiveDmgExpr) {
+          const hitOutcome: 'hit' | 'miss' | 'untargeted' = !targetId
+            ? 'untargeted'
+            : hitEntry.meta?.attackHit
+              ? 'hit'
+              : 'miss';
+          const finalDmgExpr =
+            meta5e.addSpellModToDamage && spellMod !== 0
+              ? `${effectiveDmgExpr}${formatSigned(spellMod)}`
+              : effectiveDmgExpr;
+          const mark = activeCombatBuffs.markedTarget;
+          const hexApplies =
+            hitOutcome !== 'miss' && mark && mark.kind === 'hex' && targetId && mark.targetId === targetId;
+
+          setPendingHitAttack({
+            id: `ph-${Date.now()}`,
+            actorKind: 'pc',
+            actorId: myPcCombatant?.id,
+            actorName: character.name,
+            attackId: spell.id,
+            attackName: `${spell.name}${castTag}`,
+            targetId,
+            targetName: targetCmb?.name,
+            outcome: hitOutcome,
+            rollTotal: hitEntry.roll.total,
+            isCrit: Boolean(hitEntry.roll.isCritSuccess),
+            isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
+            damageExpr: finalDmgExpr,
+            damageType: spell.damageType || '魔法',
+            isWeaponAttack: false,
+            isMelee: parsed.kind === 'melee',
+            riderLabel: hexApplies ? '脆弱诅咒' : undefined,
+            riderExtraDice: hexApplies && mark ? mark.extraDice : undefined,
+          });
+          if (hitOutcome === 'miss') {
+            pushToast(`❌ 【${spell.name}】法术攻击未命中，伤害已锁定`, 'info');
+          }
+        }
+        return;
+      }
+
+      // ---- E. HEAL SPELL (Single or AoE Mass Cure Wounds + Life Cleric Disciple of Life!) ----
+      if (spell.attackType === 'heal' && effectiveDmgExpr) {
+        const lifeDomainBonus =
+          character.subclass === '生命领域' && chosenLevel >= 1 ? 2 + chosenLevel : 0;
+        const lifeTag = lifeDomainBonus > 0 ? `（含生命门徒 +${lifeDomainBonus}）` : '';
+        const totalHealMod = spellMod + lifeDomainBonus;
+        const healExpr =
+          effectiveDmgExpr === '70'
+            ? String(70 + lifeDomainBonus)
+            : totalHealMod === 0
+              ? effectiveDmgExpr
+              : `${effectiveDmgExpr}${formatSigned(totalHealMod)}`;
+        if (effectiveDmgExpr === '70') {
+          const fixedHeal = 70 + lifeDomainBonus;
+          if (targetId) {
+            socket.emit('combat:apply-target-effect', {
+              targetCombatantId: targetId,
+              kind: 'heal',
+              amount: fixedHeal,
+              effectName: `${spell.name}${castTag}${lifeTag}`,
+              sourceName: character.name,
+            });
+          } else {
+            updateCharacter((prev) => ({
+              ...prev,
+              hp: { ...prev.hp, current: Math.min(prev.hp.max, prev.hp.current + fixedHeal) },
+            }));
+            pushToast(`💚 医疗术${lifeTag}生效：自动恢复 ${fixedHeal} 点生命值！`, 'gold');
+          }
+        } else if (finalTargetIds.length > 1) {
+          // Mass Cure Wounds: roll ONCE and apply to all covered targets (up to 6)!
+          const healEntry = await rollDice({
+            expression: healExpr,
+            label: `施放【${spell.name}${castTag}】· 群体治疗量${lifeTag}`,
+            advantage: 'normal',
+            senderOverride: character.name,
+            consumeInspiration: false,
+          });
+          const healAmt = healEntry?.roll?.total || 0;
+          if (healAmt > 0) {
+            for (const tid of finalTargetIds) {
+              socket.emit('combat:apply-target-effect', {
+                targetCombatantId: tid,
+                kind: 'heal',
+                amount: healAmt,
+                effectName: `${spell.name}${castTag}${lifeTag}`,
+                sourceName: character.name,
+              });
+            }
+          }
+        } else {
+          const healEntry = await rollDice({
+            expression: healExpr,
+            label: `施放【${spell.name}${castTag}】· 治疗量${lifeTag}`,
+            advantage: 'normal',
+            senderOverride: character.name,
+            consumeInspiration: false,
+            meta: targetId ? { targetCombatantId: targetId, applyEffect: 'heal' } : undefined,
+          });
+          if (!targetId && healEntry?.roll) {
+            const heal = healEntry.roll.total;
+            const before = character.hp.current;
+            const after = Math.min(character.hp.max, before + heal);
+            updateCharacter((prev) => ({
+              ...prev,
+              hp: { ...prev.hp, current: after },
+            }));
+            pushToast(`💚 ${spell.name}${castTag}${lifeTag} 自动为你恢复 ${heal} HP（${before} → ${after}）`, 'gold');
+          }
+        }
+        return;
+      }
+
+      // ---- F. SAVE SPELL -> Save-First & Multi-Target (AoE) Batch! ----
+      if (spell.attackType === 'save' && spell.saveAbility) {
+        if (finalTargetIds.length > 0) {
+          socket.emit('combat:initiate-save', {
+            sourceName: character.name,
+            effectName: `${spell.name}${castTag}`,
+            targetCombatantIds: finalTargetIds,
+            saveAbility: spell.saveAbility,
+            saveDc: spellSaveDc,
+            damageExpr: effectiveDmgExpr,
+            damageType: spell.damageType,
+            saveHalfOnSuccess: spell.saveHalfOnSuccess,
+            applyConditionOnFail: spell.applyConditionOnFail as ConditionTag | undefined,
+          });
+          pushToast(
+            `✨ 已对 ${finalTargetIds.length} 个目标发起【${spell.name}${castTag}】豁免（DC ${spellSaveDc}）！`,
+            'gold'
+          );
+        } else {
+          socket.emit('log:system-note', {
+            title: `施放法术 · ${spell.name}${castTag}`,
+            content: `${character.name} 施放【${spell.name}${castTag}】（范围内无目标，豁免 DC ${spellSaveDc}）：${spell.summary}`,
+          });
+        }
+        return;
+      }
+
+      socket.emit('log:system-note', {
+        title: `施放法术 · ${spell.name}${castTag}`,
+        content: `${character.name} 施放了 ${spell.level === 0 ? '戏法' : `${chosenLevel}环`}【${spell.name}】${spell.concentration ? '（专注）' : ''}：${spell.summary}`,
+      });
+    };
+
+    // ---- PRE-CAST TARGET CAPABILITY & SPATIAL AOE VALIDATION ----
+    // 1. Multi-beam / dart spells (Magic Missile, Scorching Ray, Eldritch Blast Lv.5+) activate a queue, so no pre-lock required!
+    const isMultiStrikeSpell =
+      spell.id === 'sp-magic-missile' ||
+      spell.id === 'sp-scorching-ray' ||
+      (spell.id === 'sp-eldritch-blast' && meta5e.strikeCount > 1);
+
+    if (isMultiStrikeSpell) {
+      await executeCast(selectedTargetIds);
+      return;
+    }
+
+    // 2. True AoE Spell: launch BG3 interactive map template if forceMapAoe or (tokens on map & no targets manually locked)
+    if (meta5e.spec.mode === 'aoe') {
+      const hasMapTokens = Boolean(battleMap && battleMap.tokens.length > 0);
+      if (hasMapTokens && (forceMapAoe || lockedCombatants.length === 0)) {
+        setActiveTab('map');
+        setAoePlacement({
+          id: `aoe-sp-${Date.now()}`,
+          label: `${spell.name} (${meta5e.spec.aoeSizeFt || 20}尺${
+            meta5e.spec.aoeShape === 'cone'
+              ? '锥状'
+              : meta5e.spec.aoeShape === 'cube'
+                ? '立方'
+                : meta5e.spec.aoeShape === 'aura'
+                  ? '自身光环'
+                  : '半径球体'
+          })`,
+          shape: meta5e.spec.aoeShape || 'sphere',
+          sizeFt: meta5e.spec.aoeSizeFt || 20,
+          castRangeFt: meta5e.castRangeFt,
+          originMode: meta5e.spec.aoeOrigin || 'point',
+          actorCombatantId: myPcCombatant?.id,
+          actorName: character.name,
+          excludeCaster: spell.attackType !== 'heal' && meta5e.spec.targetDisposition !== 'ally',
+          dispositionFilter: meta5e.spec.targetDisposition,
+          maxTargets: meta5e.spec.maxTargets,
+          onConfirm: (capturedIds) => {
+            void executeCast(capturedIds);
+          },
+        });
+        pushToast(`🗺️ 请在战棋地图定位/旋转【${spell.name}】范围模板（左键确认 / Esc 取消）`, 'gold');
+        return;
+      }
+    }
+
+    // 3. Strict Manual Target Count, Faction Disposition & Spatial AoE Geometry Validation!
+    const targetValidation = validateManualTargets5e({
+      actionName: spell.name,
+      attacker: myPcCombatant,
+      targets: lockedCombatants,
+      battleMap,
+      spec: meta5e.spec,
+      castRangeFt: meta5e.castRangeFt,
+      allowDeadTargets: spell.attackType === 'heal',
+    });
+    if (!targetValidation.ok) {
+      pushToast(`🚫 目标不合法：${targetValidation.reason}`, 'error');
+      return;
+    }
+
+    // 4. Single-target range check (and require target for hostile reaction spells like Counterspell / Hellish Rebuke)
+    if (
+      (spell.id === 'sp-counterspell' || spell.id === 'sp-hellish-rebuke') &&
+      lockedCombatants.length !== 1
+    ) {
+      pushToast(`🚫 【${spell.name}】须先锁定 1 名 60 尺内的敌对目标！`, 'error');
+      return;
+    }
+    if (meta5e.spec.mode === 'single') {
+      const rangeCheck = getSpellRangeCheck(spell);
+      if (rangeCheck.status === 'out_of_range') {
+        pushToast(`🚫 超出法术射程：${rangeCheck.reason}`, 'error');
+        return;
+      }
+    }
+
+    await executeCast(selectedTargetIds);
+  };
+
+  const handlePlContested = async (kind: 'grapple' | 'shove', shoveMode: 'prone' | 'push' = 'prone') => {
+    if (incapState.incapacitated) {
+      pushToast(`🚫 ${incapState.reason}，无法执行擒抱/推撞！`, 'error');
+      return;
+    }
+    const actionLabel =
+      kind === 'grapple' ? '擒抱' : shoveMode === 'push' ? '推撞击退' : '推撞倒地';
+    if (selectedTargetIds.length !== 1 || !primaryTarget) {
+      pushToast(`🚫 【${actionLabel}】须先锁定且仅锁定 1 名 5 尺内的敌对目标！`, 'error');
+      return;
+    }
+    if (myPcCombatant) {
+      const disp = validateTargetDisposition5e({
+        actionName: actionLabel,
+        actor: myPcCombatant,
+        target: primaryTarget,
+        disposition: 'enemy',
+        allowDeadTarget: false,
+      });
+      if (!disp.ok) {
+        pushToast(`🚫 ${disp.reason}`, 'error');
+        return;
+      }
+      const rangeRes = evaluateActionRange5e({
+        attacker: myPcCombatant,
+        target: primaryTarget,
+        battleMap,
+        combatants: combat.combatants,
+        range: { kind: 'melee', normalFt: 5 },
+        isAttackRoll: false,
+      });
+      if (rangeRes.status === 'out_of_range') {
+        pushToast(`🚫 【${actionLabel}】须在 5 尺近战触及内：${rangeRes.reason}`, 'error');
+        return;
+      }
+    }
+    if (!tryConsumeMyAction('action')) return;
+    const label =
+      kind === 'grapple'
+        ? '擒抱对抗 (运动检定)'
+        : shoveMode === 'push'
+          ? '推撞击退 5尺 (运动对抗)'
+          : '推撞倒地 (运动对抗)';
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(athBonus)}`,
+      label,
+      senderOverride: character.name,
+    });
+    if (entry?.roll && primaryTarget) {
+      socket.emit('combat:initiate-save', {
+        sourceName: character.name,
+        effectName: actionLabel,
+        targetCombatantIds: [primaryTarget.id],
+        saveAbility: 'str',
+        saveDc: entry.roll.total,
+        applyConditionOnFail:
+          kind === 'grapple' ? '被擒抱' : shoveMode === 'prone' ? '倒地' : undefined,
+        contestedKind: kind,
+      });
+    }
+  };
+
+  const handleOpportunityAttack = async (overrideTargetId?: string) => {
+    const targetId = overrideTargetId || oaTargetCandidate?.id;
+    const targetCmb = targetId ? combat.combatants.find((c) => c.id === targetId) : undefined;
+    const check = evaluateOpportunityAttack5e({
+      attacker: myPcCombatant,
+      attackerConditions: activeConditions,
+      attackerHp: character.hp.current,
+      attackerReachFt: myReachFt,
+      target: targetCmb,
+      battleMap,
+      activeOaWindow: activeOaForMe,
+    });
+    if (!check.ok || !targetCmb) {
+      pushToast(`🚫 无法发动借机攻击：${check.reason || '不满足借机条件'}`, 'error');
+      return;
+    }
+
+    if (!tryConsumeMyAction('reaction')) return;
+
+    // 5e Rule: Opportunity Attack MUST use a melee weapon or Unarmed Strike (NEVER a bow/spell!)
+    const melee = character.attacks.find((a) => a.attackType === 'melee');
+    let oaAttackName: string;
+    let oaAttackId: string;
+    let oaBonus: number;
+    let oaDmgExpr: string;
+    let oaDmgType: string;
+
+    if (melee) {
+      oaAttackName = melee.name;
+      oaAttackId = melee.id;
+      oaBonus = getAttackBonus(melee);
+      oaDmgExpr = getAttackDamage(melee, false);
+      oaDmgType = melee.damageType;
+    } else if (character.className.includes('武僧')) {
+      const ma = getMonkUnarmedDamageExpr(character.level, character.abilities.str, character.abilities.dex);
+      oaAttackName = '徒手打击 (武艺)';
+      oaAttackId = 'oa-unarmed-monk';
+      oaBonus = ma.abilityMod + pb;
+      oaDmgExpr = ma.damageExpr;
+      oaDmgType = '钝击';
+    } else {
+      const strMod = calcAbilityMod(character.abilities.str);
+      oaAttackName = '徒手打击';
+      oaAttackId = 'oa-unarmed';
+      oaBonus = strMod + pb;
+      oaDmgExpr = `${Math.max(1, 1 + strMod)}`;
+      oaDmgType = '钝击';
+    }
+
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: activeConditions,
+      targetConditions: targetCmb.conditions,
+      isMelee: true,
+      distanceFt: check.distanceFt ?? check.reachFt,
+      userOverride: defaultAdvantage !== 'normal' ? defaultAdvantage : undefined,
+    });
+
+    if (activeOaForMe) setOaWindow(null);
+
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(oaBonus)}`,
+      label: `借机攻击 · ${oaAttackName}命中检定`,
+      advantage: condEval.mode,
+      senderOverride: character.name,
+      meta: {
+        isAttack: true,
+        attackId: oaAttackId,
+        targetCombatantId: targetCmb.id,
+        critThreshold: champCritThreshold,
+        attackAutoCrit: condEval.autoCritOnHit,
+      },
+    });
+    if (entry?.roll) {
+      const outcome: 'hit' | 'miss' = entry.meta?.attackHit ? 'hit' : 'miss';
+      const isCrit = Boolean(entry.roll.isCritSuccess);
+      setPendingHitAttack({
+        id: `ph-oa-${Date.now()}`,
+        actorKind: 'pc',
+        actorId: myPcCombatant?.id,
+        actorName: character.name,
+        attackId: oaAttackId,
+        attackName: `借机攻击 · ${oaAttackName}`,
+        targetId: targetCmb.id,
+        targetName: targetCmb.name,
+        outcome,
+        rollTotal: entry.roll.total,
+        isCrit,
+        isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
+        damageExpr: oaDmgExpr,
+        damageType: oaDmgType,
+        isWeaponAttack: true,
+        isMelee: true,
+      });
+      if (outcome === 'miss') {
+        pushToast(`❌ 借机攻击未穿透【${targetCmb.name}】AC`, 'info');
+      } else if (isCrit || condEval.autoCritOnHit) {
+        pushToast(`🔥 借机攻击重击命中【${targetCmb.name}】！请点击上方掷重击伤害！`, 'gold');
+      }
+    }
+  };
+
+  const handleDockDeathSave = async () => {
+    const entry = await rollDice({
+      expression: '1d20',
+      label: '死亡豁免检定 (0 HP)',
+      advantage: 'normal',
+      senderOverride: character.name,
+      consumeInspiration: false,
+    });
+    if (!entry?.roll) return;
+    const raw = entry.roll.total;
+    if (raw === 20) {
+      updateCharacter((prev) => ({
+        ...prev,
+        hp: { ...prev.hp, current: 1 },
+        conditions: (prev.conditions || []).filter((c) => c !== '昏迷'),
+        deathSaves: { successes: 0, failures: 0, stable: false },
+      }));
+      pushToast('🌟 NAT 20 奇迹生还！恢复 1 点 HP 并恢复意识！', 'gold');
+    } else if (raw === 1) {
+      updateCharacter((prev) => ({
+        ...prev,
+        deathSaves: {
+          ...prev.deathSaves,
+          failures: Math.min(3, prev.deathSaves.failures + 2),
+        },
+      }));
+      pushToast('💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
+    } else if (raw >= 10) {
+      updateCharacter((prev) => {
+        const nextSucc = Math.min(3, prev.deathSaves.successes + 1);
+        return {
+          ...prev,
+          deathSaves: { ...prev.deathSaves, successes: nextSucc, stable: nextSucc >= 3 },
+        };
+      });
+      pushToast(`✅ 死亡豁免成功 (${raw} ≥ 10)！`, 'gold');
+    } else {
+      updateCharacter((prev) => ({
+        ...prev,
+        deathSaves: {
+          ...prev.deathSaves,
+          failures: Math.min(3, prev.deathSaves.failures + 1),
+        },
+      }));
+      pushToast(`❌ 死亡豁免失败 (${raw} < 10)`, 'error');
+    }
+  };
+
+  const handleUseClassResource = async (res: ClassResource) => {
+    await triggerClassResource(res);
+  };
+
+  return (
+    <div
+      className={`shrink-0 border-t-2 bg-gradient-to-b from-obsidian-900 via-obsidian-950 to-black text-xs shadow-2xl transition-colors ${
+        isMyPcTurn ? 'border-gold-400 shadow-gold' : 'border-obsidian-700'
+      }`}
+    >
+      {/* Top Status & BG3 Action Economy Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isMyPcTurn ? (
+            <span className="inline-flex items-center gap-1 rounded-lg bg-gold-500/25 border border-gold-400/60 px-2 py-1 font-bold text-gold-300 animate-pulse">
+              <Sparkles className="h-3.5 w-3.5" />
+              轮到你的回合 · {character.name}
+            </span>
+          ) : (
+            <span className="rounded-lg bg-obsidian-850 px-2 py-1 text-slate-300">
+              当前行动：<strong className="text-gold-300">{activeCombatant?.name}</strong>
+              {role === 'DM' && <span className="ml-1.5 text-[10px] text-slate-400">（点左侧怪物可随时展开数据卡）</span>}
+            </span>
+          )}
+
+          {role === 'PL' && (
+            <>
+              <div className="flex items-center gap-1.5 rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1 font-mono">
+                <Heart className="h-3.5 w-3.5 text-rose-400" />
+                <span className="font-bold text-emerald-300">
+                  {character.hp.current}/{character.hp.max}
+                </span>
+                {character.hp.temp > 0 && <span className="text-sky-300">(+{character.hp.temp})</span>}
+                <Shield className="ml-1 h-3.5 w-3.5 text-sky-400" />
+                <span className="text-sky-200">
+                  {character.ac + (character.tempAcBonus || 0)}
+                  {character.tempAcBonus ? (
+                    <span className="ml-0.5 text-[10px] text-gold-300">(+{character.tempAcBonus})</span>
+                  ) : null}
+                </span>
+              </div>
+
+              <EconomyGemsBar
+                eco={eco}
+                onSpend={(kind, delta) => spendTurnEconomy(myPcCombatant?.id, kind, delta)}
+              />
+
+              {extraAttacksRemaining > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-gold-400 bg-gold-500/20 px-2 py-1 font-mono text-[11px] font-bold text-gold-300">
+                  ⚔️ 额外攻击 +{extraAttacksRemaining}
+                </span>
+              )}
+
+              {myPcCombatant?.disengaged && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-sky-400/60 bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                  🏃 已撤离 · 免借机
+                </span>
+              )}
+
+              {bardicInspirationDie && (
+                <button
+                  type="button"
+                  onClick={() => setBardicInspirationArmed(!bardicInspirationArmed)}
+                  title="点击勾选/取消：下次攻击、属性检定或豁免自动叠加此诗人激励骰"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold transition ${
+                    bardicInspirationArmed
+                      ? 'border-gold-300 bg-gold-400 text-obsidian-950 shadow-gold'
+                      : 'border-gold-500/50 bg-gold-500/15 text-gold-200 hover:bg-gold-500/25'
+                  }`}
+                >
+                  🎵 诗人激励 +1d{bardicInspirationDie}
+                  {bardicInspirationArmed ? ' ✓ 已备好' : ''}
+                </button>
+              )}
+
+              {activeConditions.includes('倒地') && isMyPcTurn && !incapState.incapacitated && (
+                <button
+                  type="button"
+                  disabled={eco.movementRemaining < Math.ceil(eco.maxMovement / 2)}
+                  onClick={standUpFromProne}
+                  title={`消耗一半移动速度（${Math.ceil(eco.maxMovement / 2)} 尺）从倒地状态起身`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  🧍 起身 (-{Math.ceil(eco.maxMovement / 2)}尺)
+                </button>
+              )}
+
+              {/* BG3 Multi-Target Selector & Live Distance Bar for PL */}
+              <TargetSelectorBar actorCombatant={myPcCombatant} />
+
+              {/* Compact Spell Slot Crystal Strip */}
+              <div className="flex items-center gap-1">
+                {SPELL_LEVELS.filter((l) => character.spellSlots[l].max > 0).map((lvl) => {
+                  const slot = character.spellSlots[lvl];
+                  const avail = Math.max(0, slot.max - slot.used);
+                  return (
+                    <span
+                      key={lvl}
+                      title={`${lvl}环法术位：剩余 ${avail}/${slot.max}`}
+                      className="inline-flex items-center gap-0.5 rounded-md border border-sky-500/40 bg-sky-950/50 px-1.5 py-0.5 font-mono text-[10px] text-sky-200"
+                    >
+                      {lvl}环
+                      <span className="ml-0.5 flex gap-0.5">
+                        {Array.from({ length: slot.max }).map((_, i) => (
+                          <span
+                            key={i}
+                            className={`h-2 w-2 rounded-sm ${i < avail ? 'bg-sky-400' : 'bg-slate-700'}`}
+                          />
+                        ))}
+                      </span>
+                    </span>
+                  );
+                })}
+                {character.pactSlots.max > 0 && (
+                  <span className="inline-flex items-center gap-0.5 rounded-md border border-purple-500/40 bg-purple-950/50 px-1.5 py-0.5 font-mono text-[10px] text-purple-200">
+                    契约({character.pactSlots.level}环)
+                    <span className="ml-0.5 flex gap-0.5">
+                      {Array.from({ length: character.pactSlots.max }).map((_, i) => (
+                        <span
+                          key={i}
+                          className={`h-2 w-2 rounded-sm ${
+                            i < character.pactSlots.max - character.pactSlots.used
+                              ? 'bg-purple-400'
+                              : 'bg-slate-700'
+                          }`}
+                        />
+                      ))}
+                    </span>
+                  </span>
+                )}
+              </div>
+
+              {activeConditions.map((tag) => (
+                <span
+                  key={tag}
+                  title={CONDITION_RULES[tag]?.summary}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                    tag === '专注'
+                      ? 'bg-amber-500/25 text-amber-300 border border-amber-400/50'
+                      : 'bg-crimson-900/60 text-rose-200 border border-rose-500/40'
+                  }`}
+                >
+                  {tag}
+                </span>
+              ))}
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {role === 'PL' && (
+            <div className="inline-flex rounded-lg border border-obsidian-700 bg-obsidian-950 p-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setPlTab('actions');
+                  setCollapsed(false);
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold ${
+                  plTab === 'actions' ? 'bg-gold-500/25 text-gold-300' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                ⚔️ 动作与攻击
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlTab('spells');
+                  setCollapsed(false);
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold ${
+                  plTab === 'spells' ? 'bg-purple-500/25 text-purple-200' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                ✨ 法术 ({(character.knownSpells || []).length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlTab('resources');
+                  setCollapsed(false);
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold ${
+                  plTab === 'resources' ? 'bg-amber-500/25 text-amber-200' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                🔥 职业资源 ({character.resources.length})
+              </button>
+            </div>
+          )}
+
+          {(isMyPcTurn || role === 'DM') && (
+            <button
+              type="button"
+              onClick={() =>
+                socket.emit(role === 'DM' ? 'combat:next-turn' : 'combat:end-my-turn')
+              }
+              className="inline-flex items-center gap-1 rounded-xl bg-gradient-to-r from-gold-600 to-gold-500 px-3.5 py-1.5 font-extrabold text-obsidian-950 shadow-gold hover:brightness-110"
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+              {role === 'DM' ? '下一回合' : '结束回合'}
+            </button>
+          )}
+
+          {role === 'PL' && (
+            <button
+              type="button"
+              onClick={() => setCollapsed((v) => !v)}
+              className="rounded-lg border border-obsidian-700 bg-obsidian-900 p-1.5 text-slate-400 hover:text-white"
+            >
+              {collapsed ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Two-Step Gated Hit & Save-First AoE Confirmation Strip */}
+      <PendingActionStrip />
+      {dmOaBanner}
+
+      {/* Live Server-Triggered Opportunity Attack Window Banner */}
+      {role === 'PL' && activeOaForMe && canAffordMyAction('reaction') && !incapState.incapacitated && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-400/50 bg-purple-950/65 px-4 py-2">
+          <div className="flex items-center gap-2 text-purple-100">
+            <Swords className="h-4 w-4 text-gold-300 animate-bounce" />
+            <span className="font-bold">
+              ⚡ 借机攻击触发！【{activeOaForMe.moverName}】未撤离便离开你的近战触及（{myReachFt} 尺）！
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleOpportunityAttack(activeOaForMe.moverCombatantId)}
+              className="rounded-lg bg-gradient-to-r from-purple-500 to-gold-500 px-3 py-1 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+            >
+              ⚔️ 立即借机攻击 [耗 1 反应]
+            </button>
+            <button
+              type="button"
+              onClick={() => setOaWindow(null)}
+              className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+            >
+              放弃
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 5e Rule: Incapacitated (Paralyzed / Unconscious / Stunned while HP > 0) locks Actions, Bonus & Reactions! */}
+      {role === 'PL' && !collapsed && character.hp.current > 0 && incapState.incapacitated && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-crimson-950/50 px-4 py-2.5">
+          <div className="font-bold text-rose-200">
+            🚫 {incapState.reason} — 解除该状态前无法执行动作、附赠动作或反应
+          </div>
+          <span className="text-[11px] text-slate-400">
+            可在人物卡顶部状态栏点击该状态进行摆脱豁免
+          </span>
+        </div>
+      )}
+
+      {/* 5e Rule: 0 HP Unconscious -> Exclusive Death Save Dock (Locks weapons & spells until healed!) */}
+      {role === 'PL' && !collapsed && character.hp.current <= 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-crimson-950/50 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <Skull className="h-5 w-5 text-rose-400 animate-pulse" />
+            <div>
+              <div className="font-bold text-rose-200">
+                💀 生命值归 0 · 陷入昏迷与濒死（无法攻击或施法）
+              </div>
+              <div className="text-[11px] text-slate-300">
+                每回合开始投掷死亡豁免（≥10 成功，&lt;10 失败，出 20 立即回 1 HP 苏醒，出 1 记 2 次失败；0 HP 再次受伤害自动记失败）
+              </div>
+            </div>
+            <div className="flex items-center gap-3 rounded-xl border border-obsidian-700 bg-obsidian-950 px-3 py-1.5 font-mono text-xs">
+              <span className="text-emerald-300">
+                成功：{character.deathSaves.successes}/3
+              </span>
+              <span className="text-rose-400">
+                失败：{character.deathSaves.failures}/3
+              </span>
+              {character.deathSaves.stable && (
+                <span className="rounded bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                  已稳定
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={character.deathSaves.stable || character.deathSaves.failures >= 3}
+            onClick={handleDockDeathSave}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-600 to-crimson-500 px-4 py-2 font-extrabold text-white shadow hover:brightness-110 disabled:opacity-40"
+          >
+            <Dices className="h-4 w-4" />
+            投掷死亡豁免 (1d20)
+          </button>
+        </div>
+      )}
+
+      {/* Waiting-Turn Reaction Quick Bar (PL outside their own turn during active combat!) */}
+      {role === 'PL' && !collapsed && character.hp.current > 0 && !incapState.incapacitated && combat.activeTurnIndex >= 0 && !isMyPcTurn && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-obsidian-950/85 px-3 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-lg border border-amber-500/40 bg-amber-950/35 px-2 py-1 text-[11px] font-bold text-amber-200">
+              ⏳ 等待【{activeCombatant?.name}】行动中（非己方回合仅可使用反应）
+            </span>
+
+            <button
+              type="button"
+              disabled={!canAffordMyAction('reaction') || !oaEval.ok}
+              title={!canAffordMyAction('reaction') ? '本轮反应已耗尽' : oaEval.ok ? `对【${oaTargetCandidate?.name}】发动近战借机攻击（触及 ${myReachFt} 尺）` : oaEval.reason}
+              onClick={() => handleOpportunityAttack()}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-35 ${
+                activeOaForMe
+                  ? 'border-gold-400 bg-purple-600/40 text-gold-200 animate-pulse'
+                  : 'border-purple-500/50 bg-purple-950/50 text-purple-100 hover:bg-purple-900/60'
+              }`}
+            >
+              ⚔️ 借机攻击 [反应]{activeOaForMe ? ` · ${activeOaForMe.moverName}` : ''}
+            </button>
+
+            {(character.knownSpells || [])
+              .filter((sp) => sp.actionCost === 'reaction')
+              .map((sp) => {
+                const availLevels = getAvailableCastLevels(sp);
+                const chosenLevel = availLevels[0] ?? sp.level;
+                const meta5e = resolveSpellMeta5e(sp, chosenLevel, character.level);
+                const locked = selectedTargetIds
+                  .map((id) => combat.combatants.find((c) => c.id === id))
+                  .filter((c): c is Combatant => Boolean(c));
+                const needsTarget = sp.id === 'sp-counterspell' || sp.id === 'sp-hellish-rebuke';
+                const targetOk = needsTarget
+                  ? locked.length === 1 &&
+                    validateManualTargets5e({
+                      actionName: sp.name,
+                      attacker: myPcCombatant,
+                      targets: locked,
+                      battleMap,
+                      spec: meta5e.spec,
+                      castRangeFt: meta5e.castRangeFt,
+                    }).ok &&
+                    getSpellRangeCheck(sp).status !== 'out_of_range'
+                  : true;
+                const canCast =
+                  canAffordMyAction('reaction') &&
+                  canAffordSpellSlot(sp) &&
+                  !activeConditions.includes('狂暴') &&
+                  targetOk;
+                const blockReason = !canAffordMyAction('reaction')
+                  ? '本轮反应已用尽'
+                  : !canAffordSpellSlot(sp)
+                    ? '法术位不足'
+                    : activeConditions.includes('狂暴')
+                      ? '狂暴状态无法施法'
+                      : !targetOk
+                        ? `须锁定 1 名 ${meta5e.castRangeFt || 60} 尺内的敌对目标`
+                        : sp.summary;
+                return (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    disabled={!canCast}
+                    onClick={() => handleCastSpell(sp, false)}
+                    title={blockReason}
+                    className="rounded-lg border border-purple-400/50 bg-purple-500/20 px-2.5 py-1 text-[11px] font-bold text-purple-100 hover:bg-purple-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    ✨ {sp.name} [反应]
+                  </button>
+                );
+              })}
+
+            {(character.featureActions || [])
+              .filter((fa) => fa.actionCost === 'reaction')
+              .map((fa) => {
+                const check = canAffordFeatureAction(fa);
+                return (
+                  <button
+                    key={fa.id}
+                    type="button"
+                    disabled={!check.ok}
+                    onClick={() => triggerFeatureAction(fa)}
+                    title={check.ok ? fa.summary : check.reason}
+                    className="rounded-lg border border-gold-500/45 bg-gold-500/15 px-2.5 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/30 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    ⚡ {fa.name} [反应]
+                  </button>
+                );
+              })}
+          </div>
+          <span className="text-[10px] text-slate-500">
+            本轮反应剩余：{eco.reactions}/{eco.maxReactions} · 触及 {myReachFt} 尺
+          </span>
+        </div>
+      )}
+
+      {/* Expanded PL BG3 Hotbar (Own Turn or Out-of-Combat Exploration) */}
+      {role === 'PL' && !collapsed && character.hp.current > 0 && !incapState.incapacitated && (combat.activeTurnIndex < 0 || isMyPcTurn) && (
+        <div className="max-h-52 space-y-2 overflow-y-auto px-3 py-2.5">
+          {plTab === 'actions' && (
+            <>
+              <div className="flex flex-wrap items-stretch gap-2">
+                {character.attacks.map((atk) => {
+                  const hitBonus = getAttackBonus(atk);
+                  const isCrit = Boolean(critAttackIds[atk.id]);
+                  const dmg = getAttackDamage(atk, isCrit);
+                  const cost = atk.actionCost || 'action';
+                  const badge = actionCostBadge(cost);
+                  const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+                  const canHit = canAffordMyAction(cost, { isWeaponAttack: isWeapon });
+                  const rangeCheck = getPlAttackRangeCheck(atk);
+                  const outOfRange = rangeCheck.status === 'out_of_range';
+                  const parsedRange = inferAttackRangeFt(atk);
+                  const isPendingHitForThis =
+                    pendingHitAttack?.actorKind === 'pc' &&
+                    pendingHitAttack?.attackId === atk.id &&
+                    pendingHitAttack?.outcome !== 'miss';
+
+                  return (
+                    <div
+                      key={atk.id}
+                      className={`flex min-w-[205px] max-w-[255px] flex-col justify-between rounded-xl border p-2 transition ${
+                        isPendingHitForThis
+                          ? 'border-emerald-400 bg-emerald-950/30 shadow-gold'
+                          : outOfRange
+                            ? 'border-obsidian-800 bg-obsidian-950/60 opacity-75'
+                            : 'border-obsidian-700 bg-obsidian-900/90'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-bold text-slate-100">{atk.name}</span>
+                          <span className={`rounded border px-1 py-0.5 text-[9px] font-bold ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400">
+                          <span>
+                            {parsedRange.kind === 'melee'
+                              ? `近战 ${parsedRange.normalFt}尺`
+                              : parsedRange.longFt
+                                ? `远程 ${parsedRange.normalFt}/${parsedRange.longFt}尺`
+                                : `射程 ${parsedRange.normalFt}尺`}
+                          </span>
+                          <span className="font-mono text-rose-300/90">
+                            {dmg} {atk.damageType}
+                          </span>
+                        </div>
+                        {rangeCheck.status === 'out_of_range' && (
+                          <div className="mt-0.5 text-[10px] font-semibold text-rose-400">
+                            🚫 {rangeCheck.reason}
+                          </div>
+                        )}
+                        {rangeCheck.status === 'disadvantage' && (
+                          <div className="mt-0.5 text-[10px] font-semibold text-amber-300">
+                            ⚠️ {rangeCheck.reason}
+                          </div>
+                        )}
+                      </div>
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!canHit || outOfRange}
+                          title={
+                            outOfRange
+                              ? rangeCheck.reason
+                              : !canHit
+                                ? `本回合${badge.label}资源已用尽`
+                                : '第一步：先投命中骰并比对目标 AC，命中后解锁伤害'
+                          }
+                          onClick={() => handlePlAttackHit(atk)}
+                          className="flex-1 rounded-lg border border-sky-500/50 bg-sky-500/15 px-2 py-1 font-mono font-bold text-sky-200 hover:bg-sky-500/30 disabled:cursor-not-allowed disabled:opacity-35"
+                        >
+                          {outOfRange
+                            ? '超出射程'
+                            : !canHit
+                              ? `${badge.label}不足`
+                              : `① 掷命中 ${formatSigned(hitBonus)}`}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Class & Subclass Special Combat Maneuvers / Feature Actions (Battle Master, Rogue Cunning Action, Monk Ki, Divine Smite, etc.) */}
+              {(character.featureActions || []).length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-gold-500/35 bg-gold-500/10 px-2.5 py-2">
+                  <span className="mr-1 inline-flex items-center gap-1 text-[10px] font-bold text-gold-300">
+                    <Zap className="h-3 w-3" />
+                    职业战技 / 特技：
+                  </span>
+                  {(character.featureActions || []).map((fa) => {
+                    const badge = actionCostBadge(fa.actionCost);
+                    const check = canAffordFeatureAction(fa);
+                    const isHitRider =
+                      fa.triggerMode === 'on_hit' ||
+                      [
+                        'bm-trip-attack',
+                        'bm-disarming-attack',
+                        'bm-menacing-attack',
+                        'pal-divine-smite',
+                        'monk-stunning-strike',
+                        'rng-colossus-slayer',
+                        'rog-sneak-attack',
+                      ].includes(fa.id);
+                    const isMissRider =
+                      fa.triggerMode === 'on_miss' || fa.id === 'bm-precision-attack';
+                    const costHint = fa.resourceNameMatch
+                      ? `耗${fa.resourceCost ?? 1}${fa.resourceNameMatch}`
+                      : fa.spellSlotLevel
+                        ? `耗${fa.spellSlotLevel}环位`
+                        : '';
+                    return (
+                      <button
+                        key={fa.id}
+                        type="button"
+                        disabled={!check.ok || isHitRider || isMissRider}
+                        title={
+                          isHitRider
+                            ? `5e 触发时机：请先发动攻击命中，再在上方绿色命中确认条附加 — ${fa.summary}`
+                            : isMissRider
+                              ? `5e 触发时机：攻击未命中时在上方确认条触发补救 — ${fa.summary}`
+                              : check.ok
+                                ? fa.summary
+                                : `${check.reason} — ${fa.summary}`
+                        }
+                        onClick={() => triggerFeatureAction(fa)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-gold-500/45 bg-obsidian-950/90 px-2.5 py-1 text-[11px] font-bold text-gold-200 transition hover:border-gold-300 hover:bg-obsidian-900 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <span>{fa.name}</span>
+                        {isHitRider ? (
+                          <span className="rounded border border-emerald-500/40 bg-emerald-950/60 px-1 text-[9px] text-emerald-300">
+                            命中后触发
+                          </span>
+                        ) : isMissRider ? (
+                          <span className="rounded border border-amber-500/40 bg-amber-950/60 px-1 text-[9px] text-amber-300">
+                            失手后触发
+                          </span>
+                        ) : (
+                          <span className={`rounded border px-1 text-[9px] ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                        )}
+                        {costHint && (
+                          <span className="text-[9px] font-normal text-amber-300">{costHint}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Complete 5e Standard Combat Actions for PL (strictly locked when resource is 0!) */}
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-obsidian-800 bg-obsidian-900/60 px-2.5 py-2">
+                <span className="mr-1 text-[10px] font-bold text-slate-400">标准战斗动作：</span>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => {
+                    if (!tryConsumeMyAction('action')) return;
+                    spendTurnEconomy(myPcCombatant?.id, 'movement', eco.maxMovement);
+                    socket.emit('log:system-note', {
+                      title: '疾走 (Dash)',
+                      content: `${character.name} 消耗 1 动作疾走，额外获得 +${eco.maxMovement} 尺移动力！`,
+                    });
+                  }}
+                  className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-900/50 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  疾走 (+{eco.maxMovement}尺)
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => {
+                    if (!tryConsumeMyAction('action')) return;
+                    if (myPcCombatant) {
+                      socket.emit('combat:set-turn-flags', {
+                        combatantId: myPcCombatant.id,
+                        disengaged: true,
+                      });
+                    }
+                    socket.emit('log:system-note', {
+                      title: '撤离 (Disengage)',
+                      content: `${character.name} 消耗 1 动作撤离，本回合移动不会触发借机攻击。`,
+                    });
+                    pushToast('🏃 已进入撤离状态，本回合移动免受借机攻击', 'gold');
+                  }}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  撤离
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => {
+                    if (!tryConsumeMyAction('action')) return;
+                    updateCharacter((prev) => ({
+                      ...prev,
+                      conditions: Array.from(new Set([...(prev.conditions || []), '回避'])),
+                    }));
+                    socket.emit('log:system-note', {
+                      title: '回避 (Dodge)',
+                      content: `${character.name} 消耗 1 动作进入【回避】状态：下回合前对你攻击自动劣势，敏捷豁免自动优势！`,
+                    });
+                  }}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  回避
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => {
+                    if (!tryConsumeMyAction('action')) return;
+                    socket.emit('log:system-note', {
+                      title: '协助 (Help)',
+                      content: `${character.name} 消耗 1 动作协助盟友，赋予下一次检定或对 5 尺内敌人的攻击优势！`,
+                    });
+                  }}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  协助
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => {
+                    if (!tryConsumeMyAction('action')) return;
+                    rollDice({
+                      expression: `1d20${formatSigned(stealthBonus)}`,
+                      label: '躲藏 (隐匿检定)',
+                      senderOverride: character.name,
+                    });
+                  }}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  躲藏 (隐匿{formatSigned(stealthBonus)})
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => handlePlContested('grapple')}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-amber-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  擒抱 (运动{formatSigned(athBonus)})
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => handlePlContested('shove', 'prone')}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-amber-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  推撞倒地 (运动{formatSigned(athBonus)})
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => handlePlContested('shove', 'push')}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-amber-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  推撞击退5尺
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('action')}
+                  onClick={() => {
+                    if (!tryConsumeMyAction('action')) return;
+                    socket.emit('log:system-note', {
+                      title: '预备动作 (Ready)',
+                      content: `${character.name} 消耗 1 动作进入【预备】状态，触发时消耗反应执行。`,
+                    });
+                  }}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  预备
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAffordMyAction('reaction') || !oaEval.ok}
+                  title={!canAffordMyAction('reaction') ? '本轮反应已用尽' : oaEval.ok ? `对【${oaTargetCandidate?.name}】发动借机攻击（近战触及 ${myReachFt} 尺）` : oaEval.reason}
+                  onClick={() => handleOpportunityAttack()}
+                  className="rounded-lg border border-purple-500/40 bg-purple-950/40 px-2 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-900/50 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  借机攻击 [反应]
+                </button>
+                {activeConditions.includes('倒地') && (
+                  <button
+                    type="button"
+                    disabled={eco.movementRemaining < Math.ceil(eco.maxMovement / 2)}
+                    onClick={standUpFromProne}
+                    title={`消耗一半移速（${Math.ceil(eco.maxMovement / 2)} 尺）从倒地起身`}
+                    className="rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    🧍 起身 (-{Math.ceil(eco.maxMovement / 2)}尺)
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          {plTab === 'spells' && (
+            <div className="space-y-2">
+              {bonusSpellLockActive && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-1 text-[11px] text-amber-200">
+                  ⚠️ 本回合已使用附赠动作施法，标准动作目前仅可施放【戏法】。
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {(character.knownSpells || []).length === 0 ? (
+                  <div className="flex items-center gap-3 py-2 text-slate-400">
+                    <BookOpen className="h-4 w-4 text-purple-400" />
+                    <span>当前尚未学习法术。在「引导车卡向导」、「升级助手」或人物卡法术区添加后即可在此一键施放并自动扣除动作与法术位！</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('character')}
+                      className="rounded-lg bg-purple-500/25 px-2.5 py-1 font-semibold text-purple-200 hover:bg-purple-500/40"
+                    >
+                      前往人物卡
+                    </button>
+                  </div>
+                ) : (
+                  (character.knownSpells || []).map((sp) => {
+                    const badge = actionCostBadge(sp.actionCost);
+                    const availLevels = getAvailableCastLevels(sp);
+                    const chosenLevel =
+                      sp.level === 0
+                        ? 0
+                        : availLevels.includes(spellCastLevels[sp.id] as SpellLevel)
+                          ? spellCastLevels[sp.id]
+                          : availLevels[0] ?? sp.level;
+                    const meta5e = resolveSpellMeta5e(sp, chosenLevel, character.level);
+                    const isAoeSpell = meta5e.spec.mode === 'aoe';
+                    const isMultiStrikeSpell =
+                      sp.id === 'sp-magic-missile' ||
+                      sp.id === 'sp-scorching-ray' ||
+                      (sp.id === 'sp-eldritch-blast' && meta5e.strikeCount > 1);
+                    const lockedCombatants = selectedTargetIds
+                      .map((id) => combat.combatants.find((c) => c.id === id))
+                      .filter((c): c is Combatant => Boolean(c));
+                    const targetCheck =
+                      isMultiStrikeSpell || meta5e.spec.mode === 'self'
+                        ? { ok: true }
+                        : validateManualTargets5e({
+                            actionName: sp.name,
+                            attacker: myPcCombatant,
+                            targets: lockedCombatants,
+                            battleMap,
+                            spec: meta5e.spec,
+                            castRangeFt: meta5e.castRangeFt,
+                            allowDeadTargets: sp.attackType === 'heal',
+                          });
+                    const rangeCheck =
+                      meta5e.spec.mode === 'single' && !isMultiStrikeSpell
+                        ? getSpellRangeCheck(sp)
+                        : { status: 'no_tokens' as const };
+                    const outOfRange = rangeCheck.status === 'out_of_range';
+                    const invalidTargets = !targetCheck.ok;
+                    const blockedBonusRule = isBlockedByBonusSpellRule(sp);
+                    const blockedRage = activeConditions.includes('狂暴');
+                    const canCast =
+                      !blockedRage &&
+                      !blockedBonusRule &&
+                      !outOfRange &&
+                      !invalidTargets &&
+                      canAffordMyAction(sp.actionCost) &&
+                      canAffordSpellSlot(sp);
+                    const canAimMapAoe =
+                      isAoeSpell &&
+                      !blockedRage &&
+                      !blockedBonusRule &&
+                      canAffordMyAction(sp.actionCost) &&
+                      canAffordSpellSlot(sp) &&
+                      Boolean(battleMap && battleMap.tokens.length > 0);
+
+                    const modeChip =
+                      meta5e.spec.mode === 'aoe'
+                        ? `AoE ${meta5e.spec.aoeSizeFt}尺${
+                            meta5e.spec.aoeShape === 'cone'
+                              ? '锥'
+                              : meta5e.spec.aoeShape === 'cube'
+                                ? '立方'
+                                : meta5e.spec.aoeShape === 'aura'
+                                  ? '光环'
+                                  : '球'
+                          }`
+                        : meta5e.spec.mode === 'multi'
+                          ? `至多${meta5e.spec.maxTargets}目标`
+                          : isMultiStrikeSpell
+                            ? `${meta5e.strikeCount}发队列`
+                            : meta5e.spec.mode === 'self'
+                              ? '自身'
+                              : '单体';
+
+                    return (
+                      <div
+                        key={sp.id}
+                        className={`flex min-w-[215px] max-w-[275px] flex-col justify-between rounded-xl border p-2.5 transition ${
+                          canCast || canAimMapAoe
+                            ? 'border-purple-500/40 bg-purple-950/25 hover:border-purple-300'
+                            : 'border-obsidian-800 bg-obsidian-950/60 opacity-65'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex w-full items-center justify-between gap-1">
+                            <span className="font-bold text-purple-100">
+                              {sp.name}
+                              <span className="ml-1 rounded bg-obsidian-950 px-1 text-[9px] text-purple-300">
+                                {sp.level === 0 ? '戏法' : `${sp.level}环`}
+                              </span>
+                            </span>
+                            <span className="flex items-center gap-1">
+                              <span className="rounded bg-obsidian-950/90 px-1 py-0.5 text-[9px] font-semibold text-amber-300">
+                                {modeChip}
+                              </span>
+                              {sp.concentration && <Flame className="h-3 w-3 text-amber-400" />}
+                              <span className={`rounded border px-1 py-0.5 text-[9px] font-bold ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                            </span>
+                          </div>
+                          <div className="mt-1 line-clamp-1 text-[10px] text-slate-400">
+                            {sp.range ? `${sp.range} · ` : ''}
+                            {meta5e.scaledDamageExpr && !meta5e.isMarkBuff
+                              ? `${meta5e.scaledDamageExpr}${
+                                  meta5e.addSpellModToDamage && spellMod !== 0
+                                    ? formatSigned(spellMod)
+                                    : ''
+                                } ${sp.damageType || ''} · `
+                              : ''}
+                            {meta5e.upcastNote || sp.summary}
+                          </div>
+                          {invalidTargets && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-rose-400">
+                              🚫 {targetCheck.reason}
+                            </div>
+                          )}
+                          {!invalidTargets && outOfRange && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-rose-400">
+                              🚫 {rangeCheck.reason}
+                            </div>
+                          )}
+                          {!invalidTargets && rangeCheck.status === 'disadvantage' && (
+                            <div className="mt-0.5 text-[10px] font-semibold text-amber-300">
+                              ⚠️ {rangeCheck.reason}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="mt-2 flex items-center gap-1.5">
+                          {sp.level >= 1 && availLevels.length > 1 && (
+                            <select
+                              value={chosenLevel}
+                              onChange={(e) =>
+                                setSpellCastLevels((p) => ({
+                                  ...p,
+                                  [sp.id]: Number(e.target.value) as SpellLevel,
+                                }))
+                              }
+                              title="选择升环施法使用的法术位环阶"
+                              className="rounded-lg border border-purple-500/40 bg-obsidian-950 px-1.5 py-1 font-mono text-[10px] font-bold text-purple-200"
+                            >
+                              {availLevels.map((lvl) => (
+                                <option key={lvl} value={lvl} className="bg-obsidian-950">
+                                  {lvl}环位
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            disabled={!canCast}
+                            onClick={() => handleCastSpell(sp, false)}
+                            title={
+                              blockedRage
+                                ? '狂暴状态无法施法'
+                                : blockedBonusRule
+                                  ? '本回合已使用附赠施法，标准动作仅可施放戏法'
+                                  : invalidTargets
+                                    ? targetCheck.reason
+                                    : outOfRange
+                                      ? rangeCheck.reason
+                                      : !canCast
+                                        ? '动作资源或法术位不足'
+                                        : sp.summary
+                            }
+                            className="flex-1 rounded-lg border border-purple-400/50 bg-purple-500/20 px-2 py-1 text-[11px] font-bold text-purple-100 hover:bg-purple-500/35 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {blockedRage
+                              ? '狂暴禁法'
+                              : blockedBonusRule
+                                ? '仅限戏法'
+                                : invalidTargets
+                                  ? '目标/范围不符'
+                                  : outOfRange
+                                    ? '超出射程'
+                                    : !canCast
+                                      ? '资源不足'
+                                      : isMultiStrikeSpell
+                                        ? `开启 ${meta5e.strikeCount} 发队列`
+                                        : sp.attackType === 'spell'
+                                          ? '① 掷法术命中'
+                                          : sp.attackType === 'save'
+                                            ? `① 发起豁免 (DC ${spellSaveDc})`
+                                            : '施放法术'}
+                          </button>
+                          {canAimMapAoe && (
+                            <button
+                              type="button"
+                              onClick={() => handleCastSpell(sp, true)}
+                              title="在战棋地图上直接拖动/旋转可视化 AoE 范围圈并框选目标"
+                              className="rounded-lg border border-amber-400/60 bg-amber-500/20 px-2 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/35"
+                            >
+                              🗺️ 放圈
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {plTab === 'resources' && (
+            <div className="flex flex-wrap gap-2">
+              {character.resources.length === 0 ? (
+                <div className="py-2 text-slate-500">当前无特殊职业资源，可在人物卡中添加。</div>
+              ) : (
+                character.resources.map((res) => {
+                  const cost =
+                    res.actionCost ||
+                    (res.name.includes('动作如潮') || res.name.includes('奥术回想')
+                      ? 'free'
+                      : 'bonus');
+                  const badge = actionCostBadge(cost);
+                  const canUse = res.current > 0 && canAffordMyAction(cost);
+                  const isLayOnHands =
+                    res.effectKind === 'layOnHands' || res.name.includes('圣疗');
+                  if (isLayOnHands) {
+                    const clampedAmt = Math.max(1, Math.min(res.current || 1, layOnHandsAmt));
+                    return (
+                      <div
+                        key={res.id}
+                        className="flex min-w-[260px] flex-col gap-1.5 rounded-xl border border-gold-500/40 bg-obsidian-900 p-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-bold text-gold-200">
+                            <Zap className="h-3.5 w-3.5 text-amber-400" />
+                            {res.name}
+                            <span className={`rounded border px-1 text-[10px] ${badge.cls}`}>{badge.label}</span>
+                          </div>
+                          <span className="rounded-lg bg-obsidian-950 px-2 py-0.5 font-mono text-xs font-extrabold text-gold-300">
+                            {res.current}/{res.max}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={1}
+                            max={Math.max(1, res.current)}
+                            value={clampedAmt}
+                            onChange={(e) => setLayOnHandsAmt(Math.max(1, Number(e.target.value) || 1))}
+                            className="w-14 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-center font-mono text-xs text-gold-300"
+                          />
+                          <button
+                            type="button"
+                            disabled={!canUse}
+                            onClick={() => triggerClassResource(res, { amount: clampedAmt })}
+                            title="触及 5 尺内盟友（未锁目标则治疗自身）"
+                            className="flex-1 rounded-lg bg-emerald-600/30 border border-emerald-400/50 px-2 py-1 text-[11px] font-bold text-emerald-100 hover:bg-emerald-600/50 disabled:cursor-not-allowed disabled:opacity-35"
+                          >
+                            治疗 {clampedAmt} 点
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canUse || res.current < 5}
+                            onClick={() => triggerClassResource(res, { curePoison: true })}
+                            title="消耗 5 点圣疗池解除 5 尺内盟友/自身的【中毒】状态"
+                            className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                          >
+                            解毒(5点)
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <button
+                      key={res.id}
+                      type="button"
+                      disabled={!canUse}
+                      onClick={() => handleUseClassResource(res)}
+                      title={!canUse ? '次数或动作/附赠资源不足' : res.description}
+                      className="flex min-w-[190px] items-center justify-between gap-3 rounded-xl border border-gold-500/40 bg-obsidian-900 p-2.5 text-left transition hover:border-gold-300 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <div>
+                        <div className="flex items-center gap-1.5 font-bold text-gold-200">
+                          <Zap className="h-3.5 w-3.5 text-amber-400" />
+                          {res.name}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+                          <span className={`rounded border px-1 ${badge.cls}`}>{badge.label}</span>
+                          <span>{res.resetOn === 'short' ? '短休恢复' : '长休恢复'}</span>
+                        </div>
+                      </div>
+                      <span className="rounded-lg bg-obsidian-950 px-2 py-1 font-mono text-sm font-extrabold text-gold-300">
+                        {res.current}/{res.max}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const EconomyGemsBar: React.FC<{
+  eco: {
+    actions: number;
+    maxActions: number;
+    bonusActions: number;
+    maxBonusActions: number;
+    reactions: number;
+    maxReactions: number;
+    movementRemaining: number;
+    maxMovement: number;
+  };
+  onSpend: (kind: 'action' | 'bonus' | 'reaction' | 'movement' | 'reset', delta?: number) => void;
+}> = ({ eco, onSpend }) => {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        onClick={() => onSpend('action', eco.actions > 0 ? -1 : 1)}
+        title="标准动作（绿圆点）：点击手动消耗或恢复"
+        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-bold transition ${
+          eco.actions > 0
+            ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+            : 'border-obsidian-700 bg-obsidian-900 text-slate-500 line-through'
+        }`}
+      >
+        <Circle className={`h-3 w-3 ${eco.actions > 0 ? 'fill-emerald-400 text-emerald-300' : ''}`} />
+        动作 {eco.actions}/{eco.maxActions}
+      </button>
+
+      <button
+        type="button"
+        onClick={() => onSpend('bonus', eco.bonusActions > 0 ? -1 : 1)}
+        title="附赠动作（橙三角）：点击手动消耗或恢复"
+        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-bold transition ${
+          eco.bonusActions > 0
+            ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+            : 'border-obsidian-700 bg-obsidian-900 text-slate-500 line-through'
+        }`}
+      >
+        <Triangle
+          className={`h-3 w-3 ${eco.bonusActions > 0 ? 'fill-amber-400 text-amber-300' : ''}`}
+        />
+        附赠 {eco.bonusActions}/{eco.maxBonusActions}
+      </button>
+
+      <button
+        type="button"
+        onClick={() => onSpend('reaction', eco.reactions > 0 ? -1 : 1)}
+        title="反应（紫菱形）：用于借机攻击/护盾术/法术反制，点击手动消耗或恢复"
+        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-bold transition ${
+          eco.reactions > 0
+            ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
+            : 'border-obsidian-700 bg-obsidian-900 text-slate-500 line-through'
+        }`}
+      >
+        <Swords className="h-3 w-3" />
+        反应 {eco.reactions}/{eco.maxReactions}
+      </button>
+
+      <div className="inline-flex items-center overflow-hidden rounded-lg border border-sky-500/40 bg-sky-950/35 font-mono text-[11px]">
+        <span className="inline-flex items-center gap-1 px-2 py-1 font-bold text-sky-200">
+          <Footprints className="h-3 w-3 text-sky-400" />
+          {eco.movementRemaining}/{eco.maxMovement}尺
+        </span>
+        <button
+          type="button"
+          onClick={() => onSpend('movement', -5)}
+          title="消耗 5 尺（1 格）移动力"
+          className="border-l border-sky-500/30 px-1.5 py-1 text-[10px] text-sky-300 hover:bg-sky-500/20"
+        >
+          -5
+        </button>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => onSpend('reset')}
+        title="重置本回合动作经济"
+        className="rounded-md p-1 text-slate-500 hover:bg-obsidian-800 hover:text-gold-300"
+      >
+        <RotateCcw className="h-3 w-3" />
+      </button>
+    </div>
+  );
+};

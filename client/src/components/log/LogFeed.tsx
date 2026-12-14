@@ -5,10 +5,12 @@ import {
   Crown,
   Dices,
   EyeOff,
+  RotateCcw,
   ScrollText,
   Sparkles,
 } from 'lucide-react';
-import { calcAbilityMod, calcProficiencyBonus, formatSigned, type LogEntry } from '@dnd-vtt/shared';
+import { formatSigned, getCharacterSaveBonus5e, type LogEntry } from '@dnd-vtt/shared';
+import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 
 function formatTime(ts: number): string {
@@ -17,23 +19,39 @@ function formatTime(ts: number): string {
 }
 
 export const LogFeed: React.FC = () => {
-  const { logs, character, rollDice, clientId } = useVttStore();
+  const { logs, character, rollDice, clientId, role, pushToast } = useVttStore();
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  const handleUndo = (undoToken: string) => {
+    getSocket().emit(
+      'combat:undo-effect',
+      { undoToken },
+      (res: { ok: boolean; error?: string }) => {
+        if (res?.ok) {
+          pushToast('↩️ 已撤销该条战斗结算，HP 与状态已回滚', 'gold');
+        } else {
+          pushToast(res?.error || '撤销失败', 'error');
+        }
+      }
+    );
+  };
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs.length]);
 
   const handleQuickConSave = (dc: number) => {
-    const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
-    const conMod = calcAbilityMod(character.abilities.con);
-    const profMult = character.savingThrows.con || 0;
-    const totalBonus = conMod + profMult * pb;
+    const totalBonus = getCharacterSaveBonus5e(character, 'con').bonus;
     rollDice({
       expression: `1d20${formatSigned(totalBonus)}`,
       label: `专注体质豁免 (DC ${dc})`,
       senderOverride: character.name,
-      meta: { dcTarget: dc },
+      meta: {
+        dcTarget: dc,
+        targetClientId: clientId,
+        isConcentrationSave: true,
+        saveAbility: 'con',
+      },
     });
   };
 
@@ -50,7 +68,9 @@ export const LogFeed: React.FC = () => {
           key={entry.id}
           entry={entry}
           clientId={clientId}
+          isDm={role === 'DM'}
           onQuickConSave={handleQuickConSave}
+          onUndo={handleUndo}
         />
       ))}
       <div ref={bottomRef} />
@@ -61,13 +81,38 @@ export const LogFeed: React.FC = () => {
 const LogCard: React.FC<{
   entry: LogEntry;
   clientId: string;
+  isDm: boolean;
   onQuickConSave: (dc: number) => void;
-}> = ({ entry, clientId, onQuickConSave }) => {
+  onUndo: (undoToken: string) => void;
+}> = ({ entry, clientId, isDm, onQuickConSave, onUndo }) => {
   if (entry.kind === 'system') {
+    const canUndo = Boolean(isDm && entry.meta?.undoToken && !entry.meta?.undone);
     return (
-      <div className="rounded-lg border border-obsidian-700/70 bg-obsidian-900/70 px-3 py-1.5 text-center text-xs text-slate-400">
+      <div
+        className={`rounded-lg border px-3 py-1.5 text-center text-xs ${
+          entry.meta?.undone
+            ? 'border-obsidian-800 bg-obsidian-950/50 text-slate-500 line-through'
+            : 'border-obsidian-700/70 bg-obsidian-900/70 text-slate-400'
+        }`}
+      >
         {entry.title && <span className="mr-1 font-semibold text-gold-400">[{entry.title}]</span>}
-        {entry.content}
+        <span>{entry.content}</span>
+        {entry.meta?.undone && (
+          <span className="ml-1.5 inline-block rounded bg-obsidian-800 px-1.5 py-0.5 text-[10px] text-slate-400 no-underline">
+            已撤销
+          </span>
+        )}
+        {canUndo && entry.meta?.undoToken && (
+          <button
+            type="button"
+            onClick={() => onUndo(entry.meta!.undoToken!)}
+            title="DM 误操作安全网：一键回滚此条 HP 与状态变更"
+            className="ml-2 inline-flex items-center gap-0.5 rounded border border-gold-500/40 bg-gold-500/15 px-1.5 py-0.5 text-[10px] font-bold text-gold-300 hover:bg-gold-500/30"
+          >
+            <RotateCcw className="h-2.5 w-2.5" />
+            撤销
+          </button>
+        )}
       </div>
     );
   }
@@ -106,7 +151,9 @@ const LogCard: React.FC<{
 
   if (entry.kind === 'concentration') {
     const dc = entry.meta?.concentrationDc ?? 10;
-    const isForMe = !entry.meta?.targetClientId || entry.meta.targetClientId === clientId;
+    const isForMe = entry.meta?.targetClientId
+      ? entry.meta.targetClientId === clientId
+      : isDm;
     return (
       <div className="rounded-xl border border-amber-500/60 bg-amber-950/40 p-3 shadow-md">
         <div className="mb-1 flex items-center justify-between text-xs font-bold text-amber-300">
@@ -249,13 +296,38 @@ const LogCard: React.FC<{
             )}
           </div>
 
+          {entry.meta?.attackHit !== undefined && entry.meta?.targetName && (
+            <div
+              className={`text-[11px] font-bold ${
+                entry.meta.attackHit ? 'text-emerald-400' : 'text-slate-400'
+              }`}
+            >
+              {entry.meta.attackHit
+                ? `🎯 命中目标【${entry.meta.targetName}】！${entry.meta.attackAutoCrit ? '（5尺内麻痹/昏迷自动重击！）' : '（请在底部确认条掷伤害）'}`
+                : `🛡️ 未命中目标【${entry.meta.targetName}】（伤害已锁定）`}
+            </div>
+          )}
+
+          {(entry.meta?.conditionAdvNote || entry.meta?.rangeNote) && (
+            <div className="text-[10px] text-amber-300/90">
+              ⚖️ {[entry.meta.conditionAdvNote, entry.meta.rangeNote].filter(Boolean).join(' · ')}
+            </div>
+          )}
+
           {entry.meta?.dcTarget !== undefined && (
             <div
               className={`text-[11px] font-bold ${
                 entry.meta.dcSuccess ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
-              对抗 DC {entry.meta.dcTarget}：{entry.meta.dcSuccess ? '豁免成功！维持专注' : '豁免失败！专注中断'}
+              {entry.meta.hideDc ? '对抗暗置 DC' : `对抗 DC ${entry.meta.dcTarget}`}：
+              {entry.meta.isConcentrationSave
+                ? entry.meta.dcSuccess
+                  ? '豁免成功！维持专注'
+                  : '豁免失败！专注已自动取消'
+                : entry.meta.dcSuccess
+                  ? '检定成功！'
+                  : '检定失败！'}
             </div>
           )}
         </div>

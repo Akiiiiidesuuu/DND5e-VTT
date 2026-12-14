@@ -40,5 +40,33 @@ export interface LogEntry {
     targetClientId?: string;
     dcTarget?: number;
     dcSuccess?: boolean;
+    hideDc?: boolean;
+    isConcentrationSave?: boolean;
+    checkRequestId?: string;
+    onFailCondition?: string;
+    onSuccessRemoveCondition?: string;
+    // Target combat automation fields
+    targetCombatantId?: string;
+    targetCombatantIds?: string[];
+    targetName?: string;
+    attackHit?: boolean;
+    attackRollTotal?: number;
+    attackAutoCrit?: boolean;
+    applyEffect?: 'damage' | 'heal' | 'save_damage' | 'save_only';
+    damageType?: string;
+    saveAbility?: string;
+    saveDc?: number;
+    saveHalfOnSuccess?: boolean;
+    applyConditionOnFail?: string;
+    saveBatchId?: string;
+    pendingDamage?: number;
+    damageModifierTag?: 'resistant' | 'immune' | 'vulnerable';
+    rangeNote?: string;
+    conditionAdvNote?: string;
+    critThreshold?: number;
+    reliableMinRoll?: number;
+    pushDistanceFt?: number;
+    undoToken?: string;
+    undone?: boolean;
   };
 }

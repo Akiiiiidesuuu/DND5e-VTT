@@ -1,0 +1,1049 @@
+import React from 'react';
+import {
+  CheckCircle2,
+  Crosshair,
+  Dices,
+  Flame,
+  ShieldAlert,
+  Sparkles,
+  UserPlus,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  calcAbilityMod,
+  calcProficiencyBonus,
+  calcTokenDistanceFt,
+  computeAttackAdvantage5e,
+  doubleDamageDiceExpression,
+  evaluateActionRange5e,
+  findTokenForCombatant,
+  formatSigned,
+  getChampionCritThreshold5e,
+  getSuperiorityDie,
+  isCombatantDead,
+  type AbilityKey,
+  type Combatant,
+  type ConditionTag,
+  type SpellLevel,
+} from '@dnd-vtt/shared';
+import { getSocket } from '../../stores/socket';
+import { useVttStore } from '../../stores/useVttStore';
+
+export const TargetSelectorBar: React.FC<{
+  actorCombatant?: Combatant;
+}> = ({ actorCombatant }) => {
+  const {
+    role,
+    members,
+    combat,
+    battleMap,
+    selectedTargetIds,
+    toggleSelectedTarget,
+    clearSelectedTargets,
+    pushToast,
+  } = useVttStore();
+
+  const socket = getSocket();
+
+  const missingOnlinePls =
+    role === 'DM'
+      ? members.filter(
+          (m) =>
+            m.role === 'PL' &&
+            m.online &&
+            !combat.combatants.some((c) => c.type === 'pc' && c.ownerClientId === m.clientId)
+        )
+      : [];
+
+  const actorToken =
+    actorCombatant && battleMap
+      ? findTokenForCombatant(actorCombatant, battleMap.tokens)
+      : undefined;
+
+  const getDistanceLabel = (target: Combatant): string | null => {
+    if (!actorToken || !battleMap || target.id === actorCombatant?.id) return null;
+    const tTok = findTokenForCombatant(target, battleMap.tokens);
+    if (!tTok) return null;
+    return `${calcTokenDistanceFt(actorToken, tTok, battleMap.gridSize)}尺`;
+  };
+
+  const lockedTargets = selectedTargetIds
+    .map((id) => combat.combatants.find((c) => c.id === id))
+    .filter((c): c is Combatant => Boolean(c));
+
+  const selectableTargets = combat.combatants.filter((c) => {
+    if (c.id === actorCombatant?.id) return false;
+    if (role === 'PL' && c.type === 'monster' && isCombatantDead(c)) return false;
+    return true;
+  });
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {/* Locked target chips with live 5e distance */}
+      {lockedTargets.map((t) => {
+        const dist = getDistanceLabel(t);
+        const isPartyAlly = t.type === 'pc' || t.type === 'npc';
+        return (
+          <span
+            key={t.id}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+              isPartyAlly && role === 'PL'
+                ? 'border-sky-400/75 bg-sky-900/55 text-sky-100'
+                : 'border-rose-400/75 bg-crimson-900/60 text-rose-100'
+            }`}
+          >
+            <Crosshair
+              className={`h-3 w-3 ${isPartyAlly && role === 'PL' ? 'text-sky-300' : 'text-rose-300'}`}
+            />
+            <span>
+              {t.name}
+              {isPartyAlly && role === 'PL' ? ' (盟友)' : ''}
+            </span>
+            {dist && (
+              <span className="rounded bg-obsidian-950/80 px-1 font-mono text-[10px] text-amber-300">
+                {dist}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => toggleSelectedTarget(t.id, true)}
+              title="移出目标列表"
+              className="ml-0.5 text-rose-300 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        );
+      })}
+
+      {/* Add / Switch Target Dropdown */}
+      {selectableTargets.length > 0 && (
+        <div className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-0.5 text-[11px] text-slate-300">
+          <Crosshair className="h-3 w-3 shrink-0 text-slate-400" />
+          <select
+            value=""
+            onChange={(e) => {
+              const id = e.target.value;
+              if (!id) return;
+              // If user already has targets and chooses another, add to AoE multi-target list if holding multi, else switch (or add via option)
+              if (id.startsWith('add:')) {
+                toggleSelectedTarget(id.slice(4), true);
+              } else {
+                toggleSelectedTarget(id, false);
+              }
+            }}
+            className="max-w-[145px] bg-transparent text-[11px] font-semibold text-slate-200 focus:outline-none"
+          >
+            <option value="" className="bg-obsidian-950 text-slate-400">
+              {lockedTargets.length === 0
+                ? '锁定目标（先攻/地图点选）'
+                : `+ 切换或追加目标 (${lockedTargets.length})`}
+            </option>
+            {selectableTargets.map((c) => {
+              const dist = getDistanceLabel(c);
+              const already = selectedTargetIds.includes(c.id);
+              return (
+                <option key={c.id} value={c.id} className="bg-obsidian-950 text-slate-100">
+                  {already ? '✓ ' : ''}
+                  {c.type === 'monster' ? '💀 ' : '🛡 '}
+                  {c.name}
+                  {dist ? ` (${dist})` : ''}
+                </option>
+              );
+            })}
+            {lockedTargets.length > 0 &&
+              selectableTargets
+                .filter((c) => !selectedTargetIds.includes(c.id))
+                .map((c) => {
+                  const dist = getDistanceLabel(c);
+                  return (
+                    <option
+                      key={`add-${c.id}`}
+                      value={`add:${c.id}`}
+                      className="bg-obsidian-950 text-amber-200"
+                    >
+                      + AoE 追加：{c.name}
+                      {dist ? ` (${dist})` : ''}
+                    </option>
+                  );
+                })}
+          </select>
+          {lockedTargets.length > 1 && (
+            <button
+              type="button"
+              onClick={clearSelectedTargets}
+              title="清空全部目标"
+              className="text-[10px] text-slate-400 hover:text-rose-300"
+            >
+              清空
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* DM Quick-Pull Online PLs Button when online PLs are not yet in combat! */}
+      {missingOnlinePls.length > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            socket.emit(
+              'combat:add-all-online-pcs',
+              {},
+              (res: { ok: boolean; addedCount?: number; combatantId?: string }) => {
+                if (res?.ok && res.addedCount) {
+                  if (res.combatantId) toggleSelectedTarget(res.combatantId, false);
+                  pushToast(
+                    `✅ 已拉入 ${res.addedCount} 名在线 PL 入战并锁定目标！`,
+                    'gold'
+                  );
+                }
+              }
+            );
+          }}
+          className="inline-flex items-center gap-1 rounded-lg border border-sky-400/60 bg-sky-500/20 px-2 py-0.5 text-[11px] font-bold text-sky-200 hover:bg-sky-500/35"
+        >
+          <UserPlus className="h-3 w-3" />
+          拉 {missingOnlinePls.length} 名在线 PL 入战
+        </button>
+      )}
+    </div>
+  );
+};
+
+export const PendingActionStrip: React.FC = () => {
+  const {
+    role,
+    clientId,
+    combat,
+    battleMap,
+    character,
+    defaultAdvantage,
+    selectedTargetId,
+    selectedTargetIds,
+    updateCharacter,
+    rollDice,
+    pendingHitAttack,
+    setPendingHitAttack,
+    activeSaveBatch,
+    setActiveSaveBatch,
+    activeStrikeQueue,
+    setActiveStrikeQueue,
+    activeCombatBuffs,
+    setActiveCombatBuffs,
+    setCritAttack,
+    pushToast,
+  } = useVttStore();
+
+  const socket = getSocket();
+
+  const hasActiveBuffs = Boolean(
+    activeCombatBuffs.recklessAttackTurn ||
+      activeCombatBuffs.sacredWeaponActive ||
+      activeCombatBuffs.vowOfEnmityTargetId ||
+      activeCombatBuffs.markedTarget
+  );
+
+  if (!pendingHitAttack && !activeSaveBatch && !activeStrikeQueue && !hasActiveBuffs) return null;
+
+  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+  const supDie = getSuperiorityDie(character.level);
+  const supRes = character.resources.find((r) => r.name.includes('卓越骰'));
+  const hasSupDie = Boolean(supRes && supRes.current > 0);
+  const kiRes = character.resources.find((r) => r.name.includes('气点'));
+  const hasKi = Boolean(kiRes && kiRes.current > 0);
+  const hasFeature = (id: string) => (character.featureActions || []).some((f) => f.id === id);
+
+  const myPcCombatant =
+    combat.combatants.find((c) => c.type === 'pc' && c.ownerClientId === clientId) ||
+    combat.combatants.find((c) => c.type === 'pc' && c.name === character.name);
+  const primaryTarget = selectedTargetId
+    ? combat.combatants.find((c) => c.id === selectedTargetId)
+    : undefined;
+
+  // Execute one strike from Active Strike Queue (Monk Flurry x2, Eldritch Blast, Scorching Ray, Magic Missile, Frenzy, Riposte!)
+  const handleExecuteQueuedStrike = async () => {
+    if (!activeStrikeQueue || activeStrikeQueue.remaining <= 0) return;
+
+    if (selectedTargetIds.length > 1) {
+      pushToast(
+        `🚫 【${activeStrikeQueue.label}】每次打击为单体目标，请仅锁定 1 个目标（支持打完这一击后再换目标）！`,
+        'error'
+      );
+      return;
+    }
+
+    if (primaryTarget) {
+      if (myPcCombatant && primaryTarget.id === myPcCombatant.id) {
+        pushToast('🚫 不能以自身作为攻击目标！', 'error');
+        return;
+      }
+      if (primaryTarget.type === 'monster' && isCombatantDead(primaryTarget)) {
+        pushToast(`💀 目标【${primaryTarget.name}】已阵亡，请切换其他存活目标！`, 'error');
+        return;
+      }
+    }
+
+    const rangeCheck = primaryTarget
+      ? evaluateActionRange5e({
+          attacker: myPcCombatant,
+          target: primaryTarget,
+          battleMap,
+          combatants: combat.combatants,
+          range: activeStrikeQueue.range,
+          isAttackRoll: !activeStrikeQueue.isAutoHit,
+        })
+      : { status: 'no_tokens' as const };
+
+    if (rangeCheck.status === 'out_of_range') {
+      pushToast(`🚫 超出射程/触及：${rangeCheck.reason}`, 'error');
+      return;
+    }
+
+    const strikeIndex = activeStrikeQueue.total - activeStrikeQueue.remaining + 1;
+    const nextRemaining = activeStrikeQueue.remaining - 1;
+
+    // Auto-hit dart (Magic Missile): PHB p.275 Shield (+5 temp AC) grants complete immunity to Magic Missile!
+    if (activeStrikeQueue.isAutoHit) {
+      if (
+        activeStrikeQueue.kind === 'magic_missile' &&
+        primaryTarget &&
+        (primaryTarget.tempAcBonus || 0) >= 5
+      ) {
+        socket.emit('log:system-note', {
+          title: '护盾术免疫魔法飞弹',
+          content: `🛡️【${primaryTarget.name}】正受【护盾术】保护，完全抵挡了【${activeStrikeQueue.label}】（第 ${strikeIndex}/${activeStrikeQueue.total} 发，0 伤害）！`,
+        });
+        pushToast(`🛡️ 【${primaryTarget.name}】受护盾术保护，免疫魔法飞弹！`, 'warn');
+        if (nextRemaining <= 0) {
+          setActiveStrikeQueue(null);
+        } else {
+          setActiveStrikeQueue({ ...activeStrikeQueue, remaining: nextRemaining });
+        }
+        return;
+      }
+      await rollDice({
+        expression: activeStrikeQueue.damageExpr,
+        label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 发 · 必中）`,
+        advantage: 'normal',
+        senderOverride: character.name,
+        consumeInspiration: false,
+        meta: primaryTarget
+          ? {
+              targetCombatantId: primaryTarget.id,
+              applyEffect: 'damage',
+              damageType: activeStrikeQueue.damageType,
+            }
+          : undefined,
+      });
+      if (nextRemaining <= 0) {
+        setActiveStrikeQueue(null);
+      } else {
+        setActiveStrikeQueue({ ...activeStrikeQueue, remaining: nextRemaining });
+      }
+      return;
+    }
+
+    // Attack-roll strike (Two-Step Gated Hit -> Compare AC -> Unlock Damage!)
+    const extraAdv =
+      (activeCombatBuffs.recklessAttackTurn && activeStrikeQueue.isMelee) ||
+      Boolean(primaryTarget && activeCombatBuffs.vowOfEnmityTargetId === primaryTarget.id);
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: character.conditions,
+      targetConditions: primaryTarget?.conditions,
+      isMelee: activeStrikeQueue.isMelee,
+      distanceFt: rangeCheck.distanceFt,
+      rangeDisadvantageReason:
+        rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+      userOverride:
+        defaultAdvantage !== 'normal'
+          ? defaultAdvantage
+          : extraAdv
+            ? 'advantage'
+            : undefined,
+    });
+
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}`,
+      label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 击）· 命中检定`,
+      advantage: condEval.mode,
+      senderOverride: character.name,
+      meta: {
+        isAttack: true,
+        targetCombatantId: primaryTarget?.id,
+        critThreshold: activeStrikeQueue.isWeaponAttack
+          ? getChampionCritThreshold5e(character)
+          : undefined,
+        attackAutoCrit: condEval.autoCritOnHit,
+        rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+        conditionAdvNote: condEval.summary || undefined,
+      },
+    });
+
+    if (nextRemaining <= 0) {
+      setActiveStrikeQueue(null);
+    } else {
+      setActiveStrikeQueue({ ...activeStrikeQueue, remaining: nextRemaining });
+    }
+
+    if (entry?.roll) {
+      const outcome: 'hit' | 'miss' | 'untargeted' = !primaryTarget
+        ? 'untargeted'
+        : entry.meta?.attackHit
+          ? 'hit'
+          : 'miss';
+      const isCrit = Boolean(entry.roll.isCritSuccess);
+
+      // Check if marked by Hex / Hunter's Mark -> auto-attach +1d6 rider on hit!
+      const mark = activeCombatBuffs.markedTarget;
+      const markApplies =
+        outcome !== 'miss' &&
+        mark &&
+        primaryTarget &&
+        mark.targetId === primaryTarget.id &&
+        (mark.kind === 'hex' || activeStrikeQueue.isWeaponAttack);
+
+      const baseRider = outcome !== 'miss' ? activeStrikeQueue.autoAttachRider : undefined;
+      const riderLabels: string[] = [];
+      const riderDiceList: string[] = [];
+      if (baseRider) {
+        riderLabels.push(baseRider.label);
+        riderDiceList.push(baseRider.extraDice);
+      }
+      if (markApplies && mark) {
+        riderLabels.push(mark.kind === 'hex' ? '脆弱诅咒' : '猎人印记');
+        riderDiceList.push(mark.extraDice);
+      }
+
+      setPendingHitAttack({
+        id: `ph-q-${Date.now()}`,
+        actorKind: 'pc',
+        actorId: myPcCombatant?.id,
+        actorName: character.name,
+        attackId: activeStrikeQueue.id,
+        attackName: `${activeStrikeQueue.label} (${strikeIndex}/${activeStrikeQueue.total})`,
+        targetId: primaryTarget?.id,
+        targetName: primaryTarget?.name,
+        outcome,
+        rollTotal: entry.roll.total,
+        isCrit,
+        isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
+        damageExpr: activeStrikeQueue.damageExpr,
+        damageType: activeStrikeQueue.damageType,
+        isWeaponAttack: activeStrikeQueue.isWeaponAttack,
+        isMelee: activeStrikeQueue.isMelee,
+        riderLabel: riderLabels.length > 0 ? riderLabels.join('+') : undefined,
+        riderExtraDice: riderDiceList.length > 0 ? riderDiceList.join('+') : undefined,
+      });
+
+      if (outcome === 'miss') {
+        pushToast(`❌ ${activeStrikeQueue.label} 第 ${strikeIndex} 击未命中，伤害已锁定`, 'info');
+      } else if (isCrit || condEval.autoCritOnHit) {
+        pushToast(`🔥 ${activeStrikeQueue.label} 第 ${strikeIndex} 击重击命中！请点「掷重击伤害」！`, 'gold');
+      }
+    }
+  };
+
+  const findLowestAvailableSpellSlot = (): { kind: 'regular' | 'pact'; level: SpellLevel } | null => {
+    for (const lvl of [1, 2, 3, 4, 5] as SpellLevel[]) {
+      const slot = character.spellSlots[lvl];
+      if (slot && slot.used < slot.max) return { kind: 'regular', level: lvl };
+    }
+    if (character.pactSlots.max > 0 && character.pactSlots.used < character.pactSlots.max) {
+      return { kind: 'pact', level: Math.min(5, character.pactSlots.level) as SpellLevel };
+    }
+    return null;
+  };
+
+  // Roll Damage for Confirmed Hit Attack (Step 2 of Two-Step Gated Flow!)
+  const handleRollConfirmedAttackDamage = async () => {
+    if (!pendingHitAttack) return;
+    if (pendingHitAttack.outcome === 'miss') return;
+
+    const effectiveCrit = Boolean(pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit);
+    const baseExpr = effectiveCrit
+      ? doubleDamageDiceExpression(pendingHitAttack.damageExpr)
+      : pendingHitAttack.damageExpr;
+    const riderExpr = pendingHitAttack.riderExtraDice
+      ? effectiveCrit
+        ? doubleDamageDiceExpression(pendingHitAttack.riderExtraDice)
+        : pendingHitAttack.riderExtraDice
+      : '';
+    const finalExpr = riderExpr ? `${baseExpr}+${riderExpr}` : baseExpr;
+
+    const saveAbility = pendingHitAttack.riderSaveAbility || pendingHitAttack.saveAbility;
+    const saveDc = pendingHitAttack.riderSaveDc || pendingHitAttack.saveDc;
+    const failCond = pendingHitAttack.riderFailCondition || pendingHitAttack.applyConditionOnFail;
+
+    await rollDice({
+      expression: finalExpr,
+      label: `${pendingHitAttack.attackName}${
+        pendingHitAttack.riderLabel ? ` + ${pendingHitAttack.riderLabel}` : ''
+      } · ${effectiveCrit ? '重击' : ''}${pendingHitAttack.damageType}伤害`,
+      advantage: 'normal',
+      senderOverride: pendingHitAttack.actorName,
+      consumeInspiration: false,
+      meta: {
+        isCritDamage: effectiveCrit,
+        targetCombatantId: pendingHitAttack.targetId,
+        applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
+        damageType: pendingHitAttack.damageType,
+        saveAbility,
+        saveDc,
+        applyConditionOnFail: failCond,
+      },
+    });
+
+    setCritAttack(pendingHitAttack.attackId, false);
+    setPendingHitAttack(null);
+  };
+
+  // Battle Master Precision Attack: turn a near-miss into a Hit!
+  const handlePrecisionAttack = async () => {
+    if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    updateCharacter((prev) => ({
+      ...prev,
+      resources: prev.resources.map((r) =>
+        r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
+      ),
+    }));
+    const bonusEntry = await rollDice({
+      expression: `1d${supDie}`,
+      label: `精准攻击 · 命中补正（原命中 ${pendingHitAttack.rollTotal}）`,
+      advantage: 'normal',
+      senderOverride: character.name,
+      consumeInspiration: false,
+    });
+    const added = bonusEntry?.roll?.total || 0;
+    const newTotal = pendingHitAttack.rollTotal + added;
+
+    if (pendingHitAttack.targetId) {
+      socket.emit(
+        'combat:recheck-attack-hit',
+        { targetCombatantId: pendingHitAttack.targetId, newTotal },
+        (res: { ok: boolean; hit?: boolean }) => {
+          if (res?.ok && res.hit) {
+            setPendingHitAttack({
+              ...pendingHitAttack,
+              outcome: 'hit',
+              rollTotal: newTotal,
+            });
+            pushToast(`🎯 精准攻击补正 +${added} → 总命中 ${newTotal}，成功逆转命中！`, 'gold');
+          } else {
+            setPendingHitAttack({ ...pendingHitAttack, rollTotal: newTotal });
+            pushToast(`精准攻击补正 +${added} → 总命中 ${newTotal}，仍未穿透目标 AC`, 'warn');
+          }
+        }
+      );
+    }
+  };
+
+  const attachHitRider = (opts: {
+    label: string;
+    extraDice?: string;
+    spendSlot?: { kind: 'regular' | 'pact'; level: SpellLevel };
+    spendSupDie?: boolean;
+    spendKi?: boolean;
+    saveAbility?: AbilityKey;
+    saveDc?: number;
+    failCondition?: ConditionTag;
+  }) => {
+    if (!pendingHitAttack) return;
+    if (opts.spendSlot) {
+      const sp = opts.spendSlot;
+      if (sp.kind === 'regular') {
+        updateCharacter((prev) => ({
+          ...prev,
+          spellSlots: {
+            ...prev.spellSlots,
+            [sp.level]: { ...prev.spellSlots[sp.level], used: prev.spellSlots[sp.level].used + 1 },
+          },
+        }));
+      } else {
+        updateCharacter((prev) => ({
+          ...prev,
+          pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
+        }));
+      }
+    }
+    if (opts.spendSupDie && supRes) {
+      updateCharacter((prev) => ({
+        ...prev,
+        resources: prev.resources.map((r) =>
+          r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
+        ),
+      }));
+    }
+    if (opts.spendKi && kiRes) {
+      updateCharacter((prev) => ({
+        ...prev,
+        resources: prev.resources.map((r) =>
+          r.id === kiRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
+        ),
+      }));
+    }
+    const prevDice = pendingHitAttack.riderExtraDice;
+    const prevLbl = pendingHitAttack.riderLabel;
+    setPendingHitAttack({
+      ...pendingHitAttack,
+      riderLabel: prevLbl ? `${prevLbl}+${opts.label}` : opts.label,
+      riderExtraDice: opts.extraDice
+        ? prevDice
+          ? `${prevDice}+${opts.extraDice}`
+          : opts.extraDice
+        : prevDice,
+      riderSaveAbility: opts.saveAbility || pendingHitAttack.riderSaveAbility,
+      riderSaveDc: opts.saveDc || pendingHitAttack.riderSaveDc,
+      riderFailCondition: opts.failCondition || pendingHitAttack.riderFailCondition,
+    });
+    pushToast(
+      `✨ 已挂载【${opts.label}】${opts.extraDice ? `(${opts.extraDice})` : ''}，点击「掷伤害」一并结算！`,
+      'gold'
+    );
+  };
+
+  // Roll Shared AoE / Save-First Damage (Step 2 of Save-First Flow!)
+  const handleRollSaveBatchDamage = async () => {
+    if (!activeSaveBatch || !activeSaveBatch.damageExpr) return;
+    await rollDice({
+      expression: activeSaveBatch.damageExpr,
+      label: `【${activeSaveBatch.effectName}】· ${activeSaveBatch.damageType || ''}伤害结算`,
+      advantage: 'normal',
+      senderOverride: activeSaveBatch.sourceName,
+      consumeInspiration: false,
+      meta: {
+        applyEffect: 'damage',
+        saveBatchId: activeSaveBatch.id,
+        damageType: activeSaveBatch.damageType,
+      },
+    });
+    setActiveSaveBatch(null);
+  };
+
+  const maneuverDc =
+    8 + pb + Math.max(calcAbilityMod(character.abilities.str), calcAbilityMod(character.abilities.dex));
+  const monkKiDc = 8 + pb + calcAbilityMod(character.abilities.wis);
+  const smiteSlot = role === 'PL' && hasFeature('pal-divine-smite') ? findLowestAvailableSpellSlot() : null;
+  const sneakDiceCount = Math.ceil(character.level / 2);
+
+  return (
+    <div className="space-y-1.5 border-b border-obsidian-800 bg-obsidian-950/90 px-3 py-2">
+      {/* 0. ACTIVE COMBAT BUFFS & TARGET MARKS STRIP */}
+      {hasActiveBuffs && role === 'PL' && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span className="font-bold text-slate-400">生效中增益：</span>
+          {activeCombatBuffs.recklessAttackTurn && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-crimson-950/60 px-2 py-0.5 font-bold text-rose-200">
+              🔥 鲁莽攻击（本回合近战力量优势）
+            </span>
+          )}
+          {activeCombatBuffs.sacredWeaponActive && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-gold-400/60 bg-gold-500/15 px-2 py-0.5 font-bold text-gold-200">
+              ✨ 神圣武器（武器命中 +{Math.max(1, calcAbilityMod(character.abilities.cha))}）
+              <button
+                type="button"
+                onClick={() => setActiveCombatBuffs({ sacredWeaponActive: false })}
+                className="hover:text-white"
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {activeCombatBuffs.vowOfEnmityTargetId && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/60 bg-amber-950/50 px-2 py-0.5 font-bold text-amber-200">
+              ⚔️ 仇敌誓言（对【
+              {combat.combatants.find((c) => c.id === activeCombatBuffs.vowOfEnmityTargetId)?.name || '目标'}
+              】攻击优势）
+              <button
+                type="button"
+                onClick={() => setActiveCombatBuffs({ vowOfEnmityTargetId: null })}
+                className="hover:text-white"
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {activeCombatBuffs.markedTarget && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-purple-400/60 bg-purple-950/50 px-2 py-0.5 font-bold text-purple-200">
+              🔮 {activeCombatBuffs.markedTarget.kind === 'hex' ? '脆弱诅咒' : '猎人印记'} →【
+              {activeCombatBuffs.markedTarget.targetName}】（命中自动 +{activeCombatBuffs.markedTarget.extraDice}{' '}
+              {activeCombatBuffs.markedTarget.damageType}）
+              <button
+                type="button"
+                onClick={() => setActiveCombatBuffs({ markedTarget: null })}
+                className="hover:text-white"
+              >
+                ×
+              </button>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* 0.5 ACTIVE STRIKE QUEUE (Monk Flurry x2, Martial Arts, Frenzy, Riposte, Eldritch Blast, Scorching Ray, Magic Missile) */}
+      {activeStrikeQueue && role === 'PL' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/80 bg-gradient-to-r from-amber-950/55 via-obsidian-900 to-obsidian-900 px-3 py-2 shadow-gold">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-obsidian-950">
+              剩余 {activeStrikeQueue.remaining}/{activeStrikeQueue.total}
+            </span>
+            <span className="font-bold text-amber-100">{activeStrikeQueue.label}</span>
+            <span className="text-[11px] text-slate-300">
+              {primaryTarget
+                ? `当前锁定：【${primaryTarget.name}】（可随时切换目标）`
+                : '请先锁定 1 名目标（支持每次击打切换不同目标）'}
+            </span>
+            <span className="font-mono text-[10px] text-rose-300">
+              伤害 {activeStrikeQueue.damageExpr} {activeStrikeQueue.damageType}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleExecuteQueuedStrike}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-gold-500 to-amber-400 px-3 py-1 font-mono text-xs font-extrabold text-obsidian-950 shadow hover:brightness-110"
+            >
+              <Dices className="h-3.5 w-3.5" />
+              {activeStrikeQueue.isAutoHit
+                ? `发射飞弹 (${activeStrikeQueue.damageExpr} 必中)`
+                : `① 掷命中 (${formatSigned(activeStrikeQueue.attackBonus)})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveStrikeQueue(null)}
+              title="结束剩余打击队列"
+              className="rounded p-1 text-slate-400 hover:bg-obsidian-800 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 1. TWO-STEP GATED ATTACK RESOLUTION STRIP */}
+      {pendingHitAttack && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 ${
+            pendingHitAttack.outcome === 'miss'
+              ? 'border-crimson-600/60 bg-crimson-950/35'
+              : pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
+                ? 'border-gold-400 bg-gold-500/15 shadow-gold'
+                : 'border-emerald-500/60 bg-emerald-950/35'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingHitAttack.outcome === 'miss' ? (
+              <>
+                <XCircle className="h-4 w-4 text-rose-400" />
+                <span className="font-bold text-rose-200">
+                  ❌ 未命中{pendingHitAttack.targetName ? `【${pendingHitAttack.targetName}】` : ''}（命中{' '}
+                  {pendingHitAttack.rollTotal} 未穿透 AC）
+                </span>
+                <span className="rounded bg-obsidian-900 px-1.5 py-0.5 text-[10px] text-slate-400">
+                  伤害已锁定
+                </span>
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                <span className="font-bold text-emerald-200">
+                  {pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit ? '🔥 重击命中' : '✅ 命中'}
+                  {pendingHitAttack.targetName ? `【${pendingHitAttack.targetName}】` : '（未锁定目标）'}
+                  （总计 {pendingHitAttack.rollTotal}）
+                </span>
+                {pendingHitAttack.isAutoCrit && (
+                  <span className="rounded bg-gold-500/25 px-1.5 py-0.5 text-[10px] font-bold text-gold-300">
+                    麻痹/昏迷 5尺内自动重击
+                  </span>
+                )}
+                {pendingHitAttack.riderLabel && (
+                  <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                    已附加：{pendingHitAttack.riderLabel} (+{pendingHitAttack.riderExtraDice})
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Battle Master Precision Attack on MISS! */}
+            {pendingHitAttack.outcome === 'miss' &&
+              role === 'PL' &&
+              pendingHitAttack.actorKind === 'pc' &&
+              hasFeature('bm-precision-attack') &&
+              hasSupDie && (
+                <button
+                  type="button"
+                  onClick={handlePrecisionAttack}
+                  className="inline-flex items-center gap-1 rounded-lg border border-gold-400 bg-gold-500/20 px-2.5 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/35"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  精准攻击 (+1d{supDie} 补救命中)
+                </button>
+              )}
+
+            {/* PL Hit-Rider Buttons in the Hit->Damage Window */}
+            {pendingHitAttack.outcome !== 'miss' &&
+              role === 'PL' &&
+              pendingHitAttack.actorKind === 'pc' &&
+              pendingHitAttack.isWeaponAttack && (
+                <>
+                  {smiteSlot && !pendingHitAttack.riderLabel?.includes('至圣斩') && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        attachHitRider({
+                          label: `至圣斩(${smiteSlot.level}环)`,
+                          extraDice: `${1 + smiteSlot.level}d8`,
+                          spendSlot: smiteSlot,
+                        })
+                      }
+                      className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
+                    >
+                      ✨ +至圣斩 ({1 + smiteSlot.level}d8)
+                    </button>
+                  )}
+                  {hasFeature('rog-sneak-attack') &&
+                    !pendingHitAttack.riderLabel?.includes('偷袭') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '偷袭',
+                            extraDice: `${sneakDiceCount}d6`,
+                          })
+                        }
+                        className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2 py-1 text-[11px] font-bold text-purple-200 hover:bg-purple-500/30"
+                      >
+                        🗡️ +偷袭 ({sneakDiceCount}d6)
+                      </button>
+                    )}
+                  {hasFeature('bm-trip-attack') &&
+                    hasSupDie &&
+                    !pendingHitAttack.riderLabel?.includes('摔绊') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '摔绊攻击',
+                            extraDice: `1d${supDie}`,
+                            spendSupDie: true,
+                            saveAbility: 'str',
+                            saveDc: maneuverDc,
+                            failCondition: '倒地',
+                          })
+                        }
+                        className="rounded-lg border border-gold-400/60 bg-gold-500/15 px-2 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/30"
+                      >
+                        ⚔️ +摔绊 (+1d{supDie}/倒地)
+                      </button>
+                    )}
+                  {hasFeature('bm-disarming-attack') &&
+                    hasSupDie &&
+                    !pendingHitAttack.riderLabel?.includes('缴械') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '缴械攻击',
+                            extraDice: `1d${supDie}`,
+                            spendSupDie: true,
+                            saveAbility: 'str',
+                            saveDc: maneuverDc,
+                          })
+                        }
+                        className="rounded-lg border border-gold-400/60 bg-gold-500/15 px-2 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/30"
+                      >
+                        ⚔️ +缴械 (+1d{supDie})
+                      </button>
+                    )}
+                  {hasFeature('bm-menacing-attack') &&
+                    hasSupDie &&
+                    !pendingHitAttack.riderLabel?.includes('威慑') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '威慑攻击',
+                            extraDice: `1d${supDie}`,
+                            spendSupDie: true,
+                            saveAbility: 'wis',
+                            saveDc: maneuverDc,
+                            failCondition: '恐慌',
+                          })
+                        }
+                        className="rounded-lg border border-gold-400/60 bg-gold-500/15 px-2 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/30"
+                      >
+                        ⚔️ +威慑 (+1d{supDie}/恐慌)
+                      </button>
+                    )}
+                  {hasFeature('bm-pushing-attack') &&
+                    hasSupDie &&
+                    !pendingHitAttack.riderLabel?.includes('推击') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '推击攻击',
+                            extraDice: `1d${supDie}`,
+                            spendSupDie: true,
+                            saveAbility: 'str',
+                            saveDc: maneuverDc,
+                          })
+                        }
+                        className="rounded-lg border border-gold-400/60 bg-gold-500/15 px-2 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/30"
+                      >
+                        💨 +推击 (+1d{supDie}/击退15尺)
+                      </button>
+                    )}
+                  {hasFeature('monk-stunning-strike') &&
+                    pendingHitAttack.isMelee &&
+                    hasKi &&
+                    !pendingHitAttack.riderLabel?.includes('震慑拳') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '震慑拳',
+                            spendKi: true,
+                            saveAbility: 'con',
+                            saveDc: monkKiDc,
+                            failCondition: '眩晕',
+                          })
+                        }
+                        className="rounded-lg border border-sky-400/60 bg-sky-500/15 px-2 py-1 text-[11px] font-bold text-sky-200 hover:bg-sky-500/30"
+                      >
+                        ⚡ +震慑拳 (1气 · DC{monkKiDc}眩晕)
+                      </button>
+                    )}
+                  {hasFeature('rng-colossus-slayer') &&
+                    !pendingHitAttack.riderLabel?.includes('巨像杀手') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: '巨像杀手',
+                            extraDice: '1d8',
+                          })
+                        }
+                        className="rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/30"
+                      >
+                        🏹 +巨像杀手 (+1d8)
+                      </button>
+                    )}
+                </>
+              )}
+
+            {/* Step 2 Damage Roll Button (ONLY unlocked on HIT!) */}
+            {pendingHitAttack.outcome !== 'miss' && (
+              <button
+                type="button"
+                onClick={handleRollConfirmedAttackDamage}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-rose-600 to-crimson-500 px-3 py-1 font-mono text-xs font-extrabold text-white shadow hover:brightness-110"
+              >
+                <Dices className="h-3.5 w-3.5" />
+                {pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit ? '掷重击伤害 ' : '掷伤害扣血 '}
+                (
+                {pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
+                  ? doubleDamageDiceExpression(pendingHitAttack.damageExpr)
+                  : pendingHitAttack.damageExpr}
+                {pendingHitAttack.riderExtraDice ? `+${pendingHitAttack.riderExtraDice}` : ''})
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setPendingHitAttack(null)}
+              title="关闭本次攻击结算条"
+              className="rounded p-1 text-slate-400 hover:bg-obsidian-800 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 2. SAVE-FIRST / MULTI-TARGET (AoE) RESOLUTION STRIP */}
+      {activeSaveBatch && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-purple-500/60 bg-purple-950/35 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Flame className="h-4 w-4 text-purple-300" />
+            <span className="font-bold text-purple-100">
+              【{activeSaveBatch.effectName}】豁免结果（DC {activeSaveBatch.saveDc}）
+            </span>
+            <div className="flex flex-wrap gap-1">
+              {activeSaveBatch.targets.map((t) => (
+                <span
+                  key={t.combatantId}
+                  title={t.autoFailReason}
+                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                    t.status === 'pending'
+                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-200 animate-pulse'
+                      : t.status === 'failed'
+                        ? 'border-rose-400/60 bg-crimson-900/60 text-rose-200'
+                        : 'border-emerald-400/50 bg-emerald-950/50 text-emerald-200'
+                  }`}
+                >
+                  {t.status === 'pending'
+                    ? `⏳ ${t.name} 等待豁免…`
+                    : t.status === 'failed'
+                      ? `❌ ${t.name} 失败(${t.rollTotal ?? '自动'})`
+                      : `✅ ${t.name} 通过(${t.rollTotal ?? '-'})`}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {(() => {
+              const hasPending = activeSaveBatch.targets.some((t) => t.status === 'pending');
+              const anyWillTakeDmg =
+                Boolean(activeSaveBatch.damageExpr) &&
+                activeSaveBatch.targets.some(
+                  (t) =>
+                    t.status === 'failed' ||
+                    (t.status === 'passed' && activeSaveBatch.saveHalfOnSuccess)
+                );
+
+              if (activeSaveBatch.resolved || (!hasPending && !anyWillTakeDmg)) {
+                return (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-obsidian-900 px-2 py-1 text-[11px] font-semibold text-slate-300">
+                    <ShieldAlert className="h-3.5 w-3.5 text-emerald-400" />
+                    {activeSaveBatch.damageExpr ? '全员豁免通过，未造成伤害' : '豁免与状态已结算完毕'}
+                  </span>
+                );
+              }
+
+              if (hasPending) {
+                return (
+                  <span className="text-[11px] text-amber-300">
+                    等待目标玩家点击豁免弹窗…
+                  </span>
+                );
+              }
+
+              return (
+                <button
+                  type="button"
+                  onClick={handleRollSaveBatchDamage}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-rose-600 px-3 py-1 font-mono text-xs font-extrabold text-white shadow hover:brightness-110"
+                >
+                  <Dices className="h-3.5 w-3.5" />
+                  掷一次伤害结算全员 ({activeSaveBatch.damageExpr}
+                  {activeSaveBatch.saveHalfOnSuccess ? ' · 成功半伤' : ''})
+                </button>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => setActiveSaveBatch(null)}
+              className="rounded p-1 text-slate-400 hover:bg-obsidian-800 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

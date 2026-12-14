@@ -13,8 +13,16 @@ export interface CharacterSummary {
   maxHp: number;
   tempHp: number;
   ac: number;
+  tempAcBonus?: number;
+  speed?: number;
   initBonus: number;
   concentrating?: boolean;
+  conditions?: string[];
+  hasEvasion?: boolean;
+  meleeReachFt?: number;
+  resistances?: string[];
+  immunities?: string[];
+  vulnerabilities?: string[];
 }
 
 export interface RoomMember {

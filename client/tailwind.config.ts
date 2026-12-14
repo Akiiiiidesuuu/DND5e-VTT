@@ -1,7 +1,19 @@
 import type { Config } from 'tailwindcss';
 
 export default {
-  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  content: ['./index.html', './src/**/*.{ts,tsx}', '../shared/src/**/*.{ts,tsx}'],
+  safelist: [
+    'bg-emerald-500',
+    'bg-lime-500',
+    'bg-amber-500',
+    'bg-rose-600',
+    'bg-zinc-700',
+    'text-emerald-400',
+    'text-lime-400',
+    'text-amber-400',
+    'text-rose-400',
+    'text-zinc-500',
+  ],
   theme: {
     extend: {
       colors: {

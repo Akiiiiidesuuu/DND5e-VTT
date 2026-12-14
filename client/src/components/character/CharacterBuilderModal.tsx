@@ -1,18 +1,27 @@
 import React, { useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Dices, Sparkles, Wand2, X } from 'lucide-react';
+import { BookOpen, Check, ChevronLeft, ChevronRight, Dices, Flame, Sparkles, Wand2, X } from 'lucide-react';
 import {
   ABILITY_LIST,
+  buildClassFeatureKit,
+  buildSpellSlotsForClassLevel,
   calcAbilityMod,
   calcPointBuySpent,
+  CLASS_SKILL_RULES,
+  CLASS_SUBCLASSES,
   createEmptySkills,
   createEmptySpellSlots,
+  FIGHTING_STYLES,
   formatSigned,
+  getSpellLearningQuota,
   POINT_BUY_BUDGET,
   POINT_BUY_COSTS,
   roll4d6DropLowestSet,
   SKILL_LIST,
+  SRD_ALIGNMENTS,
+  SRD_BACKGROUNDS,
   SRD_CLASSES,
   SRD_RACES,
+  SRD_SPELLS,
   STANDARD_ARRAY,
   type AbilityKey,
   type CharacterSheet,
@@ -33,17 +42,19 @@ const ABILITY_KEYS: AbilityKey[] = ['str', 'dex', 'con', 'int', 'wis', 'cha'];
 export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComplete }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
-  // Step 1: Identity, Race, Class
+  // Step 1: Identity, Race, Class, Background, Alignment
   const [name, setName] = useState('艾尔文·晨星');
   const [raceId, setRaceId] = useState(SRD_RACES[0].id);
   const [classId, setClassId] = useState(SRD_CLASSES[4].id); // Fighter default
-  const [background, setBackground] = useState('士兵');
-  const [alignment, setAlignment] = useState('中立善良');
+  const [backgroundId, setBackgroundId] = useState(SRD_BACKGROUNDS[0].id);
+  const [alignment, setAlignment] = useState(SRD_ALIGNMENTS[1]);
+  const [subclassName, setSubclassName] = useState('');
+  const [fightingStyleId, setFightingStyleId] = useState(FIGHTING_STYLES[0].id);
+  const [rogueExpertise, setRogueExpertise] = useState<SkillKey[]>([]);
 
   // Step 2: Ability Generation
   const [genMode, setGenMode] = useState<GenMode>('standard');
 
-  // Standard array assignment: maps ability -> index in STANDARD_ARRAY
   const [standardAssign, setStandardAssign] = useState<Record<AbilityKey, number>>({
     str: 0,
     dex: 2,
@@ -53,7 +64,6 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     cha: 5,
   });
 
-  // 27 Point Buy base scores (8-15)
   const [pointBuyScores, setPointBuyScores] = useState<Record<AbilityKey, number>>({
     str: 15,
     dex: 13,
@@ -63,7 +73,6 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     cha: 8,
   });
 
-  // 4d6 drop lowest pool
   const [rolledPool, setRolledPool] = useState(() => roll4d6DropLowestSet());
   const [rolledAssign, setRolledAssign] = useState<Record<AbilityKey, number>>({
     str: 0,
@@ -74,27 +83,70 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     cha: 5,
   });
 
-  // Drag state for swapping ability indices
   const [draggedAbility, setDraggedAbility] = useState<AbilityKey | null>(null);
   const [selectedSwapAbility, setSelectedSwapAbility] = useState<AbilityKey | null>(null);
 
-  // Step 3: Skill proficiencies
-  const [selectedSkills, setSelectedSkills] = useState<SkillKey[]>(['athletics', 'perception']);
+  // Step 3: BG3-style Class Skill Picks & Starting Spells
+  const [classSkillPicks, setClassSkillPicks] = useState<SkillKey[]>(['perception', 'survival']);
+  const [selectedSpellIds, setSelectedSpellIds] = useState<string[]>([]);
 
   if (!open) return null;
 
   const selectedRace = SRD_RACES.find((r) => r.id === raceId) || SRD_RACES[0];
   const selectedClass = SRD_CLASSES.find((c) => c.id === classId) || SRD_CLASSES[0];
+  const selectedBackground =
+    SRD_BACKGROUNDS.find((b) => b.id === backgroundId) || SRD_BACKGROUNDS[0];
+
+  const skillRule = CLASS_SKILL_RULES[selectedClass.id] || {
+    chooseCount: 2,
+    allowedSkills: SKILL_LIST.map((s) => s.key),
+  };
+
+  const level1Subclass =
+    CLASS_SUBCLASSES[selectedClass.id]?.unlockLevel === 1
+      ? CLASS_SUBCLASSES[selectedClass.id]
+      : null;
+
+  const classSpellsLv01 = SRD_SPELLS.filter(
+    (sp) => sp.classes.includes(selectedClass.id) && sp.level <= 1
+  );
+  const lv1Quota = getSpellLearningQuota(selectedClass.id, 1, subclassName);
+  const pickedCantripsCount = selectedSpellIds.filter(
+    (id) => classSpellsLv01.find((s) => s.id === id)?.level === 0
+  ).length;
+  const pickedLv1SpellsCount = selectedSpellIds.filter(
+    (id) => classSpellsLv01.find((s) => s.id === id)?.level === 1
+  ).length;
 
   const handleClassChange = (newClassId: string) => {
     setClassId(newClassId);
-    const cls = SRD_CLASSES.find((c) => c.id === newClassId);
-    if (cls) {
-      setSelectedSkills([...cls.recommendedSkills]);
+    const rule = CLASS_SKILL_RULES[newClassId];
+    const bgSkills = new Set(selectedBackground.skills);
+    if (rule) {
+      const defaults = rule.allowedSkills
+        .filter((k) => !bgSkills.has(k))
+        .slice(0, rule.chooseCount);
+      setClassSkillPicks(defaults);
+    }
+    const lv1Sub = CLASS_SUBCLASSES[newClassId];
+    setSubclassName(lv1Sub?.unlockLevel === 1 ? lv1Sub.options[0]?.name || '' : '');
+
+    const quota = getSpellLearningQuota(newClassId, 1);
+    const eligible = SRD_SPELLS.filter((sp) => sp.classes.includes(newClassId) && sp.level <= 1);
+    const cantrips = eligible.filter((s) => s.level === 0).slice(0, quota.cantrips);
+    const lv1s = eligible.filter((s) => s.level === 1).slice(0, quota.leveledSpells);
+    setSelectedSpellIds([...cantrips, ...lv1s].map((s) => s.id));
+  };
+
+  const handleBackgroundChange = (newBgId: string) => {
+    setBackgroundId(newBgId);
+    const bg = SRD_BACKGROUNDS.find((b) => b.id === newBgId);
+    if (bg) {
+      // Drop any class pick that now overlaps with background skill
+      setClassSkillPicks((prev) => prev.filter((k) => !bg.skills.includes(k)));
     }
   };
 
-  // Compute Base & Final Abilities
   const getBaseScore = (key: AbilityKey): number => {
     if (genMode === 'standard') return STANDARD_ARRAY[standardAssign[key]];
     if (genMode === 'pointbuy') return pointBuyScores[key];
@@ -111,7 +163,18 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
   };
 
   const conMod = calcAbilityMod(finalAbilities.con);
-  const level1Hp = Math.max(1, selectedClass.hitDie + conMod);
+  const dexMod = calcAbilityMod(finalAbilities.dex);
+  const wisMod = calcAbilityMod(finalAbilities.wis);
+  const draconicLv1Hp = selectedClass.id === 'sorcerer' && subclassName === '龙族血脉' ? 1 : 0;
+  const level1Hp = Math.max(1, selectedClass.hitDie + conMod + draconicLv1Hp);
+  const computedStartingAc =
+    selectedClass.id === 'monk'
+      ? Math.max(selectedClass.startingAc, 10 + dexMod + wisMod)
+      : selectedClass.id === 'barbarian'
+        ? Math.max(selectedClass.startingAc, 10 + dexMod + conMod)
+        : selectedClass.id === 'sorcerer' && subclassName === '龙族血脉'
+          ? Math.max(selectedClass.startingAc, 13 + dexMod)
+          : selectedClass.startingAc;
   const pbSpent = calcPointBuySpent(pointBuyScores);
   const pbRemaining = POINT_BUY_BUDGET - pbSpent;
 
@@ -134,10 +197,27 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     });
   };
 
-  const toggleSkill = (sk: SkillKey) => {
-    setSelectedSkills((prev) =>
-      prev.includes(sk) ? prev.filter((k) => k !== sk) : [...prev, sk]
-    );
+  const toggleClassSkill = (sk: SkillKey) => {
+    if (selectedBackground.skills.includes(sk)) return;
+    if (!skillRule.allowedSkills.includes(sk)) return;
+    setClassSkillPicks((prev) => {
+      if (prev.includes(sk)) return prev.filter((k) => k !== sk);
+      if (prev.length >= skillRule.chooseCount) {
+        return [...prev.slice(1), sk];
+      }
+      return [...prev, sk];
+    });
+  };
+
+  const toggleSpell = (id: string) => {
+    const sp = classSpellsLv01.find((s) => s.id === id);
+    if (!sp) return;
+    setSelectedSpellIds((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (sp.level === 0 && pickedCantripsCount >= lv1Quota.cantrips) return prev;
+      if (sp.level === 1 && pickedLv1SpellsCount >= lv1Quota.leveledSpells) return prev;
+      return [...prev, id];
+    });
   };
 
   const handleFinish = () => {
@@ -151,33 +231,57 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     };
 
     const skills = createEmptySkills();
-    for (const sk of selectedSkills) {
-      skills[sk] = 1;
-    }
+    for (const sk of selectedBackground.skills) skills[sk] = 1;
+    for (const sk of classSkillPicks) skills[sk] = 1;
     if (selectedRace.id === 'elf') {
       skills.perception = Math.max(1, skills.perception) as 0 | 1 | 2;
     }
-
-    const spellSlots = createEmptySpellSlots();
-    if (selectedClass.level1SpellSlots) {
-      for (const [lvlStr, maxVal] of Object.entries(selectedClass.level1SpellSlots)) {
-        const lvl = Number(lvlStr) as SpellLevel;
-        spellSlots[lvl] = { max: maxVal || 0, used: 0 };
+    if (selectedRace.id === 'half-orc') {
+      skills.intimidation = Math.max(1, skills.intimidation) as 0 | 1 | 2;
+    }
+    if (selectedClass.id === 'rogue') {
+      for (const sk of rogueExpertise) {
+        if (skills[sk] >= 1) skills[sk] = 2;
       }
     }
+
+    const { spellSlots, pactSlots } = buildSpellSlotsForClassLevel(
+      selectedClass.name,
+      1,
+      subclassName || undefined,
+      createEmptySpellSlots(),
+      { level: 1, max: 0, used: 0 }
+    );
+
+    const stylePreset =
+      selectedClass.id === 'fighter'
+        ? FIGHTING_STYLES.find((f) => f.id === fightingStyleId)
+        : undefined;
+
+    const chosenSpells = SRD_SPELLS.filter((s) => selectedSpellIds.includes(s.id)).map(
+      ({ classes: _classes, ...spell }) => spell
+    );
+
+    const kit = buildClassFeatureKit(
+      selectedClass.name,
+      1,
+      subclassName || undefined,
+      finalAbilities
+    );
 
     const sheet: CharacterSheet = {
       id: `char-${Date.now()}`,
       name: name.trim() || '无名冒险者',
       race: selectedRace.name,
       className: selectedClass.name,
+      subclass: subclassName || undefined,
       level: 1,
-      background: background.trim() || '冒险者',
-      alignment: alignment.trim() || '绝对中立',
+      background: selectedBackground.name,
+      alignment,
       hitDie: selectedClass.hitDie,
       hitDice: { current: 1, max: 1 },
       hp: { current: level1Hp, max: level1Hp, temp: 0 },
-      ac: selectedClass.startingAc,
+      ac: computedStartingAc + (stylePreset?.acBonus || 0),
       speed: selectedRace.speed,
       initBonusOverride: null,
       proficiencyBonusOverride: null,
@@ -186,25 +290,28 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       savingThrows,
       skills,
       spellSlots,
-      pactSlots: selectedClass.isPactCaster
-        ? { level: 1, max: 1, used: 0 }
-        : { level: 1, max: 0, used: 0 },
-      resources: selectedClass.defaultResources.map((r, i) => ({
-        ...r,
-        id: `res-${Date.now()}-${i}`,
-      })),
+      pactSlots,
+      resources: kit.resources.map((r, i) => ({ ...r, id: `res-${Date.now()}-${i}` })),
       attacks: selectedClass.defaultAttacks.map((a, i) => ({
         ...a,
+        actionCost: a.actionCost || 'action',
+        extraAtkBonus:
+          stylePreset?.id === 'archery' && a.attackType === 'ranged'
+            ? (a.extraAtkBonus || 0) + 2
+            : a.extraAtkBonus,
         id: `atk-${Date.now()}-${i}`,
       })),
+      knownSpells: chosenSpells,
+      featureActions: kit.featureActions,
       currency: { cp: 0, sp: 0, ep: 0, gp: 15, pp: 0 },
       deathSaves: { successes: 0, failures: 0, stable: false },
       inspiration: false,
       concentrating: false,
       concentrationSpell: '',
+      conditions: [],
       proficienciesText: `护甲与武器：${selectedClass.armorAndWeaponProficiencies}\n语言：${selectedRace.languages}`,
       equipment: '基础职业起始装备、探索者套组、口粮 x5、水袋、火把 x5',
-      featuresAndNotes: `【种族特质 · ${selectedRace.name}】\n${selectedRace.traits}\n\n【职业特性 · ${selectedClass.name}】\n生命骰：d${selectedClass.hitDie}，初始熟练加值 +2`,
+      featuresAndNotes: `【种族特质 · ${selectedRace.name}】\n${selectedRace.traits}\n\n【背景特性 · ${selectedBackground.name}】\n${selectedBackground.summary}\n\n【职业特性 · ${selectedClass.name}${subclassName ? ` (${subclassName})` : ''}】\n生命骰：d${selectedClass.hitDie}，初始熟练加值 +2${stylePreset ? `\n战斗风格：${stylePreset.name} — ${stylePreset.summary}` : ''}`,
       updatedAt: Date.now(),
     };
 
@@ -214,13 +321,13 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="fantasy-panel flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl">
+      <div className="fantasy-panel flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-gold-500/30 bg-obsidian-950/90 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Wand2 className="h-5 w-5 text-gold-400" />
             <h2 className="font-fantasy text-lg font-bold text-gold-300">
-              D&amp;D 5e 引导式车卡向导（SRD）
+              角色创建向导
             </h2>
           </div>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
@@ -231,9 +338,9 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
         {/* Step Indicator */}
         <div className="grid grid-cols-3 border-b border-obsidian-700/70 bg-obsidian-900/70 text-xs">
           {[
-            { num: 1, title: '1. 种族与职业预设' },
+            { num: 1, title: '1. 种族、职业与背景' },
             { num: 2, title: '2. 六维属性生成' },
-            { num: 3, title: '3. 技能与确认建卡' },
+            { num: 3, title: '3. 职业技能与起始法术预选' },
           ].map((s) => (
             <button
               key={s.num}
@@ -265,29 +372,39 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-400">背景</label>
-                  <input
-                    type="text"
-                    value={background}
-                    onChange={(e) => setBackground(e.target.value)}
-                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-sm text-slate-100"
-                  />
+                  <label className="mb-1 block text-slate-400">背景（自动赠送 2 项熟练技能）</label>
+                  <select
+                    value={backgroundId}
+                    onChange={(e) => handleBackgroundChange(e.target.value)}
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-sm text-slate-100 focus:border-gold-500 focus:outline-none"
+                  >
+                    {SRD_BACKGROUNDS.map((bg) => (
+                      <option key={bg.id} value={bg.id}>
+                        {bg.name}（{bg.skills.map((k) => SKILL_LIST.find((s) => s.key === k)?.label).join('/')}）
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="mb-1 block text-slate-400">阵营</label>
-                  <input
-                    type="text"
+                  <select
                     value={alignment}
                     onChange={(e) => setAlignment(e.target.value)}
-                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-sm text-slate-100"
-                  />
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-sm text-slate-100 focus:border-gold-500 focus:outline-none"
+                  >
+                    {SRD_ALIGNMENTS.map((al) => (
+                      <option key={al} value={al}>
+                        {al}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-4">
                 {/* Race */}
                 <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/60 p-3.5 space-y-2.5">
-                  <label className="block font-bold text-gold-300">选择种族（SRD 预设）</label>
+                  <label className="block font-bold text-gold-300">选择种族</label>
                   <select
                     value={raceId}
                     onChange={(e) => setRaceId(e.target.value)}
@@ -308,10 +425,6 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                       <span className="text-slate-500">基础移速：</span>
                       <span className="font-mono text-gold-300">{selectedRace.speed} 尺</span>
                     </div>
-                    <div>
-                      <span className="text-slate-500">语言：</span>
-                      {selectedRace.languages}
-                    </div>
                     <div className="rounded-lg bg-obsidian-900 p-2 text-[11px] leading-relaxed text-slate-400">
                       {selectedRace.traits}
                     </div>
@@ -328,7 +441,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                   >
                     {SRD_CLASSES.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name}（生命骰 d{c.hitDie}）
+                        {c.name}（生命骰 d{c.hitDie} · 可选 {CLASS_SKILL_RULES[c.id]?.chooseCount ?? 2} 项职业技能）
                       </option>
                     ))}
                   </select>
@@ -347,24 +460,67 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                           .join('、')}
                       </span>
                     </div>
-                    <div>
-                      <span className="text-slate-500">施法关键属性：</span>
-                      {selectedClass.spellcastingAbility
-                        ? ABILITY_LIST.find((a) => a.key === selectedClass.spellcastingAbility)?.label
-                        : '非施法职业'}
-                    </div>
                     <div className="rounded-lg bg-obsidian-900 p-2 text-[11px] leading-relaxed text-slate-400">
                       熟练项：{selectedClass.armorAndWeaponProficiencies}
                     </div>
                   </div>
                 </div>
               </div>
+
+              {/* Level-1 Fighting Style for Fighter */}
+              {selectedClass.id === 'fighter' && (
+                <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/15 p-3.5 space-y-2">
+                  <div className="font-bold text-emerald-300">1 级战士战斗风格（Fighting Style）</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {FIGHTING_STYLES.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setFightingStyleId(st.id)}
+                        className={`rounded-xl border p-2 text-left transition ${
+                          fightingStyleId === st.id
+                            ? 'border-emerald-400 bg-emerald-500/20'
+                            : 'border-obsidian-700 bg-obsidian-900'
+                        }`}
+                      >
+                        <div className="font-bold text-emerald-200">{st.name}</div>
+                        <p className="mt-0.5 text-[10px] text-slate-400">{st.summary}</p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Level-1 Subclass selector for Cleric / Sorcerer / Warlock */}
+              {level1Subclass && (
+                <div className="rounded-xl border border-gold-500/35 bg-obsidian-950/75 p-3.5 space-y-2">
+                  <div className="font-bold text-gold-300">
+                    1 级子职业选择（{selectedClass.name} 初始子职业）
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {level1Subclass.options.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSubclassName(opt.name)}
+                        className={`rounded-xl border p-3 text-left transition ${
+                          subclassName === opt.name
+                            ? 'border-gold-400 bg-gold-500/15 shadow-gold'
+                            : 'border-obsidian-700 bg-obsidian-900 hover:border-gold-500/40'
+                        }`}
+                      >
+                        <div className="font-bold text-gold-200">{opt.name}</div>
+                        <p className="mt-1 text-[11px] text-slate-400">{opt.summary}</p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
           {step === 2 && (
             <div className="space-y-4 text-xs">
-              {/* Mode Selector */}
               <div className="grid grid-cols-3 gap-2 rounded-xl bg-obsidian-950 p-1.5 border border-obsidian-700">
                 <button
                   type="button"
@@ -410,7 +566,6 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                 </button>
               </div>
 
-              {/* Mode-specific controls */}
               {genMode === 'standard' && (
                 <div className="rounded-xl border border-gold-500/30 bg-gold-500/10 px-3.5 py-2 text-gold-200">
                   支持直接<strong>拖拽任意属性卡片互换数值</strong>，或依次点击两个属性槽完成交换。种族加值（{selectedRace.bonusSummary}）已自动叠加。
@@ -486,7 +641,6 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                 </div>
               )}
 
-              {/* 6 Ability Cards */}
               <div className="grid grid-cols-3 gap-3">
                 {ABILITY_KEYS.map((key) => {
                   const meta = ABILITY_LIST.find((a) => a.key === key)!;
@@ -577,52 +731,187 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                   );
                 })}
               </div>
-
-              <div className="flex items-center justify-between rounded-xl border border-obsidian-700 bg-obsidian-950/80 px-4 py-2.5 text-xs">
-                <span>
-                  1 级初始最大 HP 自动推导：生命骰满值 ({selectedClass.hitDie}) + 体质调整值 ({formatSigned(conMod)})
-                </span>
-                <span className="font-mono text-base font-extrabold text-emerald-400">
-                  {level1Hp} HP
-                </span>
-              </div>
             </div>
           )}
 
           {step === 3 && (
             <div className="space-y-4 text-xs">
-              <div className="rounded-xl border border-gold-500/30 bg-obsidian-950/80 p-3.5">
-                <div className="mb-2 font-bold text-gold-300">选择初始熟练技能（已默认勾选职业推荐项）</div>
+              {/* BG3-Style Class + Background Skill Picker */}
+              <div className="rounded-xl border border-gold-500/35 bg-obsidian-950/80 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-gold-300">
+                      选择熟练技能
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      绿色锁标为【{selectedBackground.name}】背景自动赠送；金色可选为【{selectedClass.name}】职业技能池
+                    </div>
+                  </div>
+                  <span
+                    className={`rounded-lg px-2.5 py-1 font-mono font-bold ${
+                      classSkillPicks.length === skillRule.chooseCount
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-gold-500/20 text-gold-300'
+                    }`}
+                  >
+                    职业技能已选：{classSkillPicks.length} / {skillRule.chooseCount}
+                  </span>
+                </div>
+
                 <div className="grid grid-cols-3 gap-1.5">
                   {SKILL_LIST.map((sk) => {
-                    const checked = selectedSkills.includes(sk.key);
+                    const isBgSkill = selectedBackground.skills.includes(sk.key);
+                    const isAllowed = skillRule.allowedSkills.includes(sk.key);
+                    const isPicked = classSkillPicks.includes(sk.key);
+                    const abMod = calcAbilityMod(finalAbilities[sk.ability]);
+                    const previewBonus = abMod + (isBgSkill || isPicked ? 2 : 0);
+
                     return (
                       <button
                         key={sk.key}
                         type="button"
-                        onClick={() => toggleSkill(sk.key)}
+                        disabled={isBgSkill || !isAllowed}
+                        onClick={() => toggleClassSkill(sk.key)}
                         className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
-                          checked
-                            ? 'border-gold-500/60 bg-gold-500/15 text-gold-200'
-                            : 'border-obsidian-700 bg-obsidian-900 text-slate-400 hover:text-slate-200'
+                          isBgSkill
+                            ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-200 cursor-default'
+                            : isPicked
+                              ? 'border-gold-400 bg-gold-500/20 text-gold-200'
+                              : isAllowed
+                                ? 'border-obsidian-700 bg-obsidian-900 text-slate-200 hover:border-gold-500/50'
+                                : 'border-obsidian-800 bg-obsidian-950/40 text-slate-600 opacity-50 cursor-not-allowed'
                         }`}
                       >
-                        <span>
-                          {sk.label}{' '}
-                          <span className="text-[10px] uppercase text-slate-500">({sk.ability})</span>
-                        </span>
-                        {checked && <Check className="h-3.5 w-3.5 text-gold-400" />}
+                        <div className="min-w-0 truncate">
+                          <span className="font-semibold">{sk.label}</span>
+                          <span className="ml-1 font-mono text-[10px] opacity-80">
+                            ({formatSigned(previewBonus)})
+                          </span>
+                        </div>
+                        {isBgSkill ? (
+                          <span className="rounded bg-emerald-500/25 px-1 text-[9px] font-bold">
+                            背景
+                          </span>
+                        ) : isPicked ? (
+                          <Check className="h-3.5 w-3.5 text-gold-400 shrink-0" />
+                        ) : !isAllowed ? (
+                          <span className="text-[9px]">不可选</span>
+                        ) : null}
                       </button>
                     );
                   })}
                 </div>
               </div>
 
+              {/* Level-1 Rogue Expertise (Pick 2 proficient skills -> Expertise) */}
+              {selectedClass.id === 'rogue' && (
+                <div className="rounded-xl border border-gold-500/40 bg-gold-500/10 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-gold-300">
+                      游荡者 1 级专精（从上方已熟练技能中任选 2 项升为专精 +2×PB）
+                    </span>
+                    <span className="font-mono text-gold-300">{rogueExpertise.length} / 2</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Array.from(new Set([...selectedBackground.skills, ...classSkillPicks])).map((sk) => {
+                      const active = rogueExpertise.includes(sk);
+                      return (
+                        <button
+                          key={sk}
+                          type="button"
+                          onClick={() =>
+                            setRogueExpertise((prev) => {
+                              if (prev.includes(sk)) return prev.filter((x) => x !== sk);
+                              if (prev.length >= 2) return [...prev.slice(1), sk];
+                              return [...prev, sk];
+                            })
+                          }
+                          className={`rounded-lg border px-2.5 py-1 font-semibold ${
+                            active
+                              ? 'border-gold-400 bg-gold-500/25 text-gold-200'
+                              : 'border-obsidian-700 bg-obsidian-900 text-slate-300'
+                          }`}
+                        >
+                          {active ? '★ 专精：' : ''}
+                          {SKILL_LIST.find((s) => s.key === sk)?.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* BG3-Style Starting Spells & Cantrips Picker (Strictly enforces 5e PHB quotas!) */}
+              {classSpellsLv01.length > 0 && (
+                <div className="rounded-xl border border-purple-500/35 bg-purple-950/15 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-bold text-purple-200">
+                      <BookOpen className="h-4 w-4 text-purple-400" />
+                      1 级起始戏法与法术预选（{lv1Quota.note}）
+                    </span>
+                    <div className="flex gap-2 font-mono text-[11px]">
+                      <span className="rounded bg-purple-500/20 px-2 py-0.5 text-purple-200">
+                        戏法 {pickedCantripsCount}/{lv1Quota.cantrips}
+                      </span>
+                      <span className="rounded bg-sky-500/20 px-2 py-0.5 text-sky-200">
+                        1环 {pickedLv1SpellsCount}/{lv1Quota.leveledSpells}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {classSpellsLv01.map((sp) => {
+                      const checked = selectedSpellIds.includes(sp.id);
+                      const locked =
+                        !checked &&
+                        (sp.level === 0
+                          ? pickedCantripsCount >= lv1Quota.cantrips
+                          : pickedLv1SpellsCount >= lv1Quota.leveledSpells);
+                      return (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          disabled={locked}
+                          onClick={() => toggleSpell(sp.id)}
+                          className={`flex flex-col items-start rounded-xl border p-2.5 text-left transition ${
+                            checked
+                              ? 'border-purple-400 bg-purple-500/20 text-purple-100'
+                              : locked
+                                ? 'border-obsidian-800 bg-obsidian-950/40 text-slate-500 opacity-45 cursor-not-allowed'
+                                : 'border-obsidian-700 bg-obsidian-900/80 text-slate-300 hover:border-purple-500/40'
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1">
+                            <span className="font-bold">
+                              {sp.name}
+                              <span className="ml-1.5 rounded bg-obsidian-950 px-1.5 py-0.5 text-[10px] text-purple-300">
+                                {sp.level === 0 ? '戏法' : `${sp.level}环`}
+                              </span>
+                            </span>
+                            <span className="flex items-center gap-1 text-[10px]">
+                              {sp.concentration && <Flame className="h-3 w-3 text-amber-400" />}
+                              <span className="rounded bg-obsidian-950 px-1.5 py-0.5 text-slate-300">
+                                {sp.actionCost === 'bonus'
+                                  ? '附赠'
+                                  : sp.actionCost === 'reaction'
+                                    ? '反应'
+                                    : '动作'}
+                              </span>
+                            </span>
+                          </div>
+                          <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">{sp.summary}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Final Summary */}
-              <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/70 p-4">
+              <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/70 p-3.5">
                 <div className="mb-2 flex items-center gap-2 text-sm font-bold text-gold-300">
                   <Sparkles className="h-4 w-4" />
-                  角色总览：{name || '无名冒险者'}（Lv.1 {selectedRace.name} {selectedClass.name}）
+                  角色总览：{name || '无名冒险者'}（Lv.1 {selectedRace.name} {selectedClass.name}
+                  {subclassName ? ` · ${subclassName}` : ''}）
                 </div>
                 <div className="grid grid-cols-4 gap-2 font-mono text-center">
                   <div className="rounded-lg bg-obsidian-900 p-2">

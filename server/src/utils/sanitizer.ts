@@ -31,13 +31,15 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       entityId: combatant.entityId,
       initiative: combatant.initiative,
       initBonus: combatant.initBonus,
-      // Explicitly omit exact HP and AC for monsters on PL side
+      // Explicitly omit exact HP, AC, and statBlock for monsters on PL side
       hp: undefined,
       maxHp: undefined,
       tempHp: undefined,
       ac: undefined,
+      statBlock: undefined,
       healthTier,
       conditions: combatant.conditions,
+      turnEconomy: combatant.turnEconomy,
       isHidden: false,
     };
   }

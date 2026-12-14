@@ -52,6 +52,145 @@ export const CONDITION_TAGS: ConditionTag[] = [
   '麻痹',
   '昏迷',
   '力竭',
+  '回避',
+  '狂暴',
+  '被擒抱',
+];
+
+export const INCAPACITATING_CONDITIONS: ConditionTag[] = ['昏迷', '麻痹', '眩晕'];
+
+export interface ConditionRuleInfo {
+  summary: string;
+  breaksConcentration?: boolean;
+  recoveryCheck?: {
+    kind: 'save' | 'skill' | 'instant';
+    ability?: AbilityKey;
+    skill?: SkillKey;
+    label: string;
+    defaultDc?: number;
+  };
+}
+
+export const CONDITION_RULES: Record<ConditionTag, ConditionRuleInfo> = {
+  专注: {
+    summary: '维持法术专注：受伤时须过体质豁免 DC = max(10, ⌊伤害/2⌋)；陷入失能（昏迷/麻痹/眩晕）时自动中断。',
+    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免维持专注', defaultDc: 10 },
+  },
+  倒地: {
+    summary: '5尺内近战对你攻击优势，5尺外攻击劣势；你的攻击检定劣势；消耗一半移动速度即可起身。',
+    recoveryCheck: { kind: 'instant', label: '消耗半速起身' },
+  },
+  中毒: {
+    summary: '你的攻击检定与属性检定均处于劣势。',
+    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免摆脱中毒', defaultDc: 12 },
+  },
+  隐形: {
+    summary: '无法被常规视觉看见；你的攻击检定优势，敌人对你的攻击检定劣势。',
+    recoveryCheck: { kind: 'instant', label: '现身解除隐形' },
+  },
+  眩晕: {
+    summary: '陷入失能无法执行动作或反应；力量与敏捷豁免自动失败；对你攻击优势。',
+    breaksConcentration: true,
+    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免摆脱眩晕', defaultDc: 13 },
+  },
+  束缚: {
+    summary: '移动速度降为 0；对你攻击优势，你的攻击与敏捷豁免劣势。',
+    recoveryCheck: { kind: 'skill', skill: 'athletics', label: '运动检定挣脱束缚', defaultDc: 12 },
+  },
+  魅惑: {
+    summary: '无法攻击施魅者或将其作为有害法术目标；施魅者对你进行社交检定具有优势。',
+    recoveryCheck: { kind: 'save', ability: 'wis', label: '感知豁免摆脱魅惑', defaultDc: 13 },
+  },
+  恐慌: {
+    summary: '恐惧源在视野内时，你的属性检定与攻击检定劣势，且无法主动靠近恐惧源。',
+    recoveryCheck: { kind: 'save', ability: 'wis', label: '感知豁免摆脱恐慌', defaultDc: 13 },
+  },
+  失明: {
+    summary: '依赖视觉的检定自动失败；你的攻击检定劣势，对你攻击优势。',
+    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免恢复视力', defaultDc: 12 },
+  },
+  麻痹: {
+    summary: '失能无法移动或说话；力/敏豁免自动失败；对你攻击优势，5尺内命中必为重击！',
+    breaksConcentration: true,
+    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免摆脱麻痹', defaultDc: 13 },
+  },
+  昏迷: {
+    summary: '失能且倒地、松开手持物；力/敏豁免自动失败；5尺内命中必为重击；自动中断专注。',
+    breaksConcentration: true,
+    recoveryCheck: { kind: 'instant', label: '恢复意识' },
+  },
+  力竭: {
+    summary: '1级属性检定劣势，2级速度减半，3级攻击/豁免劣势，4级HP上限减半，5级移速为0，6级死亡。',
+    recoveryCheck: { kind: 'instant', label: '长休恢复 1 级力竭' },
+  },
+  回避: {
+    summary: '直到你下回合开始前，能看见你的攻击者对你攻击检定劣势，且你的敏捷豁免检定具有优势。',
+    recoveryCheck: { kind: 'instant', label: '解除回避状态' },
+  },
+  狂暴: {
+    summary: '钝击/穿刺/挥砍伤害抗性（半伤）；力量近战攻击伤害 +2/+3/+4；力量检定与力量豁免优势；期间无法施法或专注。',
+    breaksConcentration: true,
+    recoveryCheck: { kind: 'instant', label: '结束狂暴' },
+  },
+  被擒抱: {
+    summary: '移动速度降为 0；消耗 1 动作通过运动或体操检定对抗擒抱者以挣脱。',
+    recoveryCheck: { kind: 'skill', skill: 'athletics', label: '运动/体操挣脱擒抱', defaultDc: 12 },
+  },
+};
+
+export interface SrdBackgroundPreset {
+  id: string;
+  name: string;
+  skills: SkillKey[];
+  summary: string;
+}
+
+export const SRD_BACKGROUNDS: SrdBackgroundPreset[] = [
+  { id: 'soldier', name: '士兵', skills: ['athletics', 'intimidation'], summary: '擅长运动与威吓，熟悉军衔与军旅补给。' },
+  { id: 'acolyte', name: '侍僧', skills: ['insight', 'religion'], summary: '擅长洞悉与宗教，可在同信仰神殿获得庇护。' },
+  { id: 'criminal', name: '罪犯', skills: ['deception', 'stealth'], summary: '擅长欺瞒与隐匿，拥有地下线人渠道。' },
+  { id: 'sage', name: '学者', skills: ['arcana', 'history'], summary: '擅长奥秘与历史，知晓如何检索秘辛典籍。' },
+  { id: 'folk-hero', name: '平民英雄', skills: ['animalHandling', 'survival'], summary: '擅长驯兽与求生，深受乡野百姓爱戴。' },
+  { id: 'noble', name: '贵族', skills: ['history', 'persuasion'], summary: '擅长历史与游说，享有上流社会特权。' },
+  { id: 'outlander', name: '化外之民', skills: ['athletics', 'survival'], summary: '擅长运动与求生，在荒野中不易迷路且能觅食。' },
+  { id: 'charlatan', name: '骗子', skills: ['deception', 'sleightOfHand'], summary: '擅长欺瞒与巧手，精于伪造身份与文书。' },
+  { id: 'entertainer', name: '艺人', skills: ['acrobatics', 'performance'], summary: '擅长体操与表演，可凭演出换取免费食宿。' },
+  { id: 'guild-artisan', name: '公会工匠', skills: ['insight', 'persuasion'], summary: '擅长洞悉与游说，背靠行会人脉与商路。' },
+  { id: 'hermit', name: '隐士', skills: ['medicine', 'religion'], summary: '擅长医药与宗教，隐居期间曾领悟独特秘密。' },
+  { id: 'sailor', name: '水手', skills: ['athletics', 'perception'], summary: '擅长运动与察觉，能凭旧交情搭乘船只。' },
+  { id: 'urchin', name: '流浪儿', skills: ['sleightOfHand', 'stealth'], summary: '擅长巧手与隐匿，熟悉城市暗巷捷径。' },
+];
+
+export const SRD_ALIGNMENTS: string[] = [
+  '守序善良',
+  '中立善良',
+  '混乱善良',
+  '守序中立',
+  '绝对中立',
+  '混乱中立',
+  '守序邪恶',
+  '中立邪恶',
+  '混乱邪恶',
+];
+
+export const SRD_ATTACK_PRESETS: Array<Omit<CharacterAttack, 'id'>> = [
+  { name: '长剑', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
+  { name: '巨剑', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '2d6', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
+  { name: '巨斧', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d12', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
+  { name: '戟 / 长柄刀 (触及)', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 10 },
+  { name: '细剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
+  { name: '短剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
+  { name: '匕首 (灵巧/投掷)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d4', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5, longRangeFt: 60 },
+  { name: '硬头锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
+  { name: '战锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
+  { name: '长弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 150, longRangeFt: 600 },
+  { name: '短弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 80, longRangeFt: 320 },
+  { name: '轻弩', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 80, longRangeFt: 320 },
+  { name: '火焰箭 (戏法)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', addAbilityToDamage: false, damageType: '火焰', rangeFt: 120 },
+  { name: '魔能爆 (戏法)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', addAbilityToDamage: false, damageType: '力场', rangeFt: 120 },
+  { name: '冷冻射线 (戏法)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: false, damageType: '寒冷', rangeFt: 60 },
+  { name: '曳光弹 (1环)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '4d6', addAbilityToDamage: false, damageType: '光耀', rangeFt: 120 },
+  { name: '灼热射线 (2环)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '2d6', addAbilityToDamage: false, damageType: '火焰', rangeFt: 120 },
 ];
 
 export const HEALTH_TIER_META: Record<
@@ -224,7 +363,17 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     spellcastingAbility: null,
     armorAndWeaponProficiencies: '轻甲、中甲、盾牌；简易武器、军用武器',
     startingAc: 14,
-    defaultResources: [{ name: '狂暴', current: 2, max: 2, resetOn: 'long' }],
+    defaultResources: [
+      {
+        name: '狂暴',
+        current: 2,
+        max: 2,
+        resetOn: 'long',
+        actionCost: 'bonus',
+        effectKind: 'rage',
+        description: '附赠动作进入狂暴：物理抗性，近战力量伤害 +2',
+      },
+    ],
     defaultAttacks: [
       {
         name: '巨斧',
@@ -249,11 +398,22 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     armorAndWeaponProficiencies: '轻甲；简易武器、手弩、长剑、细剑、短剑',
     startingAc: 13,
     level1SpellSlots: { 1: 2 },
-    defaultResources: [{ name: '诗人激励 (d6)', current: 3, max: 3, resetOn: 'long' }],
+    defaultResources: [
+      {
+        name: '诗人激励 (d6)',
+        current: 3,
+        max: 3,
+        resetOn: 'long',
+        actionCost: 'bonus',
+        effectKind: 'bardicInspiration',
+        description: '附赠动作赋予 60 尺内盟友一枚激励骰（1-4级 d6 / 5级 d8 / 10级 d10 / 15级 d12）',
+      },
+    ],
     defaultAttacks: [
       {
         name: '细剑',
         attackType: 'melee',
+        actionCost: 'action',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -274,27 +434,19 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     armorAndWeaponProficiencies: '轻甲、中甲、盾牌；简易武器',
     startingAc: 16,
     level1SpellSlots: { 1: 2 },
-    defaultResources: [{ name: '引导神力', current: 1, max: 1, resetOn: 'short' }],
+    // PHB 5e: Channel Divinity unlocks at Lv.2, NOT Lv.1!
+    defaultResources: [],
     defaultAttacks: [
       {
         name: '硬头锤',
         attackType: 'melee',
+        actionCost: 'action',
         ability: 'str',
         proficient: true,
         extraAtkBonus: 0,
         damageExpr: '1d6',
         addAbilityToDamage: true,
         damageType: '钝击',
-      },
-      {
-        name: '曳光弹',
-        attackType: 'spell',
-        ability: 'spell',
-        proficient: true,
-        extraAtkBonus: 0,
-        damageExpr: '4d6',
-        addAbilityToDamage: false,
-        damageType: '光耀',
       },
     ],
     recommendedSkills: ['insight', 'religion'],
@@ -309,11 +461,13 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     armorAndWeaponProficiencies: '轻甲、中甲、盾牌（非金属）；弯刀、木棒、匕首、飞镖、长矛、法杖等',
     startingAc: 14,
     level1SpellSlots: { 1: 2 },
-    defaultResources: [{ name: '荒野形态', current: 2, max: 2, resetOn: 'short' }],
+    // PHB 5e: Wild Shape unlocks at Lv.2, NOT Lv.1!
+    defaultResources: [],
     defaultAttacks: [
       {
         name: '燃火术',
         attackType: 'spell',
+        actionCost: 'action',
         ability: 'spell',
         proficient: true,
         extraAtkBonus: 0,
@@ -333,14 +487,23 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     spellcastingAbility: null,
     armorAndWeaponProficiencies: '所有护甲、盾牌；简易武器、军用武器',
     startingAc: 16,
+    // PHB 5e: Lv.1 Fighter ONLY has Second Wind! Action Surge unlocks at Lv.2!
     defaultResources: [
-      { name: '回气 (1d10+等级)', current: 1, max: 1, resetOn: 'short' },
-      { name: '动作如潮', current: 1, max: 1, resetOn: 'short' },
+      {
+        name: '回气 (1d10+等级)',
+        current: 1,
+        max: 1,
+        resetOn: 'short',
+        actionCost: 'bonus',
+        effectKind: 'secondWind',
+        description: '附赠动作恢复 1d10 + 战士等级 HP（短休恢复）',
+      },
     ],
     defaultAttacks: [
       {
         name: '长剑',
         attackType: 'melee',
+        actionCost: 'action',
         ability: 'str',
         proficient: true,
         extraAtkBonus: 0,
@@ -351,6 +514,7 @@ export const SRD_CLASSES: SrdClassPreset[] = [
       {
         name: '轻弩',
         attackType: 'ranged',
+        actionCost: 'action',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -370,11 +534,24 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     spellcastingAbility: null,
     armorAndWeaponProficiencies: '无护甲熟练（无甲防御）；简易武器、短剑',
     startingAc: 15,
-    defaultResources: [{ name: '气点 (Ki)', current: 2, max: 2, resetOn: 'short' }],
+    // PHB 5e: Ki points unlock at Lv.2, NOT Lv.1!
+    defaultResources: [],
     defaultAttacks: [
       {
         name: '徒手打击',
         attackType: 'melee',
+        actionCost: 'action',
+        ability: 'dex',
+        proficient: true,
+        extraAtkBonus: 0,
+        damageExpr: '1d4',
+        addAbilityToDamage: true,
+        damageType: '钝击',
+      },
+      {
+        name: '武艺附赠徒手打击',
+        attackType: 'melee',
+        actionCost: 'bonus',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -394,11 +571,22 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     spellcastingAbility: 'cha',
     armorAndWeaponProficiencies: '所有护甲、盾牌；简易武器、军用武器',
     startingAc: 16,
-    defaultResources: [{ name: '圣疗池 (5×等级)', current: 5, max: 5, resetOn: 'long' }],
+    defaultResources: [
+      {
+        name: '圣疗池 (5×等级)',
+        current: 5,
+        max: 5,
+        resetOn: 'long',
+        actionCost: 'action',
+        effectKind: 'layOnHands',
+        description: '动作触及生物消耗点数治疗等额 HP（每次点击默认消耗 5 点或剩余全部）',
+      },
+    ],
     defaultAttacks: [
       {
         name: '长剑',
         attackType: 'melee',
+        actionCost: 'action',
         ability: 'str',
         proficient: true,
         extraAtkBonus: 0,
@@ -423,6 +611,7 @@ export const SRD_CLASSES: SrdClassPreset[] = [
       {
         name: '长弓',
         attackType: 'ranged',
+        actionCost: 'action',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -447,6 +636,7 @@ export const SRD_CLASSES: SrdClassPreset[] = [
       {
         name: '短剑',
         attackType: 'melee',
+        actionCost: 'action',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -455,8 +645,9 @@ export const SRD_CLASSES: SrdClassPreset[] = [
         damageType: '穿刺',
       },
       {
-        name: '偷袭附加',
+        name: '偷袭附加伤害',
         attackType: 'melee',
+        actionCost: 'free',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -477,11 +668,13 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     armorAndWeaponProficiencies: '匕首、飞镖、投石索、法杖、轻弩',
     startingAc: 12,
     level1SpellSlots: { 1: 2 },
-    defaultResources: [{ name: '术法点', current: 2, max: 2, resetOn: 'long' }],
+    // PHB 5e: Sorcery Points (Font of Magic) unlock at Lv.2, NOT Lv.1!
+    defaultResources: [],
     defaultAttacks: [
       {
         name: '火焰箭',
         attackType: 'spell',
+        actionCost: 'action',
         ability: 'spell',
         proficient: true,
         extraAtkBonus: 0,
@@ -507,6 +700,7 @@ export const SRD_CLASSES: SrdClassPreset[] = [
       {
         name: '魔能爆',
         attackType: 'spell',
+        actionCost: 'action',
         ability: 'spell',
         proficient: true,
         extraAtkBonus: 0,
@@ -527,11 +721,22 @@ export const SRD_CLASSES: SrdClassPreset[] = [
     armorAndWeaponProficiencies: '匕首、飞镖、投石索、法杖、轻弩',
     startingAc: 12,
     level1SpellSlots: { 1: 2 },
-    defaultResources: [{ name: '奥术回想', current: 1, max: 1, resetOn: 'short' }],
+    defaultResources: [
+      {
+        name: '奥术回想',
+        current: 1,
+        max: 1,
+        resetOn: 'long',
+        actionCost: 'free',
+        effectKind: 'arcaneRecovery',
+        description: '每日一次短休时恢复总环阶 ≤ ⌈法师等级/2⌉ 的已消耗法术位',
+      },
+    ],
     defaultAttacks: [
       {
         name: '火焰箭',
         attackType: 'spell',
+        actionCost: 'action',
         ability: 'spell',
         proficient: true,
         extraAtkBonus: 0,
@@ -634,12 +839,24 @@ export function createDefaultCharacter(name = '无名冒险者'): CharacterSheet
     },
     spellSlots: createEmptySpellSlots(),
     pactSlots: { level: 1, max: 0, used: 0 },
-    resources: [{ id: 'res-second-wind', name: '回气 (1d10+等级)', current: 1, max: 1, resetOn: 'short' }],
+    resources: [
+      {
+        id: 'res-second-wind',
+        name: '回气 (1d10+等级)',
+        current: 1,
+        max: 1,
+        resetOn: 'short',
+        actionCost: 'bonus',
+        effectKind: 'secondWind',
+        description: '附赠动作恢复 1d10 + 战士等级 HP',
+      },
+    ],
     attacks: [
       {
         id: 'atk-longsword',
         name: '长剑',
         attackType: 'melee',
+        actionCost: 'action',
         ability: 'str',
         proficient: true,
         extraAtkBonus: 0,
@@ -651,6 +868,7 @@ export function createDefaultCharacter(name = '无名冒险者'): CharacterSheet
         id: 'atk-crossbow',
         name: '轻弩',
         attackType: 'ranged',
+        actionCost: 'action',
         ability: 'dex',
         proficient: true,
         extraAtkBonus: 0,
@@ -659,11 +877,14 @@ export function createDefaultCharacter(name = '无名冒险者'): CharacterSheet
         damageType: '穿刺',
       },
     ],
+    knownSpells: [],
+    featureActions: [],
     currency: { cp: 0, sp: 0, ep: 0, gp: 15, pp: 0 },
     deathSaves: { successes: 0, failures: 0, stable: false },
     inspiration: false,
     concentrating: false,
     concentrationSpell: '',
+    conditions: [],
     proficienciesText: '所有护甲、盾牌；简易武器、军用武器；通用语',
     equipment: '链甲、长剑、盾牌、探索者套组、火把 x5、口粮 x5',
     featuresAndNotes: '战斗风格：防御（着甲时 AC +1）\n回气：附赠动作恢复 1d10 + 战士等级 HP（短休恢复）',

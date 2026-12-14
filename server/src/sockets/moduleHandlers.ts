@@ -1,7 +1,11 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  buildStatBlockFromEntity,
   computeHealthTier,
+  createDefaultTurnEconomy,
+  inferMonsterMeleeReachFt,
   rollDiceExpression,
+  type CheckRequestPayload,
   type Combatant,
   type MapToken,
   type ModulePackage,
@@ -186,6 +190,7 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
 
       const expr = `1d20${entity.initBonus >= 0 ? `+${entity.initBonus}` : entity.initBonus}`;
       const roll = rollDiceExpression(expr);
+      const statBlock = buildStatBlockFromEntity(entity);
       const combatant: Combatant = {
         id: `cmb-mod-${eid}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         name: entity.name,
@@ -197,9 +202,15 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
         maxHp: entity.hp,
         tempHp: 0,
         ac: entity.ac,
+        meleeReachFt: inferMonsterMeleeReachFt(statBlock.actions),
+        resistances: statBlock.resistances,
+        immunities: statBlock.immunities,
+        vulnerabilities: statBlock.vulnerabilities,
         healthTier: computeHealthTier(entity.hp, entity.hp),
         conditions: [],
         isHidden: false,
+        turnEconomy: createDefaultTurnEconomy(statBlock.speed),
+        statBlock,
       };
       room.combat.combatants.push(combatant);
       added.push(combatant);
@@ -229,7 +240,7 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
       });
       room.combat.activeTurnIndex = activeId
         ? room.combat.combatants.findIndex((c) => c.id === activeId)
-        : 0;
+        : -1;
 
       broadcastCombat(io, room);
     }
@@ -261,4 +272,55 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
       content: handout.content,
     });
   });
+
+  // DM Request Check: sends a live prompt to selected PL(s) or all PLs so they auto-roll with sheet stats
+  socket.on(
+    'dm:request-check',
+    (payload: Omit<CheckRequestPayload, 'id' | 'createdAt' | 'requestedBy'>) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.label) return;
+      const { room, session } = ctx;
+
+      const req: CheckRequestPayload = {
+        ...payload,
+        id: `chk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: Date.now(),
+        requestedBy: session.nickname,
+      };
+
+      let targetNames: string[] = [];
+      if (req.targetClientIds === 'all') {
+        targetNames = ['全体冒险者'];
+        io.to(allChannel(room.roomCode)).emit('check:requested', req);
+      } else {
+        for (const cid of req.targetClientIds) {
+          const m = room.members[cid];
+          if (m) {
+            targetNames.push(m.characterSummary?.name || m.nickname);
+            if (m.socketId) {
+              io.to(m.socketId).emit('check:requested', req);
+            }
+          }
+        }
+        // Also echo to DM so DM gets visual confirmation
+        io.to(dmChannel(room.roomCode)).emit('check:requested', req);
+      }
+
+      const dcText =
+        req.dc !== undefined
+          ? req.hideDc
+            ? '（暗置 DC）'
+            : `（DC ${req.dc}）`
+          : '';
+      appendLog(io, room, {
+        id: `log-chk-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: 'DM 点名检定',
+        senderRole: 'DM',
+        content: `请求 ${targetNames.join('、') || '玩家'} 进行【${req.label}】${dcText}${req.reason ? ` — ${req.reason}` : ''}`,
+      });
+    }
+  );
 }

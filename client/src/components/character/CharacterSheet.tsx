@@ -18,15 +18,43 @@ import {
 } from 'lucide-react';
 import {
   ABILITY_LIST,
+  buildClassFeatureKit,
+  buildSpellSlotsForClassLevel,
   calcAbilityMod,
   calcProficiencyBonus,
+  CLASS_SUBCLASSES,
+  computeAttackAdvantage5e,
   computeConcentrationDc,
+  CONDITION_RULES,
+  CONDITION_TAGS,
   doubleDamageDiceExpression,
+  evaluateActionRange5e,
   formatSigned,
+  getBarbarianRageDamageBonus,
+  getChampionCritThreshold5e,
+  getCharacterInitBonus5e,
+  getCharacterSaveBonus5e,
+  getCharacterSkillBonus5e,
+  getPaladinAuraBonus5e,
+  hasEvasion5e,
+  hasJackOfAllTrades5e,
+  hasReliableTalent5e,
+  INCAPACITATING_CONDITIONS,
+  inferAttackRangeFt,
+  isCombatantDead,
+  isCombatantIncapacitated,
+  resolveClassIdByName,
   SKILL_LIST,
+  SRD_ALIGNMENTS,
+  SRD_ATTACK_PRESETS,
+  SRD_BACKGROUNDS,
+  SRD_CLASSES,
+  SRD_RACES,
+  SRD_SPELLS,
   type AbilityKey,
   type CharacterAttack,
   type CharacterSheet,
+  type ConditionTag,
   type ProficiencyLevel,
   type SpellLevel,
 } from '@dnd-vtt/shared';
@@ -56,9 +84,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     rollDice,
     inspirationArmed,
     setInspirationArmed,
+    bardicInspirationDie,
+    bardicInspirationArmed,
+    setBardicInspirationArmed,
     critAttackIds,
     setCritAttack,
     setConcentrationPrompt,
+    canAffordMyAction,
+    tryConsumeMyAction,
+    triggerClassResource,
+    canAffordFeatureAction,
+    triggerFeatureAction,
+    syncClassFeatureKit,
+    selectedTargetId,
+    combat,
+    battleMap,
+    defaultAdvantage,
+    pendingHitAttack,
+    setPendingHitAttack,
     pushToast,
     clientId,
   } = useVttStore();
@@ -68,6 +111,11 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   const [shortRestOpen, setShortRestOpen] = useState(false);
   const [showAddAttack, setShowAddAttack] = useState(false);
   const [showAddResource, setShowAddResource] = useState(false);
+  const [hpInputAmt, setHpInputAmt] = useState('');
+  const [conditionPickerOpen, setConditionPickerOpen] = useState(false);
+  const [activeCondAction, setActiveCondAction] = useState<{ tag: ConditionTag; dc: number } | null>(
+    null
+  );
 
   // New Attack draft
   const [atkName, setAtkName] = useState('');
@@ -84,12 +132,16 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   const importRef = useRef<HTMLInputElement>(null);
 
   const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
-  const dexMod = calcAbilityMod(character.abilities.dex);
-  const initBonus = character.initBonusOverride ?? dexMod;
+  const initBonus = getCharacterInitBonus5e(character);
 
-  const perceptionMod =
-    calcAbilityMod(character.abilities.wis) + (character.skills.perception || 0) * pb;
+  const perceptionMod = getCharacterSkillBonus5e(character, 'perception').bonus;
   const passivePerception = 10 + perceptionMod;
+
+  const hasJackOfAllTrades = hasJackOfAllTrades5e(character);
+  const paladinAuraBonus = getPaladinAuraBonus5e(character);
+  const champCritThreshold = getChampionCritThreshold5e(character);
+  const hasReliableTalent = hasReliableTalent5e(character);
+  const hasEvasion = hasEvasion5e(character);
 
   const spellMod = character.spellcastingAbility
     ? calcAbilityMod(character.abilities[character.spellcastingAbility])
@@ -97,12 +149,16 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   const spellSaveDc = spellMod !== null ? 8 + pb + spellMod : null;
   const spellAtkBonus = spellMod !== null ? pb + spellMod : null;
 
-  // HP adjustment with Concentration Check & Death Save auto-handling!
+  // HP adjustment with Concentration Check, 0 HP unconscious/prone, and Death Save auto-handling!
   const adjustHp = (delta: number) => {
     const prevHp = character.hp.current;
     const prevTemp = character.hp.temp;
     let nextHp = prevHp;
     let nextTemp = prevTemp;
+
+    const nextConditions = new Set<string>(character.conditions || []);
+    if (character.concentrating) nextConditions.add('专注');
+    let nextConcentrating = character.concentrating;
 
     if (delta < 0) {
       let remainingDamage = Math.abs(delta);
@@ -113,8 +169,17 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       }
       nextHp = Math.max(0, nextHp - remainingDamage);
 
-      // 5e Concentration check auto-prompt when taking damage while concentrating
-      if (character.concentrating && Math.abs(delta) > 0) {
+      if (nextHp === 0) {
+        // 5e exact rule: 0 HP -> Unconscious + Prone + breaks Concentration immediately
+        nextConditions.add('昏迷');
+        nextConditions.add('倒地');
+        if (nextConcentrating) {
+          nextConcentrating = false;
+          nextConditions.delete('专注');
+          pushToast('HP 归 0 陷入【昏迷】【倒地】，【专注】已自动中断！', 'error');
+        }
+      } else if (nextConcentrating && Math.abs(delta) > 0) {
+        // 5e Concentration check auto-prompt when taking damage while concentrating
         const dc = computeConcentrationDc(Math.abs(delta));
         setConcentrationPrompt({
           targetClientId: clientId,
@@ -125,14 +190,78 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       }
     } else {
       nextHp = Math.min(character.hp.max, nextHp + delta);
+      if (prevHp === 0 && nextHp > 0) {
+        nextConditions.delete('昏迷');
+      }
     }
 
     updateCharacter((prev) => ({
       ...prev,
       hp: { ...prev.hp, current: nextHp, temp: nextTemp },
+      concentrating: nextConcentrating,
+      concentrationSpell: nextConcentrating ? prev.concentrationSpell : '',
+      conditions: Array.from(nextConditions),
       deathSaves:
         nextHp > 0 ? { successes: 0, failures: 0, stable: false } : prev.deathSaves,
     }));
+  };
+
+  const toggleCharacterCondition = (tag: ConditionTag) => {
+    updateCharacter((prev) => {
+      const set = new Set<string>(prev.conditions || []);
+      if (prev.concentrating) set.add('专注');
+      if (set.has(tag)) {
+        set.delete(tag);
+      } else {
+        set.add(tag);
+        if (INCAPACITATING_CONDITIONS.includes(tag)) {
+          set.delete('专注');
+        }
+      }
+      const nextConc = set.has('专注');
+      return {
+        ...prev,
+        conditions: Array.from(set),
+        concentrating: nextConc,
+        concentrationSpell: nextConc ? prev.concentrationSpell : '',
+      };
+    });
+  };
+
+  const handleConditionRecoveryRoll = async (tag: ConditionTag, dc: number) => {
+    const rule = CONDITION_RULES[tag];
+    const rec = rule?.recoveryCheck;
+    if (!rec || rec.kind === 'instant') {
+      toggleCharacterCondition(tag);
+      setActiveCondAction(null);
+      pushToast(`已解除【${tag}】状态`, 'gold');
+      return;
+    }
+
+    let bonus = 0;
+    let reliableMinRoll: number | undefined;
+    if (rec.kind === 'save' && rec.ability) {
+      bonus = getCharacterSaveBonus5e(character, rec.ability).bonus;
+    } else if (rec.kind === 'skill' && rec.skill) {
+      bonus = getCharacterSkillBonus5e(character, rec.skill).bonus;
+      if ((character.skills[rec.skill] || 0) >= 1 && hasReliableTalent) {
+        reliableMinRoll = 10;
+      }
+    }
+
+    await rollDice({
+      expression: `1d20${formatSigned(bonus)}`,
+      label: `${rec.label} (DC ${dc})`,
+      senderOverride: character.name,
+      meta: {
+        dcTarget: dc,
+        targetClientId: clientId,
+        isConcentrationSave: tag === '专注',
+        onSuccessRemoveCondition: tag === '专注' ? undefined : tag,
+        reliableMinRoll,
+      },
+    });
+    setActiveCondAction(null);
   };
 
   // Death Save Roll (5e exact rules: 1 = 2 fails, 20 = restore 1 HP, >=10 = 1 success, <10 = 1 fail)
@@ -201,6 +330,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         resources: prev.resources.map((r) => ({ ...r, current: r.max })),
         deathSaves: { successes: 0, failures: 0, stable: false },
         concentrating: false,
+        conditions: (prev.conditions || []).filter((c) => c !== '专注' && c !== '力竭' && c !== '昏迷'),
       };
     });
 
@@ -222,27 +352,115 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
   const getDamageFormula = (atk: CharacterAttack, isCrit: boolean): string => {
     const baseDice = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
-    if (!atk.addAbilityToDamage) return baseDice;
-    const mod =
-      atk.ability === 'spell'
-        ? spellMod ?? 0
-        : calcAbilityMod(character.abilities[atk.ability]);
-    return mod === 0 ? baseDice : `${baseDice}${formatSigned(mod)}`;
+    let totalMod = 0;
+    if (atk.addAbilityToDamage) {
+      totalMod +=
+        atk.ability === 'spell'
+          ? spellMod ?? 0
+          : calcAbilityMod(character.abilities[atk.ability]);
+    }
+    if (
+      (character.conditions || []).includes('狂暴') &&
+      atk.attackType === 'melee' &&
+      atk.ability === 'str'
+    ) {
+      totalMod += getBarbarianRageDamageBonus(character.level);
+    }
+    return totalMod === 0 ? baseDice : `${baseDice}${formatSigned(totalMod)}`;
   };
 
+  const myPcCombatant =
+    combat.combatants.find((c) => c.type === 'pc' && c.ownerClientId === clientId) ||
+    combat.combatants.find((c) => c.type === 'pc' && c.name === character.name);
+  const primaryTarget = selectedTargetId
+    ? combat.combatants.find((c) => c.id === selectedTargetId)
+    : undefined;
+
   const handleRollAttackHit = async (atk: CharacterAttack) => {
+    const incap = isCombatantIncapacitated(character.conditions || [], character.hp.current);
+    if (incap.incapacitated) {
+      pushToast(`🚫 ${incap.reason}，无法发动攻击！`, 'error');
+      return;
+    }
+    if (primaryTarget && primaryTarget.type === 'monster' && isCombatantDead(primaryTarget)) {
+      pushToast(`💀 目标【${primaryTarget.name}】已阵亡，无法继续攻击！`, 'error');
+      return;
+    }
+    const rangeCheck = primaryTarget
+      ? evaluateActionRange5e({
+          attacker: myPcCombatant,
+          target: primaryTarget,
+          battleMap,
+          combatants: combat.combatants,
+          range: inferAttackRangeFt(atk),
+          isAttackRoll: true,
+        })
+      : { status: 'no_tokens' as const };
+    if (rangeCheck.status === 'out_of_range') {
+      pushToast(`🚫 超出射程/触及：${rangeCheck.reason}`, 'error');
+      return;
+    }
+
+    const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+    if (!tryConsumeMyAction(atk.actionCost || 'action', { isWeaponAttack: isWeapon })) {
+      return;
+    }
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: character.conditions,
+      targetConditions: primaryTarget?.conditions,
+      isMelee: atk.attackType === 'melee',
+      distanceFt: rangeCheck.distanceFt,
+      rangeDisadvantageReason:
+        rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+      userOverride: defaultAdvantage !== 'normal' ? defaultAdvantage : undefined,
+    });
     const bonus = getAttackBonus(atk);
     const entry = await rollDice({
       expression: `1d20${formatSigned(bonus)}`,
       label: `${atk.name} · 命中检定`,
+      advantage: condEval.mode,
       senderOverride: character.name,
-      meta: { isAttack: true, attackId: atk.id },
+      meta: {
+        isAttack: true,
+        attackId: atk.id,
+        targetCombatantId: selectedTargetId || undefined,
+        attackAutoCrit: condEval.autoCritOnHit,
+        critThreshold: isWeapon ? champCritThreshold : undefined,
+        rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+        conditionAdvNote: condEval.summary || undefined,
+      },
     });
-    if (entry?.roll?.isCritSuccess) {
-      setCritAttack(atk.id, true);
-      pushToast(`🔥 ${atk.name} 命中大成功 NAT 20！点击“掷伤害”将自动双倍伤害骰！`, 'gold');
-    } else {
-      setCritAttack(atk.id, false);
+    if (entry?.roll) {
+      const outcome: 'hit' | 'miss' | 'untargeted' = !selectedTargetId
+        ? 'untargeted'
+        : entry.meta?.attackHit
+          ? 'hit'
+          : 'miss';
+      const isCrit = Boolean(entry.roll.isCritSuccess);
+      setCritAttack(atk.id, outcome !== 'miss' && (isCrit || condEval.autoCritOnHit));
+      setPendingHitAttack({
+        id: `ph-${Date.now()}`,
+        actorKind: 'pc',
+        actorId: myPcCombatant?.id,
+        actorName: character.name,
+        attackId: atk.id,
+        attackName: atk.name,
+        targetId: selectedTargetId || undefined,
+        targetName: primaryTarget?.name,
+        outcome,
+        rollTotal: entry.roll.total,
+        isCrit,
+        isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
+        damageExpr: getDamageFormula(atk, false),
+        damageType: atk.damageType,
+        isWeaponAttack: isWeapon,
+        isMelee: atk.attackType === 'melee',
+      });
+      if (outcome === 'miss') {
+        pushToast(`❌ ${atk.name} 未穿透目标 AC，伤害已锁定`, 'info');
+      } else if (isCrit || condEval.autoCritOnHit) {
+        pushToast(`🔥 ${atk.name} 重击命中！伤害骰自动翻倍！`, 'gold');
+      }
     }
   };
 
@@ -255,10 +473,18 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       advantage: 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
-      meta: { isCritDamage: isCrit },
+      meta: {
+        isCritDamage: isCrit,
+        targetCombatantId: selectedTargetId || undefined,
+        applyEffect: selectedTargetId ? 'damage' : undefined,
+        damageType: atk.damageType,
+      },
     });
     if (isCrit) {
       setCritAttack(atk.id, false);
+    }
+    if (pendingHitAttack?.attackId === atk.id) {
+      setPendingHitAttack(null);
     }
   };
 
@@ -363,19 +589,44 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               )}
             </div>
 
+            {/* Teammate-Granted Bardic Inspiration Die Toggle */}
+            {bardicInspirationDie && (
+              <button
+                type="button"
+                onClick={() => setBardicInspirationArmed(!bardicInspirationArmed)}
+                title="点击勾选：下一次攻击、技能或豁免 d20 检定自动叠加此诗人激励骰"
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 font-bold transition ${
+                  bardicInspirationArmed
+                    ? 'border-gold-300 bg-gold-400 text-obsidian-950 shadow-gold'
+                    : 'border-gold-500/45 bg-gold-500/15 text-gold-200 hover:bg-gold-500/25'
+                }`}
+              >
+                🎵 诗人激励 +1d{bardicInspirationDie}
+                {bardicInspirationArmed ? ' ✓' : ''}
+              </button>
+            )}
+
             {/* Concentration Toggle */}
             <button
               type="button"
-              onClick={() => updateCharacter((p) => ({ ...p, concentrating: !p.concentrating }))}
+              onClick={() => toggleCharacterCondition('专注')}
               className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 font-bold transition ${
                 character.concentrating
                   ? 'border-amber-400 bg-amber-500/25 text-amber-200'
                   : 'border-obsidian-700 bg-obsidian-950 text-slate-400 hover:text-slate-200'
               }`}
-              title="开启后若 HP 扣血将自动触发 5e 专注检定 DC 计算与提醒"
+              title={CONDITION_RULES['专注'].summary}
             >
               <Flame className="h-3.5 w-3.5" />
               {character.concentrating ? '专注维持中' : '未专注'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setConditionPickerOpen((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-xl border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 font-semibold text-slate-300 hover:border-gold-500/40 hover:text-gold-300"
+            >
+              状态 ({Array.from(new Set([...(character.conditions || []), ...(character.concentrating ? ['专注'] : [])])).length})
             </button>
           </div>
 
@@ -401,7 +652,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               onClick={() => downloadJsonFile(character, `${character.name || 'character'}-5e.json`)}
               className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2.5 py-1.5 text-slate-300 hover:text-gold-300"
             >
-              <Download className="h-3.5 w-3.5" />
+              <Upload className="h-3.5 w-3.5" />
               导出
             </button>
             <button
@@ -409,7 +660,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               onClick={() => importRef.current?.click()}
               className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2.5 py-1.5 text-slate-300 hover:text-gold-300"
             >
-              <Upload className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5" />
               导入
             </button>
             <input
@@ -422,6 +673,138 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           </div>
         </div>
 
+        {/* Active Conditions Strip & 5e Recovery Save Helper */}
+        {(() => {
+          const activeConds = Array.from(
+            new Set([
+              ...(character.conditions || []),
+              ...(character.concentrating ? ['专注'] : []),
+            ])
+          ) as ConditionTag[];
+
+          if (activeConds.length === 0 && !conditionPickerOpen) return null;
+
+          return (
+            <div className="rounded-2xl border border-obsidian-700 bg-obsidian-900/90 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-bold text-slate-400">当前状态（悬停查看详情 / 点击摆脱）：</span>
+                  {activeConds.length === 0 && (
+                    <span className="text-slate-500">无负面状态</span>
+                  )}
+                  {activeConds.map((tag) => {
+                    const rule = CONDITION_RULES[tag];
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        title={rule?.summary || tag}
+                        onClick={() =>
+                          setActiveCondAction(
+                            activeCondAction?.tag === tag
+                              ? null
+                              : { tag, dc: rule?.recoveryCheck?.defaultDc ?? 12 }
+                          )
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-bold transition ${
+                          tag === '专注'
+                            ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                            : 'border-rose-500/50 bg-crimson-900/45 text-rose-200 hover:bg-crimson-700/60'
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConditionPickerOpen((v) => !v)}
+                  className="text-[11px] font-semibold text-gold-300 hover:underline"
+                >
+                  {conditionPickerOpen ? '收起状态面板' : '+ 增减状态'}
+                </button>
+              </div>
+
+              {activeCondAction && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gold-500/40 bg-obsidian-950 p-2.5">
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-gold-300">
+                      【{activeCondAction.tag}】状态详情与摆脱检定
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {CONDITION_RULES[activeCondAction.tag]?.summary}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {CONDITION_RULES[activeCondAction.tag]?.recoveryCheck?.kind !== 'instant' && (
+                      <label className="flex items-center gap-1 text-slate-300">
+                        <span>DC</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={activeCondAction.dc}
+                          onChange={(e) =>
+                            setActiveCondAction({
+                              ...activeCondAction,
+                              dc: Number(e.target.value) || 10,
+                            })
+                          }
+                          className="w-12 rounded border border-obsidian-700 bg-obsidian-900 px-1.5 py-1 text-center font-mono text-gold-300"
+                        />
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleConditionRecoveryRoll(activeCondAction.tag, activeCondAction.dc)
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-gold-500 px-3 py-1.5 font-bold text-obsidian-950 hover:bg-gold-400"
+                    >
+                      <Dices className="h-3.5 w-3.5" />
+                      {CONDITION_RULES[activeCondAction.tag]?.recoveryCheck?.label || '摆脱检定'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        toggleCharacterCondition(activeCondAction.tag);
+                        setActiveCondAction(null);
+                      }}
+                      className="rounded-lg border border-obsidian-700 px-2.5 py-1.5 text-slate-300 hover:text-white"
+                    >
+                      直接移除
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {conditionPickerOpen && (
+                <div className="flex flex-wrap gap-1.5 border-t border-obsidian-800 pt-2">
+                  {CONDITION_TAGS.map((tag) => {
+                    const active = activeConds.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        title={CONDITION_RULES[tag]?.summary}
+                        onClick={() => toggleCharacterCondition(tag)}
+                        className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
+                          active
+                            ? 'bg-gold-500 text-obsidian-950'
+                            : 'bg-obsidian-850 text-slate-300 hover:bg-obsidian-700'
+                        }`}
+                      >
+                        {active ? `✓ ${tag}` : `+ ${tag}`}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Death Saves Auto Panel (shown whenever HP === 0) */}
         {character.hp.current <= 0 && (
           <div className="rounded-2xl border-2 border-crimson-500 bg-gradient-to-r from-crimson-900/70 via-obsidian-900 to-crimson-900/60 p-4 shadow-fumble">
@@ -430,7 +813,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 <Skull className="h-6 w-6 text-rose-400 animate-pulse" />
                 <div>
                   <div className="font-fantasy text-sm font-bold text-rose-200">
-                    濒死状态 · 死亡豁免检定（Death Saves）
+                    濒死状态 · 死亡豁免检定
                   </div>
                   <div className="text-[11px] text-rose-200/80">
                     规则：≥10 成功 / ≤9 失败 / NAT 1 记 2 次失败 / NAT 20 立即恢复 1 HP
@@ -528,11 +911,22 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     value={character.level}
                     onChange={(e) => {
                       const nextLvl = Math.max(1, Math.min(20, Number(e.target.value) || 1));
-                      updateCharacter((p) => ({
-                        ...p,
-                        level: nextLvl,
-                        hitDice: { ...p.hitDice, max: nextLvl },
-                      }));
+                      updateCharacter((p) => {
+                        const { spellSlots, pactSlots } = buildSpellSlotsForClassLevel(
+                          p.className,
+                          nextLvl,
+                          p.subclass,
+                          p.spellSlots,
+                          p.pactSlots
+                        );
+                        return {
+                          ...p,
+                          level: nextLvl,
+                          hitDice: { ...p.hitDice, max: nextLvl },
+                          spellSlots,
+                          pactSlots,
+                        };
+                      });
                     }}
                     className="w-14 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-center font-mono text-base font-bold text-white"
                   />
@@ -540,7 +934,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     type="button"
                     onClick={() => setLevelUpOpen(true)}
                     disabled={character.level >= 20}
-                    title="打开 5e 升级助手（自动计算熟练加值与生命骰加血）"
+                    title="角色升级（生命值、职业特性、法术与专长）"
                     className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 py-1.5 font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
                   >
                     <ArrowUpCircle className="h-3.5 w-3.5" />
@@ -550,35 +944,241 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div>
                 <label className="text-[10px] text-slate-400">种族</label>
-                <input
-                  type="text"
-                  value={character.race}
-                  onChange={(e) => updateCharacter((p) => ({ ...p, race: e.target.value }))}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-200"
-                />
+                <select
+                  value={SRD_RACES.some((r) => r.name === character.race) ? character.race : '__custom__'}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '__custom__') return;
+                    const preset = SRD_RACES.find((r) => r.name === val);
+                    updateCharacter((p) => ({
+                      ...p,
+                      race: val,
+                      speed: preset ? preset.speed : p.speed,
+                    }));
+                  }}
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                >
+                  {SRD_RACES.map((r) => (
+                    <option key={r.id} value={r.name}>
+                      {r.name}
+                    </option>
+                  ))}
+                  {!SRD_RACES.some((r) => r.name === character.race) && (
+                    <option value="__custom__">{character.race}（自定义）</option>
+                  )}
+                </select>
               </div>
               <div>
                 <label className="text-[10px] text-slate-400">职业</label>
-                <input
-                  type="text"
-                  value={character.className}
-                  onChange={(e) => updateCharacter((p) => ({ ...p, className: e.target.value }))}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-200"
-                />
+                <select
+                  value={
+                    SRD_CLASSES.some((c) => c.name === character.className)
+                      ? character.className
+                      : '__custom__'
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '__custom__') return;
+                    const preset = SRD_CLASSES.find((c) => c.name === val);
+                    updateCharacter((p) => {
+                      const { spellSlots, pactSlots } = buildSpellSlotsForClassLevel(
+                        val,
+                        p.level,
+                        undefined,
+                        p.spellSlots,
+                        p.pactSlots
+                      );
+                      const kit = buildClassFeatureKit(val, p.level, undefined, p.abilities);
+                      const nextResources = kit.resources.map((r, idx) => ({
+                        ...r,
+                        id: `res-${preset?.id || 'cls'}-${Date.now()}-${idx}`,
+                      }));
+                      return {
+                        ...p,
+                        className: val,
+                        subclass: undefined,
+                        hitDie: preset ? preset.hitDie : p.hitDie,
+                        spellcastingAbility: preset ? preset.spellcastingAbility : p.spellcastingAbility,
+                        spellSlots,
+                        pactSlots,
+                        resources: nextResources,
+                        featureActions: kit.featureActions,
+                      };
+                    });
+                    pushToast(`已切换为【${val}】，已同步法术位、生命骰与职业特技`, 'gold');
+                  }}
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                >
+                  {SRD_CLASSES.map((c) => (
+                    <option key={c.id} value={c.name}>
+                      {c.name} (d{c.hitDie})
+                    </option>
+                  ))}
+                  {!SRD_CLASSES.some((c) => c.name === character.className) && (
+                    <option value="__custom__">{character.className}（自定义）</option>
+                  )}
+                </select>
               </div>
               <div>
-                <label className="text-[10px] text-slate-400">背景 / 阵营</label>
-                <input
-                  type="text"
-                  value={character.background}
-                  onChange={(e) => updateCharacter((p) => ({ ...p, background: e.target.value }))}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-200"
-                />
+                <label className="text-[10px] text-slate-400">背景</label>
+                <select
+                  value={
+                    SRD_BACKGROUNDS.some((b) => b.name === character.background)
+                      ? character.background
+                      : '__custom__'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') return;
+                    updateCharacter((p) => ({ ...p, background: e.target.value }));
+                  }}
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                >
+                  {SRD_BACKGROUNDS.map((b) => (
+                    <option key={b.id} value={b.name}>
+                      {b.name}
+                    </option>
+                  ))}
+                  {!SRD_BACKGROUNDS.some((b) => b.name === character.background) && (
+                    <option value="__custom__">{character.background}（自定义）</option>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="text-[10px] text-slate-400">阵营</label>
+                <select
+                  value={
+                    SRD_ALIGNMENTS.includes(character.alignment) ? character.alignment : '__custom__'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') return;
+                    updateCharacter((p) => ({ ...p, alignment: e.target.value }));
+                  }}
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                >
+                  {SRD_ALIGNMENTS.map((al) => (
+                    <option key={al} value={al}>
+                      {al}
+                    </option>
+                  ))}
+                  {!SRD_ALIGNMENTS.includes(character.alignment) && (
+                    <option value="__custom__">{character.alignment}（自定义）</option>
+                  )}
+                </select>
               </div>
             </div>
+
+            {/* Subclass Selector & One-Click 5e Feature Sync */}
+            {(() => {
+              const clsId = resolveClassIdByName(character.className);
+              const subMeta = CLASS_SUBCLASSES[clsId];
+              if (!subMeta || character.level < subMeta.unlockLevel) return null;
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gold-500/30 bg-obsidian-950/70 px-2.5 py-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-gold-300 font-semibold">子职业：</span>
+                    <select
+                      value={character.subclass || ''}
+                      onChange={(e) => {
+                        const sub = e.target.value || undefined;
+                        updateCharacter((p) => {
+                          const { spellSlots, pactSlots } = buildSpellSlotsForClassLevel(
+                            p.className,
+                            p.level,
+                            sub,
+                            p.spellSlots,
+                            p.pactSlots
+                          );
+                          const kit = buildClassFeatureKit(p.className, p.level, sub, p.abilities);
+                          const existingResPrefixes = new Set(p.resources.map((r) => r.name.split(' ')[0]));
+                          const addedRes = kit.resources
+                            .filter((r) => !existingResPrefixes.has(r.name.split(' ')[0]))
+                            .map((r, i) => ({ ...r, id: `res-sub-${Date.now()}-${i}` }));
+                          const existingActIds = new Set((p.featureActions || []).map((a) => a.id));
+                          const addedActs = kit.featureActions.filter((a) => !existingActIds.has(a.id));
+                          return {
+                            ...p,
+                            subclass: sub,
+                            spellSlots,
+                            pactSlots,
+                            resources: [...p.resources, ...addedRes],
+                            featureActions: [...(p.featureActions || []), ...addedActs],
+                          };
+                        });
+                      }}
+                      className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1 text-xs text-gold-200"
+                    >
+                      <option value="">选择子职业...</option>
+                      {subMeta.options.map((opt) => (
+                        <option key={opt.id} value={opt.name}>
+                          {opt.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={syncClassFeatureKit}
+                    className="inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-gold-500/15 px-2.5 py-1 text-[11px] font-semibold text-gold-300 hover:bg-gold-500/25"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    同步职业战技
+                  </button>
+                </div>
+              );
+            })()}
+
+            {/* Active High-Level Class Passives Strip */}
+            {(hasJackOfAllTrades ||
+              paladinAuraBonus > 0 ||
+              champCritThreshold < 20 ||
+              hasReliableTalent ||
+              hasEvasion) && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
+                {hasJackOfAllTrades && (
+                  <span
+                    title={`未熟练属性/技能与先攻自动附加半熟练加值 (+${Math.floor(pb / 2)})`}
+                    className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-semibold text-sky-200"
+                  >
+                    🎵 万事通 +{Math.floor(pb / 2)}
+                  </span>
+                )}
+                {paladinAuraBonus > 0 && (
+                  <span
+                    title={`所有六维豁免与专注检定自动获得魅力加值 (+${paladinAuraBonus})`}
+                    className="rounded-md border border-gold-500/40 bg-gold-500/15 px-2 py-0.5 font-semibold text-gold-200"
+                  >
+                    🛡️ 守护灵光 +{paladinAuraBonus}
+                  </span>
+                )}
+                {champCritThreshold < 20 && (
+                  <span
+                    title={`武器攻击出 ${champCritThreshold}-20 即触发重击`}
+                    className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200"
+                  >
+                    ⚔️ 重击 {champCritThreshold}-20
+                  </span>
+                )}
+                {hasReliableTalent && (
+                  <span
+                    title="所有熟练技能检定掷骰低于 10 时自动视为 10"
+                    className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-200"
+                  >
+                    🎯 可靠才能 (≥10)
+                  </span>
+                )}
+                {hasEvasion && (
+                  <span
+                    title="敏捷豁免减半效果：成功 0 伤，失败仅受半伤"
+                    className="rounded-md border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 font-semibold text-purple-200"
+                  >
+                    💨 反射闪避
+                  </span>
+                )}
+              </div>
+            )}
 
             {/* Auto-Derived 5e Stats Panel */}
             <div className="grid grid-cols-4 gap-2 pt-1">
@@ -688,6 +1288,58 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   />
                 </div>
               </div>
+
+              {/* Custom Damage / Half-Damage (Resistance/Save) / Heal Bar */}
+              <div className="mt-2 flex items-center gap-1.5 border-t border-obsidian-800 pt-2">
+                <input
+                  type="number"
+                  min={1}
+                  value={hpInputAmt}
+                  onChange={(e) => setHpInputAmt(e.target.value)}
+                  placeholder="输入数值(如火球28)"
+                  className="w-28 flex-1 rounded-md border border-obsidian-700 bg-obsidian-900 px-2 py-1 font-mono text-[11px] text-slate-100 placeholder:text-slate-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const n = parseInt(hpInputAmt, 10);
+                    if (n > 0) {
+                      adjustHp(-n);
+                      setHpInputAmt('');
+                    }
+                  }}
+                  className="rounded-md bg-crimson-700 px-2 py-1 text-[11px] font-bold text-rose-100 hover:bg-crimson-500"
+                >
+                  扣血
+                </button>
+                <button
+                  type="button"
+                  title="抗性或豁免减半（向下取整）"
+                  onClick={() => {
+                    const n = parseInt(hpInputAmt, 10);
+                    if (n > 0) {
+                      adjustHp(-Math.floor(n / 2));
+                      setHpInputAmt('');
+                    }
+                  }}
+                  className="rounded-md bg-amber-900/80 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-700"
+                >
+                  减半扣
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const n = parseInt(hpInputAmt, 10);
+                    if (n > 0) {
+                      adjustHp(n);
+                      setHpInputAmt('');
+                    }
+                  }}
+                  className="rounded-md bg-emerald-800 px-2 py-1 text-[11px] font-bold text-emerald-100 hover:bg-emerald-700"
+                >
+                  回血
+                </button>
+              </div>
             </div>
 
             {/* AC, Speed, Spell DC & Spell Attack */}
@@ -695,6 +1347,11 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-1.5">
                 <div className="flex items-center justify-center gap-0.5 text-[10px] text-sky-300">
                   <Shield className="h-3 w-3" /> AC
+                  {character.tempAcBonus ? (
+                    <span className="ml-0.5 rounded bg-gold-500/25 px-1 text-[9px] font-bold text-gold-300">
+                      +{character.tempAcBonus}
+                    </span>
+                  ) : null}
                 </div>
                 <input
                   type="number"
@@ -720,7 +1377,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
               <div className="col-span-2 rounded-xl border border-purple-500/30 bg-purple-950/25 p-1.5">
                 <div className="flex items-center justify-between px-1 text-[10px] text-purple-300">
-                  <span>施法推导</span>
+                  <span>施法能力</span>
                   <select
                     value={character.spellcastingAbility || ''}
                     onChange={(e) =>
@@ -826,13 +1483,20 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             {/* Saving Throws */}
             <div className="fantasy-panel rounded-2xl p-3">
               <div className="mb-2 flex items-center justify-between">
-                <span className="font-bold text-gold-300">六维豁免检定</span>
+                <span className="flex items-center gap-1.5 font-bold text-gold-300">
+                  六维豁免检定
+                  {paladinAuraBonus > 0 && (
+                    <span className="rounded bg-gold-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-gold-200">
+                      含灵光 +{paladinAuraBonus}
+                    </span>
+                  )}
+                </span>
                 <span className="text-[10px] text-slate-500">点徽章切 未/熟/专 · 点名称掷骰</span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 {ABILITY_LIST.map((ab) => {
                   const prof = character.savingThrows[ab.key] || 0;
-                  const bonus = calcAbilityMod(character.abilities[ab.key]) + prof * pb;
+                  const bonus = getCharacterSaveBonus5e(character, ab.key).bonus;
                   const badge = profBadge(prof);
                   return (
                     <div
@@ -878,14 +1542,27 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             {/* 18 Skills */}
             <div className="fantasy-panel rounded-2xl p-3">
               <div className="mb-2 flex items-center justify-between">
-                <span className="font-bold text-gold-300">18 项标准技能检定</span>
+                <span className="flex items-center gap-1.5 font-bold text-gold-300">
+                  技能检定
+                  {hasJackOfAllTrades && (
+                    <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                      万事通
+                    </span>
+                  )}
+                  {hasReliableTalent && (
+                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                      可靠才能
+                    </span>
+                  )}
+                </span>
                 <span className="text-[10px] text-slate-500">专精自动 +2×PB</span>
               </div>
               <div className="grid grid-cols-2 gap-1">
                 {SKILL_LIST.map((sk) => {
                   const prof = character.skills[sk.key] || 0;
-                  const bonus = calcAbilityMod(character.abilities[sk.ability]) + prof * pb;
+                  const bonus = getCharacterSkillBonus5e(character, sk.key).bonus;
                   const badge = profBadge(prof);
+                  const useReliable = prof >= 1 && hasReliableTalent;
                   return (
                     <div
                       key={sk.key}
@@ -909,8 +1586,9 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           onClick={() =>
                             rollDice({
                               expression: `1d20${formatSigned(bonus)}`,
-                              label: `${sk.label}检定`,
+                              label: `${sk.label}检定${useReliable ? '（可靠才能）' : ''}`,
                               senderOverride: character.name,
+                              meta: useReliable ? { reliableMinRoll: 10 } : undefined,
                             })
                           }
                           className="truncate text-left text-slate-200 hover:text-gold-300"
@@ -955,6 +1633,28 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   onSubmit={handleAddAttack}
                   className="mb-3 grid grid-cols-2 gap-2 rounded-xl border border-gold-500/30 bg-obsidian-950 p-2.5"
                 >
+                  <select
+                    defaultValue=""
+                    onChange={(e) => {
+                      const idx = Number(e.target.value);
+                      if (Number.isNaN(idx) || e.target.value === '') return;
+                      const preset = SRD_ATTACK_PRESETS[idx];
+                      if (!preset) return;
+                      setAtkName(preset.name);
+                      setAtkAbility(preset.ability);
+                      setAtkDamage(preset.damageExpr);
+                      setAtkDmgType(preset.damageType);
+                      setAtkAddMod(preset.addAbilityToDamage);
+                    }}
+                    className="col-span-2 rounded border border-gold-500/40 bg-obsidian-900 px-2 py-1.5 text-gold-200"
+                  >
+                    <option value="">✨ 快速套用常用武器 / 法术模板...</option>
+                    {SRD_ATTACK_PRESETS.map((p, idx) => (
+                      <option key={p.name} value={idx}>
+                        {p.name} — {p.damageExpr} {p.damageType}
+                      </option>
+                    ))}
+                  </select>
                   <input
                     type="text"
                     value={atkName}
@@ -1017,6 +1717,17 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   const hitBonus = getAttackBonus(atk);
                   const isCrit = Boolean(critAttackIds[atk.id]);
                   const dmgPreview = getDamageFormula(atk, isCrit);
+                  const cost = atk.actionCost || 'action';
+                  const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+                  const canHit = canAffordMyAction(cost, { isWeaponAttack: isWeapon });
+                  const costLabel =
+                    cost === 'bonus'
+                      ? '附赠'
+                      : cost === 'reaction'
+                        ? '反应'
+                        : cost === 'free'
+                          ? '免费'
+                          : '动作';
 
                   return (
                     <div
@@ -1033,6 +1744,9 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
                             {atk.damageType}
                           </span>
+                          <span className="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            {costLabel}
+                          </span>
                           {isCrit && (
                             <span className="rounded bg-gold-400 px-1.5 py-0.5 text-[10px] font-extrabold text-obsidian-950 animate-pulse">
                               🔥 重击就绪（骰数×2）
@@ -1044,23 +1758,39 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={!canHit}
+                          title={!canHit ? `本回合${costLabel}资源已耗尽，无法命中投掷` : undefined}
                           onClick={() => handleRollAttackHit(atk)}
-                          className="rounded-lg border border-sky-500/50 bg-sky-500/15 px-2.5 py-1 font-mono font-bold text-sky-200 hover:bg-sky-500/30"
+                          className="rounded-lg border border-sky-500/50 bg-sky-500/15 px-2.5 py-1 font-mono font-bold text-sky-200 hover:bg-sky-500/30 disabled:cursor-not-allowed disabled:opacity-35"
                         >
-                          命中 {formatSigned(hitBonus)}
+                          {!canHit ? `${costLabel}不足` : `命中 ${formatSigned(hitBonus)}`}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRollAttackDamage(atk)}
-                          className={`rounded-lg border px-2.5 py-1 font-mono font-bold transition ${
-                            isCrit
-                              ? 'border-gold-300 bg-gold-400 text-obsidian-950 hover:bg-gold-300'
-                              : 'border-rose-500/50 bg-crimson-900/50 text-rose-200 hover:bg-crimson-700/70'
-                          }`}
-                        >
-                          {isCrit ? '重击伤害 ' : '伤害 '}
-                          {dmgPreview}
-                        </button>
+                        {(() => {
+                          const canRollSheetDmg =
+                            !selectedTargetId ||
+                            (pendingHitAttack?.attackId === atk.id &&
+                              pendingHitAttack?.outcome !== 'miss');
+                          return (
+                            <button
+                              type="button"
+                              disabled={!canRollSheetDmg}
+                              title={
+                                !canRollSheetDmg
+                                  ? '已锁定目标时，请先投掷命中检定并命中后再掷伤害'
+                                  : undefined
+                              }
+                              onClick={() => handleRollAttackDamage(atk)}
+                              className={`rounded-lg border px-2.5 py-1 font-mono font-bold transition disabled:cursor-not-allowed disabled:opacity-35 ${
+                                isCrit
+                                  ? 'border-gold-300 bg-gold-400 text-obsidian-950 hover:bg-gold-300'
+                                  : 'border-rose-500/50 bg-crimson-900/50 text-rose-200 hover:bg-crimson-700/70'
+                              }`}
+                            >
+                              {isCrit ? '重击伤害 ' : '伤害 '}
+                              {dmgPreview}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => setCritAttack(atk.id, !isCrit)}
@@ -1089,6 +1819,76 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 })}
               </div>
             </div>
+
+            {/* Special Class & Subclass Combat Maneuvers / Feature Actions */}
+            {(character.featureActions || []).length > 0 && (
+              <div className="fantasy-panel rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-bold text-gold-300">
+                    <Sparkles className="h-4 w-4" />
+                    职业战技与特殊行动（点击自动扣资源与掷骰）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={syncClassFeatureKit}
+                    className="text-[11px] text-slate-400 hover:text-gold-300"
+                  >
+                    同步刷新
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(character.featureActions || []).map((fa) => {
+                    const check = canAffordFeatureAction(fa);
+                    const costLabel =
+                      fa.actionCost === 'bonus'
+                        ? '附赠'
+                        : fa.actionCost === 'reaction'
+                          ? '反应'
+                          : fa.actionCost === 'free'
+                            ? '免费'
+                            : '动作';
+                    const resHint = fa.resourceNameMatch
+                      ? `耗 ${fa.resourceCost ?? 1} ${fa.resourceNameMatch}`
+                      : fa.spellSlotLevel
+                        ? `耗 ${fa.spellSlotLevel} 环法术位`
+                        : '';
+                    return (
+                      <div
+                        key={fa.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-gold-500/30 bg-obsidian-950/80 p-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-bold text-gold-200">
+                            <span className="truncate">{fa.name}</span>
+                            <span className="shrink-0 rounded bg-obsidian-800 px-1.5 py-0.5 text-[9px] text-slate-300">
+                              {costLabel}
+                            </span>
+                            {resHint && (
+                              <span className="shrink-0 rounded bg-amber-950/70 px-1.5 py-0.5 text-[9px] text-amber-300">
+                                {resHint}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">
+                            {fa.summary}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!check.ok}
+                          title={check.ok ? fa.summary : check.reason}
+                          onClick={() => triggerFeatureAction(fa)}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-gold-500 px-2.5 py-1.5 text-[11px] font-bold text-obsidian-950 hover:bg-gold-400 disabled:cursor-not-allowed disabled:opacity-35"
+                        >
+                          <Dices className="h-3 w-3" />
+                          发动
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Class Resources (Short/Long Rest) */}
             <div className="fantasy-panel rounded-2xl p-3.5">
@@ -1141,68 +1941,106 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               )}
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {character.resources.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between rounded-xl border border-obsidian-700 bg-obsidian-950/75 px-2.5 py-2"
-                  >
-                    <div>
-                      <div className="font-semibold text-slate-200">{r.name}</div>
-                      <span
-                        className={`text-[10px] ${
-                          r.resetOn === 'short' ? 'text-amber-300' : 'text-indigo-300'
-                        }`}
-                      >
-                        {r.resetOn === 'short' ? '短休恢复' : '长休恢复'}
-                      </span>
+                {character.resources.map((r) => {
+                  const resCost =
+                    r.actionCost ||
+                    (r.name.includes('动作如潮') || r.name.includes('奥术回想')
+                      ? 'free'
+                      : r.name.includes('圣疗') ||
+                          r.name.includes('引导神力') ||
+                          r.name.includes('荒野形态')
+                        ? 'action'
+                        : 'bonus');
+                  const canTrigger = r.current > 0 && canAffordMyAction(resCost);
+                  const costText =
+                    resCost === 'free'
+                      ? '免费'
+                      : resCost === 'action'
+                        ? '动作'
+                        : resCost === 'reaction'
+                          ? '反应'
+                          : '附赠';
+
+                  return (
+                    <div
+                      key={r.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-obsidian-700 bg-obsidian-950/75 px-2.5 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-200">{r.name}</div>
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          <span className={r.resetOn === 'short' ? 'text-amber-300' : 'text-indigo-300'}>
+                            {r.resetOn === 'short' ? '短休恢复' : '长休恢复'}
+                          </span>
+                          <span className="text-slate-500">· {costText}</span>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={!canTrigger}
+                          title={
+                            !canTrigger
+                              ? r.current <= 0
+                                ? '次数已耗尽'
+                                : `本回合${costText}资源不足`
+                              : r.description || '点击消耗 1 次并自动掷骰/结算效果'
+                          }
+                          onClick={() => triggerClassResource(r)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-gold-500 px-2 py-1 text-[11px] font-bold text-obsidian-950 hover:bg-gold-400 disabled:cursor-not-allowed disabled:opacity-35"
+                        >
+                          <Dices className="h-3 w-3" />
+                          发动
+                        </button>
+                        <button
+                          type="button"
+                          title="手动减 1 次（不触发掷骰）"
+                          onClick={() =>
+                            updateCharacter((p) => ({
+                              ...p,
+                              resources: p.resources.map((x) =>
+                                x.id === r.id ? { ...x, current: Math.max(0, x.current - 1) } : x
+                              ),
+                            }))
+                          }
+                          className="h-6 w-5 rounded bg-obsidian-800 font-bold text-slate-300 hover:bg-obsidian-700"
+                        >
+                          -
+                        </button>
+                        <span className="min-w-[30px] text-center font-mono font-bold text-gold-300">
+                          {r.current}/{r.max}
+                        </span>
+                        <button
+                          type="button"
+                          title="手动加 1 次"
+                          onClick={() =>
+                            updateCharacter((p) => ({
+                              ...p,
+                              resources: p.resources.map((x) =>
+                                x.id === r.id ? { ...x, current: Math.min(x.max, x.current + 1) } : x
+                              ),
+                            }))
+                          }
+                          className="h-6 w-5 rounded bg-obsidian-800 font-bold text-slate-300 hover:bg-obsidian-700"
+                        >
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCharacter((p) => ({
+                              ...p,
+                              resources: p.resources.filter((x) => x.id !== r.id),
+                            }))
+                          }
+                          className="p-0.5 text-slate-500 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCharacter((p) => ({
-                            ...p,
-                            resources: p.resources.map((x) =>
-                              x.id === r.id ? { ...x, current: Math.max(0, x.current - 1) } : x
-                            ),
-                          }))
-                        }
-                        className="h-6 w-6 rounded bg-obsidian-800 font-bold text-slate-200 hover:bg-obsidian-700"
-                      >
-                        -
-                      </button>
-                      <span className="min-w-[38px] text-center font-mono font-bold text-gold-300">
-                        {r.current}/{r.max}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCharacter((p) => ({
-                            ...p,
-                            resources: p.resources.map((x) =>
-                              x.id === r.id ? { ...x, current: Math.min(x.max, x.current + 1) } : x
-                            ),
-                          }))
-                        }
-                        className="h-6 w-6 rounded bg-obsidian-800 font-bold text-slate-200 hover:bg-obsidian-700"
-                      >
-                        +
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCharacter((p) => ({
-                            ...p,
-                            resources: p.resources.filter((x) => x.id !== r.id),
-                          }))
-                        }
-                        className="p-0.5 text-slate-500 hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
@@ -1319,6 +2157,74 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Learned Spells Quick Manager (feeds directly into BG3 Combat Turn Dock!) */}
+              <div className="mt-3 border-t border-obsidian-800 pt-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-purple-200">
+                    已学会的戏法与法术（战斗热键栏自动同步）
+                  </span>
+                  <select
+                    defaultValue=""
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      e.target.value = '';
+                      if (!id) return;
+                      const found = SRD_SPELLS.find((s) => s.id === id);
+                      if (!found) return;
+                      const { classes: _c, ...spell } = found;
+                      updateCharacter((p) => ({
+                        ...p,
+                        knownSpells: (p.knownSpells || []).some((x) => x.id === spell.id)
+                          ? p.knownSpells
+                          : [...(p.knownSpells || []), spell],
+                      }));
+                    }}
+                    className="rounded border border-purple-500/40 bg-obsidian-950 px-2 py-1 text-[11px] text-purple-200"
+                  >
+                    <option value="">+ 从 5e 法术库添加法术...</option>
+                    {SRD_SPELLS.map((sp) => (
+                      <option key={sp.id} value={sp.id}>
+                        [{sp.level === 0 ? '戏法' : `${sp.level}环`}] {sp.name}（
+                        {sp.actionCost === 'bonus'
+                          ? '附赠'
+                          : sp.actionCost === 'reaction'
+                            ? '反应'
+                            : '动作'}
+                        ）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {(character.knownSpells || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(character.knownSpells || []).map((sp) => (
+                      <span
+                        key={sp.id}
+                        title={sp.summary}
+                        className="inline-flex items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-950/35 px-2 py-1 text-[11px] text-purple-100"
+                      >
+                        <span className="text-[9px] text-purple-300">
+                          {sp.level === 0 ? '戏法' : `${sp.level}环`}
+                        </span>
+                        {sp.name}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCharacter((p) => ({
+                              ...p,
+                              knownSpells: (p.knownSpells || []).filter((x) => x.id !== sp.id),
+                            }))
+                          }
+                          className="ml-0.5 text-slate-400 hover:text-rose-400"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 

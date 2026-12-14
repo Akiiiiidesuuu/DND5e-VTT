@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BellRing,
   Crown,
   Map as MapIcon,
   PanelLeftClose,
@@ -16,10 +17,12 @@ import { BattleMapCanvas } from '../components/map/BattleMapCanvas';
 import { CharacterSheetView } from '../components/character/CharacterSheet';
 import { CharacterDrawer } from '../components/character/CharacterDrawer';
 import { DmConsole } from '../components/dm/DmConsole';
+import { CombatTurnDock } from '../components/combat/CombatTurnDock';
 import { HandoutAndOverlays } from '../components/handout/HandoutModal';
 
 export const TablePage: React.FC = () => {
-  const { role, activeTab, setActiveTab, setCharacterDrawerOpen } = useVttStore();
+  const { role, activeTab, setActiveTab, setCharacterDrawerOpen, setRequestCheckModalOpen } =
+    useVttStore();
 
   const [leftWidth, setLeftWidth] = useState(290);
   const [rightWidth, setRightWidth] = useState(340);
@@ -137,6 +140,18 @@ export const TablePage: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* DM One-Click Request Check Button */}
+            {role === 'DM' && (
+              <button
+                type="button"
+                onClick={() => setRequestCheckModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-gold-400/60 bg-gold-500/20 px-2.5 py-1.5 text-xs font-bold text-gold-300 shadow-gold transition hover:bg-gold-500/30"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                点名检定
+              </button>
+            )}
+
             {/* Independent Character Drawer Button for quick map+sheet dual usage */}
             {activeTab !== 'character' && (
               <button
@@ -170,6 +185,9 @@ export const TablePage: React.FC = () => {
           {activeTab === 'character' && <CharacterSheetView />}
           {activeTab === 'dm' && role === 'DM' && <DmConsole />}
         </div>
+
+        {/* BG3-Style Bottom Tactical Combat Turn Dock (PL Turn & DM Monster Stat Block) */}
+        <CombatTurnDock />
       </main>
 
       {/* Right Sidebar: Dice & Log Feed */}

@@ -1,11 +1,24 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  INCAPACITATING_CONDITIONS,
   parseSlashRollCommand,
   rollDiceExpression,
+  type AbilityKey,
   type AdvantageMode,
+  type ConditionTag,
   type LogEntry,
 } from '@dnd-vtt/shared';
-import { appendLog, getAuthorizedRoom } from './helpers.js';
+import { appendLog, broadcastCombat, getAuthorizedRoom, requireDm } from './helpers.js';
+import {
+  applyDamageToSaveBatch,
+  applyHpDeltaToCombatant,
+  getEffectiveAc,
+  initiateSaveBatch,
+  pushCombatantTokenAway,
+  recordPcSaveResultInBatch,
+  resolveTargetSavingThrow,
+  undoCombatEffect,
+} from '../utils/combatResolution.js';
 
 export function registerDiceHandlers(io: Server, socket: Socket): void {
   socket.on(
@@ -33,8 +46,45 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         const isSecret = Boolean(payload.isSecret && session.role === 'DM');
 
         const meta = payload.meta ? { ...payload.meta } : undefined;
+
+        // Champion Fighter Improved/Superior Critical (19-20 or 18-20)
+        if (meta?.isAttack && meta.critThreshold && meta.critThreshold < 20) {
+          const d20Term = result.terms.find((t) => t.sides === 20 && t.kept.length === 1);
+          if (d20Term && d20Term.kept[0] >= meta.critThreshold) {
+            result.isCritSuccess = true;
+          }
+        }
+
+        // Rogue Lv.11+ Reliable Talent (d20 <= 9 becomes 10 on proficient skill checks)
+        if (meta?.reliableMinRoll && meta.reliableMinRoll > 1) {
+          const d20Term = result.terms.find((t) => t.sides === 20 && t.kept.length === 1);
+          if (d20Term && d20Term.kept[0] < meta.reliableMinRoll) {
+            const diff = meta.reliableMinRoll - d20Term.kept[0];
+            d20Term.kept[0] = meta.reliableMinRoll;
+            result.total += diff;
+            result.isCritFail = false;
+          }
+        }
+
         if (meta?.dcTarget !== undefined) {
           meta.dcSuccess = result.total >= meta.dcTarget;
+        }
+
+        // Authoritative Target Attack Hit vs Effective AC Check (strictly hides monster AC from PL!)
+        const targetCombatant = meta?.targetCombatantId
+          ? room.combat.combatants.find((c) => c.id === meta.targetCombatantId)
+          : undefined;
+        if (meta && targetCombatant) {
+          meta.targetName = targetCombatant.name;
+          if (meta.isAttack && targetCombatant.ac !== undefined) {
+            const effectiveAc = getEffectiveAc(targetCombatant);
+            meta.attackRollTotal = result.total;
+            meta.attackHit = result.isCritSuccess
+              ? true
+              : result.isCritFail
+                ? false
+                : result.total >= effectiveAc;
+          }
         }
 
         const entry: LogEntry = {
@@ -50,6 +100,203 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         };
 
         appendLog(io, room, entry);
+
+        // Automated Target Damage / Healing / SaveBatch Resolution!
+        if (meta && !isSecret) {
+          if (meta.saveBatchId && meta.applyEffect === 'damage' && result.total > 0) {
+            applyDamageToSaveBatch(io, room, meta.saveBatchId, result.total, meta.damageType);
+          } else if (meta.targetCombatantIds && meta.targetCombatantIds.length > 0 && meta.applyEffect === 'damage' && result.total > 0) {
+            for (const tid of meta.targetCombatantIds) {
+              const t = room.combat.combatants.find((c) => c.id === tid);
+              if (t) {
+                applyHpDeltaToCombatant(io, room, t, -result.total, `${meta.damageType || ''}伤害`, {
+                  damageType: meta.damageType,
+                  isCrit: meta.isCritDamage,
+                });
+              }
+            }
+          } else if (targetCombatant) {
+            if (meta.applyEffect === 'damage' && result.total > 0) {
+              applyHpDeltaToCombatant(
+                io,
+                room,
+                targetCombatant,
+                -result.total,
+                `${meta.damageType || ''}伤害`,
+                {
+                  damageType: meta.damageType,
+                  isCrit: meta.isCritDamage,
+                }
+              );
+              // Optional forced push (e.g. Repelling Blast 10ft)
+              if (meta.pushDistanceFt && meta.pushDistanceFt > 0) {
+                pushCombatantTokenAway(
+                  io,
+                  room,
+                  entry.senderName,
+                  targetCombatant,
+                  meta.pushDistanceFt,
+                  payload.label?.trim() || '强制推离'
+                );
+              }
+              // If damage roll ALSO carries a rider saving throw (e.g. Battle Master Trip/Pushing Attack / Wolf Bite)
+              if (meta.saveAbility && meta.saveDc) {
+                resolveTargetSavingThrow(io, room, targetCombatant, {
+                  sourceName: entry.senderName,
+                  effectName: payload.label?.trim() || '特殊攻击',
+                  saveAbility: meta.saveAbility as AbilityKey,
+                  saveDc: meta.saveDc,
+                  applyConditionOnFail: meta.applyConditionOnFail as ConditionTag | undefined,
+                });
+              }
+            } else if (meta.applyEffect === 'heal' && result.total > 0) {
+              applyHpDeltaToCombatant(
+                io,
+                room,
+                targetCombatant,
+                result.total,
+                payload.label?.trim() || '治疗'
+              );
+            } else if (meta.applyEffect === 'save_damage' && meta.saveAbility && meta.saveDc) {
+              resolveTargetSavingThrow(io, room, targetCombatant, {
+                sourceName: entry.senderName,
+                effectName: payload.label?.trim() || '法术',
+                saveAbility: meta.saveAbility as AbilityKey,
+                saveDc: meta.saveDc,
+                pendingDamage: result.total,
+                damageType: meta.damageType,
+                saveHalfOnSuccess: meta.saveHalfOnSuccess,
+                applyConditionOnFail: meta.applyConditionOnFail as ConditionTag | undefined,
+              });
+            }
+          }
+        }
+
+        // Automatic SaveBatch + Pending Damage + Condition lifecycle resolution when PL answers a Check Prompt
+        if (meta && meta.dcTarget !== undefined && meta.dcSuccess !== undefined) {
+          const targetClientId = meta.targetClientId || session.clientId;
+          const matchingCombatants = room.combat.combatants.filter(
+            (c) => c.ownerClientId === targetClientId && c.type === 'pc'
+          );
+
+          // Notify Save-First Batch if this roll answers a pending AoE / Save-First request
+          if (meta.saveBatchId) {
+            recordPcSaveResultInBatch(
+              io,
+              room,
+              meta.saveBatchId,
+              meta.targetCombatantId,
+              targetClientId,
+              meta.dcSuccess,
+              result.total
+            );
+          }
+
+          // If a CheckRequest carried pendingDamage (e.g. instant save-damage), apply full / half / Evasion damage to the PC!
+          if (meta.pendingDamage && meta.pendingDamage > 0 && matchingCombatants.length > 0) {
+            const pcTarget = matchingCombatants[0];
+            const evasionApplies =
+              Boolean(pcTarget.hasEvasion) &&
+              meta.saveAbility === 'dex' &&
+              Boolean(meta.saveHalfOnSuccess);
+
+            if (meta.dcSuccess && evasionApplies) {
+              appendLog(io, room, {
+                id: `evasion-pc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                timestamp: Date.now(),
+                kind: 'system',
+                visibility: 'public',
+                senderName: '反射闪避',
+                senderRole: 'DM',
+                content: `💨【${pcTarget.name}】敏捷豁免成功并触发【反射闪避】，完全避开伤害（0 伤）！`,
+              });
+            } else {
+              const finalDmg = meta.dcSuccess
+                ? meta.saveHalfOnSuccess
+                  ? Math.floor(meta.pendingDamage / 2)
+                  : 0
+                : evasionApplies
+                  ? Math.floor(meta.pendingDamage / 2)
+                  : meta.pendingDamage;
+              if (finalDmg > 0) {
+                applyHpDeltaToCombatant(
+                  io,
+                  room,
+                  pcTarget,
+                  -finalDmg,
+                  `${meta.damageType || ''}伤害${
+                    meta.dcSuccess
+                      ? '（豁免减半）'
+                      : evasionApplies
+                        ? '（反射闪避减半）'
+                        : ''
+                  }`,
+                  { damageType: meta.damageType }
+                );
+              }
+            }
+          }
+
+          const toRemove = new Set<ConditionTag>();
+          const toAdd = new Set<ConditionTag>();
+
+          if (meta.isConcentrationSave && meta.dcSuccess === false) {
+            toRemove.add('专注');
+          }
+          if (meta.onSuccessRemoveCondition && meta.dcSuccess === true) {
+            toRemove.add(meta.onSuccessRemoveCondition as ConditionTag);
+          }
+          if (meta.onFailCondition && meta.dcSuccess === false) {
+            const cond = meta.onFailCondition as ConditionTag;
+            toAdd.add(cond);
+            if (INCAPACITATING_CONDITIONS.includes(cond)) {
+              toRemove.add('专注');
+            }
+          }
+
+          if (toRemove.size > 0 || toAdd.size > 0) {
+            let latestConditions: ConditionTag[] | null = null;
+            for (const c of matchingCombatants) {
+              const set = new Set<ConditionTag>(c.conditions);
+              toAdd.forEach((t) => set.add(t));
+              toRemove.forEach((t) => set.delete(t));
+              c.conditions = Array.from(set);
+              latestConditions = c.conditions;
+            }
+            if (matchingCombatants.length > 0) {
+              broadcastCombat(io, room);
+            }
+
+            // Notify owning client socket so Character Sheet updates even if not in combat tracker
+            const member = room.members[targetClientId];
+            const targetSocketId = member?.socketId || socket.id;
+            io.to(targetSocketId).emit('character:condition-delta', {
+              add: Array.from(toAdd),
+              remove: Array.from(toRemove),
+              conditions: latestConditions,
+            });
+
+            const notices: string[] = [];
+            if (toRemove.has('专注')) notices.push('专注中断，已自动取消【专注】状态');
+            toRemove.forEach((t) => {
+              if (t !== '专注') notices.push(`检定成功，已自动解除【${t}】状态`);
+            });
+            toAdd.forEach((t) => notices.push(`检定失败，自动陷入【${t}】状态`));
+
+            if (notices.length > 0) {
+              appendLog(io, room, {
+                id: `cond-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: Date.now(),
+                kind: 'system',
+                visibility: 'public',
+                senderName: '5e 状态结算',
+                senderRole: 'DM',
+                content: `${entry.senderName}：${notices.join('；')}`,
+              });
+            }
+          }
+        }
+
         ack?.({ ok: true, entry });
       } catch (err) {
         const msg = err instanceof Error ? err.message : '掷骰公式解析失败';
@@ -119,4 +366,185 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       content: payload.content,
     });
   });
+
+  // Direct non-roll target effects (e.g. Lay on Hands fixed heal, Hold Person save-only, Turn Undead, Stunning Strike)
+  socket.on(
+    'combat:apply-target-effect',
+    (payload: {
+      targetCombatantId: string;
+      kind: 'heal' | 'damage' | 'save_only' | 'condition' | 'temp_hp' | 'remove_condition';
+      amount?: number;
+      effectName: string;
+      sourceName?: string;
+      saveAbility?: AbilityKey;
+      saveDc?: number;
+      condition?: ConditionTag;
+    }) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.targetCombatantId) return;
+      const { room, session } = ctx;
+      const target = room.combat.combatants.find((c) => c.id === payload.targetCombatantId);
+      if (!target) return;
+
+      const sourceName = payload.sourceName || session.nickname;
+      if (payload.kind === 'heal' && payload.amount && payload.amount > 0) {
+        applyHpDeltaToCombatant(io, room, target, payload.amount, payload.effectName);
+      } else if (payload.kind === 'damage' && payload.amount && payload.amount > 0) {
+        applyHpDeltaToCombatant(io, room, target, -payload.amount, payload.effectName);
+      } else if (payload.kind === 'temp_hp' && payload.amount && payload.amount > 0) {
+        // 5e Temp HP does not stack; take the higher value
+        const nextTemp = Math.max(target.tempHp || 0, payload.amount);
+        target.tempHp = nextTemp;
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const member = room.members[target.ownerClientId];
+          if (member?.characterSummary) member.characterSummary.tempHp = nextTemp;
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:hp-synced', {
+              hp: target.hp ?? 0,
+              tempHp: nextTemp,
+              conditions: target.conditions,
+              delta: 0,
+              reason: `${payload.effectName} 赋予 ${payload.amount} 点临时生命值`,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `temphp-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '临时生命值',
+          senderRole: session.role,
+          content: `🛡️ ${sourceName} 发动【${payload.effectName}】，【${target.name}】获得 ${payload.amount} 点临时生命值（当前临时 HP：${nextTemp}）！`,
+        });
+      } else if (payload.kind === 'remove_condition' && payload.condition) {
+        target.conditions = target.conditions.filter((t) => t !== payload.condition);
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const member = room.members[target.ownerClientId];
+          if (member?.characterSummary) member.characterSummary.conditions = target.conditions;
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:condition-delta', {
+              add: [],
+              remove: [payload.condition],
+              conditions: target.conditions,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `cond-rem-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '状态解除',
+          senderRole: session.role,
+          content: `✨ ${sourceName} 使用【${payload.effectName}】，解除了【${target.name}】的【${payload.condition}】状态！`,
+        });
+      } else if (payload.kind === 'save_only' && payload.saveAbility && payload.saveDc) {
+        resolveTargetSavingThrow(io, room, target, {
+          sourceName,
+          effectName: payload.effectName,
+          saveAbility: payload.saveAbility,
+          saveDc: payload.saveDc,
+          applyConditionOnFail: payload.condition,
+        });
+      } else if (payload.kind === 'condition' && payload.condition) {
+        const condSet = new Set<ConditionTag>(target.conditions);
+        condSet.add(payload.condition);
+        if (INCAPACITATING_CONDITIONS.includes(payload.condition)) condSet.delete('专注');
+        target.conditions = Array.from(condSet);
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `cond-add-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '状态结算',
+          senderRole: session.role,
+          content: `✨ ${sourceName} 对【${target.name}】施加了【${payload.condition}】（${payload.effectName}）！`,
+        });
+      }
+    }
+  );
+
+  // Save-First & Multi-Target (AoE) / Contested Grapple & Shove Initiation
+  socket.on(
+    'combat:initiate-save',
+    (
+      payload: {
+        sourceName?: string;
+        effectName: string;
+        targetCombatantIds: string[];
+        saveAbility: AbilityKey;
+        saveDc: number;
+        damageExpr?: string;
+        damageType?: string;
+        saveHalfOnSuccess?: boolean;
+        applyConditionOnFail?: ConditionTag;
+        contestedKind?: 'grapple' | 'shove';
+      },
+      ack?: (res: { ok: boolean; batchId?: string; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.targetCombatantIds?.length) {
+        ack?.({ ok: false, error: '请先锁定至少一个目标' });
+        return;
+      }
+      const { room, session } = ctx;
+      const batch = initiateSaveBatch(io, room, socket.id, {
+        sourceName: payload.sourceName || session.nickname,
+        effectName: payload.effectName,
+        targetCombatantIds: payload.targetCombatantIds,
+        saveAbility: payload.saveAbility,
+        saveDc: payload.saveDc,
+        damageExpr: payload.damageExpr,
+        damageType: payload.damageType,
+        saveHalfOnSuccess: payload.saveHalfOnSuccess,
+        applyConditionOnFail: payload.applyConditionOnFail,
+        contestedKind: payload.contestedKind,
+      });
+      if (!batch) {
+        ack?.({ ok: false, error: '未找到有效目标' });
+        return;
+      }
+      ack?.({ ok: true, batchId: batch.id });
+    }
+  );
+
+  // Retroactive Hit-vs-AC recheck (e.g. Battle Master Precision Attack adding 1d8 to a near-miss)
+  socket.on(
+    'combat:recheck-attack-hit',
+    (
+      payload: { targetCombatantId: string; newTotal: number },
+      ack?: (res: { ok: boolean; hit?: boolean }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.targetCombatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const target = ctx.room.combat.combatants.find((c) => c.id === payload.targetCombatantId);
+      if (!target || target.ac === undefined) {
+        ack?.({ ok: false });
+        return;
+      }
+      const hit = payload.newTotal >= getEffectiveAc(target);
+      ack?.({ ok: true, hit });
+    }
+  );
+
+  // DM-only 1-click Undo for automated HP/Condition log settlements
+  socket.on(
+    'combat:undo-effect',
+    (payload: { undoToken: string }, ack?: (res: { ok: boolean; error?: string }) => void) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.undoToken) {
+        ack?.({ ok: false, error: '仅 DM 可撤销结算' });
+        return;
+      }
+      const res = undoCombatEffect(io, ctx.room, payload.undoToken);
+      ack?.(res);
+    }
+  );
 }

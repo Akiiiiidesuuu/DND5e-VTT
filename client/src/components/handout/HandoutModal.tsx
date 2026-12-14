@@ -1,7 +1,19 @@
 import React from 'react';
-import { AlertTriangle, Dices, ScrollText, X } from 'lucide-react';
-import { calcAbilityMod, calcProficiencyBonus, formatSigned } from '@dnd-vtt/shared';
+import { AlertTriangle, BellRing, Dices, ScrollText, X } from 'lucide-react';
+import {
+  calcAbilityMod,
+  calcProficiencyBonus,
+  formatSigned,
+  getCharacterSaveBonus5e,
+  getCharacterSkillBonus5e,
+  hasJackOfAllTrades5e,
+  hasReliableTalent5e,
+  SKILL_LIST,
+  type AdvantageMode,
+  type CheckRequestPayload,
+} from '@dnd-vtt/shared';
 import { useVttStore } from '../../stores/useVttStore';
+import { RequestCheckModal } from '../dm/RequestCheckModal';
 
 export const HandoutAndOverlays: React.FC = () => {
   const {
@@ -12,30 +24,287 @@ export const HandoutAndOverlays: React.FC = () => {
     publishedHandouts,
     concentrationPrompt,
     setConcentrationPrompt,
+    pendingCheckRequests,
+    dismissCheckRequest,
+    turnBannerText,
+    setTurnBannerText,
     character,
+    clientId,
     rollDice,
     toasts,
     dismissToast,
   } = useVttStore();
 
+  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+
   const handleRollConcentration = () => {
     if (!concentrationPrompt) return;
-    const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
-    const conMod = calcAbilityMod(character.abilities.con);
-    const profMult = character.savingThrows.con || 0;
-    const bonus = conMod + profMult * pb;
+    const bonus = getCharacterSaveBonus5e(character, 'con').bonus;
 
     rollDice({
       expression: `1d20${formatSigned(bonus)}`,
       label: `专注体质豁免 (DC ${concentrationPrompt.dc})`,
       senderOverride: character.name,
-      meta: { dcTarget: concentrationPrompt.dc },
+      meta: {
+        dcTarget: concentrationPrompt.dc,
+        targetClientId: clientId,
+        isConcentrationSave: true,
+        saveAbility: 'con',
+      },
     });
     setConcentrationPrompt(null);
   };
 
+  const computeCheckRequestBonus = (
+    req: CheckRequestPayload,
+    overrideSkill?: 'athletics' | 'acrobatics'
+  ): {
+    bonus: number;
+    detail: string;
+    autoAdv?: AdvantageMode;
+    autoFailReason?: string;
+    reliableMinRoll?: number;
+  } => {
+    const conds = new Set(character.conditions || []);
+    const effSkill = overrideSkill || req.skillKey;
+    if ((req.checkKind === 'skill' || overrideSkill) && effSkill) {
+      const sk = SKILL_LIST.find((s) => s.key === effSkill);
+      const abKey = sk?.ability || 'wis';
+      const abMod = calcAbilityMod(character.abilities[abKey]);
+      const prof = character.skills[effSkill] || 0;
+      const { bonus } = getCharacterSkillBonus5e(character, effSkill);
+      const joat = prof === 0 && hasJackOfAllTrades5e(character) ? Math.floor(pb / 2) : 0;
+      const profText =
+        prof === 2
+          ? `专精 ${formatSigned(2 * pb)}`
+          : prof === 1
+            ? `熟练 ${formatSigned(pb)}`
+            : joat > 0
+              ? `万事通 +${joat}`
+              : '未熟练 +0';
+      const autoAdv: AdvantageMode | undefined =
+        abKey === 'str' && conds.has('狂暴') ? 'advantage' : undefined;
+      const reliableMinRoll = prof >= 1 && hasReliableTalent5e(character) ? 10 : undefined;
+      return {
+        bonus,
+        detail: `${sk?.label || ''}：属性 ${formatSigned(abMod)} · ${profText}${reliableMinRoll ? ' · 可靠才能(≥10)' : ''}`,
+        autoAdv,
+        reliableMinRoll,
+      };
+    }
+    const abKey = req.abilityKey || 'dex';
+    const abMod = calcAbilityMod(character.abilities[abKey]);
+    if (req.checkKind === 'save') {
+      const prof = character.savingThrows[abKey] || 0;
+      const { bonus, auraBonus: aura } = getCharacterSaveBonus5e(character, abKey);
+      const profText = prof === 2 ? '专精' : prof === 1 ? '熟练' : '未熟练';
+      let autoFailReason: string | undefined;
+      if (
+        (abKey === 'str' || abKey === 'dex') &&
+        (conds.has('麻痹') || conds.has('昏迷') || conds.has('眩晕'))
+      ) {
+        autoFailReason = '当前陷入麻痹/昏迷/眩晕，力量与敏捷豁免自动失败！';
+      }
+      const hasAdv =
+        (abKey === 'dex' && conds.has('回避')) ||
+        (abKey === 'str' && conds.has('狂暴'));
+      const hasDis = abKey === 'dex' && conds.has('束缚');
+      const autoAdv: AdvantageMode | undefined =
+        hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : undefined;
+      return {
+        bonus,
+        detail: `属性 ${formatSigned(abMod)} · ${profText} ${formatSigned(prof * pb)}${aura > 0 ? ` · 守护灵光 +${aura}` : ''}`,
+        autoAdv,
+        autoFailReason,
+      };
+    }
+    return { bonus: abMod, detail: `属性调整值 ${formatSigned(abMod)}` };
+  };
+
+  const handleAcceptCheckRequest = async (
+    req: CheckRequestPayload,
+    adv: AdvantageMode,
+    overrideSkill?: 'athletics' | 'acrobatics'
+  ) => {
+    const { bonus, reliableMinRoll } = computeCheckRequestBonus(req, overrideSkill);
+    const skillPrefix =
+      overrideSkill === 'acrobatics'
+        ? '体操对抗 · '
+        : overrideSkill === 'athletics'
+          ? '运动对抗 · '
+          : '';
+    await rollDice({
+      expression: `1d20${formatSigned(bonus)}`,
+      label: req.reason ? `${skillPrefix}${req.label}（${req.reason}）` : `${skillPrefix}${req.label}`,
+      advantage: adv,
+      senderOverride: character.name,
+      meta: {
+        dcTarget: req.dc,
+        hideDc: req.hideDc,
+        targetClientId: clientId,
+        targetCombatantId: req.combatantId,
+        checkRequestId: req.id,
+        saveBatchId: req.saveBatchId,
+        saveAbility: req.checkKind === 'save' ? req.abilityKey : undefined,
+        pendingDamage: req.pendingDamage,
+        damageType: req.damageType,
+        saveHalfOnSuccess: req.saveHalfOnSuccess,
+        onFailCondition: req.onFailCondition,
+        onSuccessRemoveCondition: req.onSuccessRemoveCondition,
+        reliableMinRoll,
+      },
+    });
+    dismissCheckRequest(req.id);
+  };
+
   return (
     <>
+      {/* Turn Start Banner */}
+      {turnBannerText && (
+        <div
+          onClick={() => setTurnBannerText(null)}
+          className="fixed left-1/2 top-4 z-40 -translate-x-1/2 cursor-pointer rounded-2xl border-2 border-gold-400 bg-obsidian-950/95 px-6 py-2.5 font-fantasy text-base font-extrabold text-gold-300 shadow-gold backdrop-blur-sm animate-bounce"
+        >
+          {turnBannerText}
+        </div>
+      )}
+
+      {/* DM Requested Check Auto-Calculated Prompt(s) for PL */}
+      {pendingCheckRequests.length > 0 && (
+        <div className="fixed left-1/2 top-4 z-50 flex w-full max-w-md -translate-x-1/2 flex-col gap-2.5 px-4">
+          {pendingCheckRequests.map((req) => {
+            const calc = computeCheckRequestBonus(req);
+            const { bonus, detail, autoAdv, autoFailReason } = calc;
+            const expr = `1d20${formatSigned(bonus)}`;
+            const isContested = Boolean(req.contestedSkillOptions && req.contestedSkillOptions.length > 0);
+            const acrCalc = isContested ? computeCheckRequestBonus(req, 'acrobatics') : null;
+            return (
+              <div
+                key={req.id}
+                className="rounded-2xl border-2 border-gold-400 bg-obsidian-900/95 p-4 shadow-2xl"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 text-gold-300">
+                    <BellRing className="h-5 w-5 shrink-0 animate-bounce" />
+                    <span className="font-bold text-sm">
+                      {req.saveBatchId ? '豁免检定：' : 'DM 请求检定：'}
+                      {req.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => dismissCheckRequest(req.id)}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {req.reason && (
+                  <p className="mt-1.5 text-xs text-slate-200">{req.reason}</p>
+                )}
+
+                {autoFailReason && (
+                  <div className="mt-2 rounded-lg border border-rose-500/50 bg-crimson-950/50 px-2.5 py-1.5 text-[11px] font-bold text-rose-200">
+                    ⚠️ {autoFailReason}
+                  </div>
+                )}
+
+                {autoAdv && (
+                  <div className="mt-2 rounded-lg border border-sky-500/40 bg-sky-950/40 px-2.5 py-1 text-[11px] font-semibold text-sky-200">
+                    ✨ 状态影响：本次豁免具有【{autoAdv === 'advantage' ? '优势' : '劣势'}】
+                  </div>
+                )}
+
+                <div className="mt-2.5 flex items-center justify-between rounded-xl border border-gold-500/30 bg-obsidian-950 px-3 py-2 text-xs">
+                  <div>
+                    <div className="text-[11px] text-slate-400">
+                      已按【{character.name}】人物卡自动计算
+                    </div>
+                    <div className="text-[11px] text-sky-300">{detail}</div>
+                  </div>
+                  <div className="text-right">
+                    <div className="font-mono text-base font-extrabold text-gold-300">{expr}</div>
+                    {req.dc !== undefined && (
+                      <div className="text-[10px] text-amber-300">
+                        {req.hideDc ? 'DC 暗置' : `难度 DC ${req.dc}`}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {(req.onFailCondition || req.onSuccessRemoveCondition) && (
+                  <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+                    {req.onFailCondition && (
+                      <span className="rounded bg-crimson-900/60 px-2 py-0.5 text-rose-200">
+                        失败自动挂载：【{req.onFailCondition}】
+                      </span>
+                    )}
+                    {req.onSuccessRemoveCondition && (
+                      <span className="rounded bg-emerald-900/60 px-2 py-0.5 text-emerald-200">
+                        成功自动解除：【{req.onSuccessRemoveCondition}】
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
+                  {isContested && acrCalc ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleAcceptCheckRequest(req, autoAdv || 'normal', 'athletics')}
+                        className="inline-flex items-center gap-1 rounded-lg bg-gold-400 px-3 py-1.5 text-xs font-extrabold text-obsidian-950 hover:bg-gold-300"
+                      >
+                        <Dices className="h-3.5 w-3.5" />
+                        用运动对抗 (1d20{formatSigned(bonus)})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAcceptCheckRequest(req, 'normal', 'acrobatics')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-sky-400 bg-sky-500/20 px-3 py-1.5 text-xs font-extrabold text-sky-100 hover:bg-sky-500/35"
+                      >
+                        <Dices className="h-3.5 w-3.5" />
+                        用体操对抗 (1d20{formatSigned(acrCalc.bonus)})
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleAcceptCheckRequest(req, 'disadvantage')}
+                        className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+                      >
+                        劣势掷骰
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAcceptCheckRequest(req, 'advantage')}
+                        className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                      >
+                        优势掷骰
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAcceptCheckRequest(req, autoAdv || 'normal')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-gold-400 px-3.5 py-1.5 text-xs font-extrabold text-obsidian-950 hover:bg-gold-300"
+                      >
+                        <Dices className="h-4 w-4" />
+                        一键掷骰 ({expr}
+                        {autoAdv === 'advantage' ? '·优势' : autoAdv === 'disadvantage' ? '·劣势' : ''})
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* DM Request Check Modal */}
+      <RequestCheckModal />
+
       {/* Concentration Check Floating Alert */}
       {concentrationPrompt && (
         <div className="fixed left-1/2 top-4 z-50 w-full max-w-md -translate-x-1/2 px-4">
@@ -43,7 +312,7 @@ export const HandoutAndOverlays: React.FC = () => {
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2 text-amber-300">
                 <AlertTriangle className="h-5 w-5 shrink-0" />
-                <span className="font-bold text-sm">专注检定自动提醒（5e 规则）</span>
+                <span className="font-bold text-sm">专注维持检定提醒</span>
               </div>
               <button
                 type="button"

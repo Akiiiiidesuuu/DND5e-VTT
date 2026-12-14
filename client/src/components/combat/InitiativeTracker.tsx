@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  BookOpen,
+  Crosshair,
   Dices,
   Heart,
   Plus,
@@ -13,31 +15,46 @@ import {
   UserPlus,
 } from 'lucide-react';
 import {
-  calcAbilityMod,
+  CONDITION_RULES,
   CONDITION_TAGS,
+  getCharacterInitBonus5e,
   HEALTH_TIER_META,
+  SRD_MONSTERS,
   type Combatant,
   type ConditionTag,
+  type MonsterStatBlock,
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 
 export const InitiativeTracker: React.FC = () => {
-  const { combat, role, clientId, character } = useVttStore();
+  const {
+    combat,
+    role,
+    clientId,
+    character,
+    inspectedMonsterId,
+    setInspectedMonsterId,
+    selectedTargetIds,
+    toggleSelectedTarget,
+    pushToast,
+  } = useVttStore();
   const [showAddMonster, setShowAddMonster] = useState(false);
-  const [monsterName, setMonsterName] = useState('哥布林');
-  const [monsterHp, setMonsterHp] = useState(7);
-  const [monsterAc, setMonsterAc] = useState(15);
-  const [monsterInitBonus, setMonsterInitBonus] = useState(2);
+  const [selectedPresetId, setSelectedPresetId] = useState(SRD_MONSTERS[0].id);
+  const [monsterName, setMonsterName] = useState(SRD_MONSTERS[0].name);
+  const [monsterHp, setMonsterHp] = useState(SRD_MONSTERS[0].hp);
+  const [monsterAc, setMonsterAc] = useState(SRD_MONSTERS[0].ac);
+  const [monsterInitBonus, setMonsterInitBonus] = useState(SRD_MONSTERS[0].initBonus);
   const [conditionMenuId, setConditionMenuId] = useState<string | null>(null);
 
   const socket = getSocket();
 
+  const isMyPcInCombat = combat.combatants.some(
+    (c) => c.type === 'pc' && c.ownerClientId === clientId
+  );
+
   const handleJoinAsPc = () => {
-    const initBonus =
-      character.initBonusOverride !== null
-        ? character.initBonusOverride
-        : calcAbilityMod(character.abilities.dex);
+    const initBonus = getCharacterInitBonus5e(character);
     socket.emit('combat:add-combatant', {
       name: character.name,
       type: 'pc',
@@ -45,6 +62,7 @@ export const InitiativeTracker: React.FC = () => {
       hp: character.hp.current,
       maxHp: character.hp.max,
       ac: character.ac,
+      speed: character.speed,
       rollNow: true,
     });
   };
@@ -52,6 +70,9 @@ export const InitiativeTracker: React.FC = () => {
   const handleAddMonster = (e: React.FormEvent) => {
     e.preventDefault();
     if (!monsterName.trim()) return;
+    const preset: MonsterStatBlock | undefined = SRD_MONSTERS.find(
+      (m) => m.id === selectedPresetId
+    );
     socket.emit('combat:add-combatant', {
       name: monsterName.trim(),
       type: 'monster',
@@ -59,7 +80,17 @@ export const InitiativeTracker: React.FC = () => {
       hp: monsterHp,
       maxHp: monsterHp,
       ac: monsterAc,
+      speed: preset?.speed || 30,
       rollNow: true,
+      statBlock: preset
+        ? {
+            ...preset,
+            name: monsterName.trim(),
+            hp: monsterHp,
+            ac: monsterAc,
+            initBonus: monsterInitBonus,
+          }
+        : undefined,
     });
     setShowAddMonster(false);
   };
@@ -91,7 +122,9 @@ export const InitiativeTracker: React.FC = () => {
           <Swords className="h-4 w-4 text-gold-400" />
           <span className="text-xs font-bold tracking-wide text-gold-300">先攻追踪器</span>
           <span className="rounded bg-obsidian-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-            第 {combat.round} 轮
+            {combat.activeTurnIndex < 0 && combat.combatants.length > 0
+              ? '备战中'
+              : `第 ${combat.round} 轮`}
           </span>
         </div>
 
@@ -128,28 +161,100 @@ export const InitiativeTracker: React.FC = () => {
       </div>
 
       {/* Action Buttons Row */}
-      <div className="flex items-center gap-1.5 border-b border-obsidian-700/50 bg-obsidian-950/60 px-3 py-2">
-        <button
-          type="button"
-          onClick={handleJoinAsPc}
-          className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 py-1.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
-        >
-          <UserPlus className="h-3.5 w-3.5" />
-          己方入战并投先攻
-        </button>
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-obsidian-700/50 bg-obsidian-950/60 px-3 py-2">
+        {role === 'PL' ? (
+          <button
+            type="button"
+            onClick={handleJoinAsPc}
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 py-1.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
+          >
+            <UserPlus className="h-3.5 w-3.5" />
+            {isMyPcInCombat ? '重投己方先攻' : '己方入战并投先攻'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              socket.emit(
+                'combat:add-all-online-pcs',
+                {},
+                (res: { ok: boolean; addedCount?: number }) => {
+                  if (res?.ok) {
+                    pushToast(
+                      res.addedCount
+                        ? `✅ 已将 ${res.addedCount} 名在线 PL 拉入先攻表并投先攻！`
+                        : '所有在线 PL 已在先攻列表中',
+                      'gold'
+                    );
+                  }
+                }
+              );
+            }}
+            title="将房间内所有尚未入战的在线 PL 角色一键拉入先攻表并掷先攻"
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 py-1.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
+          >
+            <UserPlus className="h-3.5 w-3.5" />
+            一键拉全体 PL 入战
+          </button>
+        )}
 
         {role === 'DM' && (
           <button
             type="button"
             onClick={() => socket.emit('combat:next-turn')}
             disabled={combat.combatants.length === 0}
-            className="flex items-center gap-1 rounded-lg bg-gold-500 px-3 py-1.5 text-xs font-bold text-obsidian-950 transition hover:bg-gold-400 disabled:opacity-40"
+            className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold text-obsidian-950 transition disabled:opacity-40 ${
+              combat.activeTurnIndex < 0
+                ? 'bg-emerald-400 hover:bg-emerald-300'
+                : 'bg-gold-500 hover:bg-gold-400'
+            }`}
           >
             <SkipForward className="h-3.5 w-3.5" />
-            下一回合
+            {combat.activeTurnIndex < 0 ? '开始战斗' : '下一回合'}
           </button>
         )}
       </div>
+
+      {/* DM Dead-Monster Cleanup / All-Monsters-Dead Victory Bar */}
+      {role === 'DM' &&
+        combat.combatants.length > 0 &&
+        (() => {
+          const monsters = combat.combatants.filter((c) => c.type === 'monster');
+          const deadMonsters = monsters.filter((m) => (m.hp ?? 0) <= 0);
+          const allMonstersDead = monsters.length > 0 && deadMonsters.length === monsters.length;
+          if (deadMonsters.length === 0 && combat.activeTurnIndex < 0) return null;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-obsidian-700/60 bg-obsidian-950/80 px-3 py-1.5 text-[11px]">
+              {allMonstersDead ? (
+                <span className="font-bold text-emerald-300">🎉 敌方已全灭！</span>
+              ) : deadMonsters.length > 0 ? (
+                <span className="text-slate-400">阵亡尸体：{deadMonsters.length}</span>
+              ) : (
+                <span className="text-slate-500">战斗进行中</span>
+              )}
+              <div className="flex items-center gap-1">
+                {deadMonsters.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => socket.emit('combat:clear-dead-monsters', { removeTokens: true })}
+                    className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/30"
+                  >
+                    🧹 清理尸体
+                  </button>
+                )}
+                {combat.activeTurnIndex >= 0 && (
+                  <button
+                    type="button"
+                    onClick={() => socket.emit('combat:end-combat', { removeDeadTokens: true })}
+                    className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/30"
+                  >
+                    🏁 结束战斗
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
       {/* Add Monster Inline Form (DM Only) */}
       {role === 'DM' && showAddMonster && (
@@ -157,12 +262,34 @@ export const InitiativeTracker: React.FC = () => {
           onSubmit={handleAddMonster}
           className="space-y-2 border-b border-gold-500/30 bg-obsidian-850 p-3 text-xs"
         >
-          <div className="font-semibold text-rose-300">添加怪物到先攻</div>
+          <div className="font-semibold text-rose-300">从 5e 怪物图鉴或自定义添加</div>
+          <select
+            value={selectedPresetId}
+            onChange={(e) => {
+              const id = e.target.value;
+              setSelectedPresetId(id);
+              const preset = SRD_MONSTERS.find((m) => m.id === id);
+              if (preset) {
+                setMonsterName(preset.name);
+                setMonsterHp(preset.hp);
+                setMonsterAc(preset.ac);
+                setMonsterInitBonus(preset.initBonus);
+              }
+            }}
+            className="w-full rounded border border-gold-500/40 bg-obsidian-950 px-2 py-1.5 text-gold-200"
+          >
+            {SRD_MONSTERS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}（CR {m.cr} · HP {m.hp} · AC {m.ac}）
+              </option>
+            ))}
+            <option value="">自定义空白怪物...</option>
+          </select>
           <input
             type="text"
             value={monsterName}
             onChange={(e) => setMonsterName(e.target.value)}
-            placeholder="怪物名称"
+            placeholder="怪物名称（如：哥布林弓手 A）"
             className="w-full rounded border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-100"
           />
           <div className="grid grid-cols-3 gap-1.5">
@@ -252,19 +379,80 @@ export const InitiativeTracker: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex items-center gap-1">
                       {c.type === 'monster' && <Skull className="h-3 w-3 shrink-0 text-rose-400" />}
-                      <span className="truncate text-xs font-bold text-slate-100">{c.name}</span>
+                      <span
+                        className={`truncate text-xs font-bold ${
+                          c.type === 'monster' && (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0))
+                            ? 'text-slate-500 line-through'
+                            : 'text-slate-100'
+                        }`}
+                      >
+                        {c.name}
+                      </span>
+                      {c.type === 'monster' &&
+                        (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0)) && (
+                          <span className="rounded bg-obsidian-950 px-1 py-0.5 text-[9px] font-bold text-rose-400">
+                            阵亡
+                          </span>
+                        )}
                     </div>
                     {isActive && (
-                      <span className="text-[10px] font-semibold text-gold-300">▶ 当前行动回合</span>
+                      <div className="flex items-center gap-1.5 text-[10px] font-semibold text-gold-300">
+                        <span>▶ 当前行动</span>
+                        {c.turnEconomy && (
+                          <span className="font-mono text-[9px] text-slate-300">
+                            <span className={c.turnEconomy.actions > 0 ? 'text-emerald-400' : 'text-slate-600'}>●</span>
+                            <span className={c.turnEconomy.bonusActions > 0 ? 'text-amber-400' : 'text-slate-600'}>▲</span>
+                            <span className={c.turnEconomy.reactions > 0 ? 'text-purple-400' : 'text-slate-600'}>◆</span>
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={(e) => toggleSelectedTarget(c.id, e.shiftKey)}
+                    title={
+                      selectedTargetIds.includes(c.id)
+                        ? '取消目标锁定（Shift+点击可增删多目标 AoE）'
+                        : '锁定为当前目标（Shift+点击可多选 AoE 目标）'
+                    }
+                    className={`rounded p-1 transition ${
+                      selectedTargetIds.includes(c.id)
+                        ? 'bg-crimson-700 text-white ring-1 ring-rose-300'
+                        : 'text-slate-400 hover:bg-obsidian-700 hover:text-rose-300'
+                    }`}
+                  >
+                    <Crosshair className="h-3 w-3" />
+                  </button>
+                  {role === 'DM' && c.type === 'monster' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id)
+                      }
+                      title="展开怪物完整属性/豁免/技能与动作数据卡"
+                      className={`rounded p-1 transition ${
+                        inspectedMonsterId === c.id
+                          ? 'bg-crimson-700 text-rose-100'
+                          : 'text-rose-300 hover:bg-obsidian-700 hover:text-gold-300'
+                      }`}
+                    >
+                      <BookOpen className="h-3 w-3" />
+                    </button>
+                  )}
                   {!isMaskedMonster && c.ac !== undefined && (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    <span
+                      title={c.tempAcBonus ? `基础 AC ${c.ac} + 临时 AC ${c.tempAcBonus}` : `护甲等级 AC ${c.ac}`}
+                      className="inline-flex items-center gap-0.5 rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                    >
                       <Shield className="h-2.5 w-2.5 text-sky-400" />
-                      {c.ac}
+                      {c.ac + (c.tempAcBonus || 0)}
+                      {c.tempAcBonus ? (
+                        <span className="text-gold-300">(+{c.tempAcBonus})</span>
+                      ) : null}
                     </span>
                   )}
                   {canEdit && (
@@ -366,6 +554,7 @@ export const InitiativeTracker: React.FC = () => {
                   {c.conditions.map((tag) => (
                     <span
                       key={tag}
+                      title={`${CONDITION_RULES[tag]?.summary || tag}${canEdit ? '（点击移除）' : ''}`}
                       onClick={() => canEdit && handleToggleCondition(c, tag)}
                       className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                         tag === '专注'
@@ -382,7 +571,9 @@ export const InitiativeTracker: React.FC = () => {
               {/* Condition Tag Picker */}
               {conditionMenuId === c.id && canEdit && (
                 <div className="mt-2 rounded-lg border border-obsidian-700 bg-obsidian-950 p-2">
-                  <div className="mb-1 text-[10px] text-slate-400">点击切换状态标签（带“专注”扣血将自动触发专注检定提醒）：</div>
+                  <div className="mb-1 text-[10px] text-slate-400">
+                    悬停查看状态详情，点击切换（专注受创自动提醒，失能自动打断专注）：
+                  </div>
                   <div className="flex flex-wrap gap-1">
                     {CONDITION_TAGS.map((tag) => {
                       const active = c.conditions.includes(tag);
@@ -390,6 +581,7 @@ export const InitiativeTracker: React.FC = () => {
                         <button
                           key={tag}
                           type="button"
+                          title={CONDITION_RULES[tag]?.summary || tag}
                           onClick={() => handleToggleCondition(c, tag)}
                           className={`rounded px-1.5 py-0.5 text-[10px] transition ${
                             active

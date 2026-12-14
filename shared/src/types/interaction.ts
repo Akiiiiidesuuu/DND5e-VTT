@@ -1,0 +1,37 @@
+import type { AbilityKey, SkillKey } from './character.js';
+import type { ConditionTag } from './combat.js';
+
+export type CheckKind = 'skill' | 'save' | 'ability';
+
+export interface CheckRequestPayload {
+  id: string;
+  createdAt: number;
+  requestedBy: string;
+  targetClientIds: string[] | 'all';
+  checkKind: CheckKind;
+  skillKey?: SkillKey;
+  abilityKey?: AbilityKey;
+  label: string;
+  dc?: number;
+  hideDc?: boolean;
+  reason?: string;
+  onFailCondition?: ConditionTag;
+  onSuccessRemoveCondition?: ConditionTag;
+  // Auto-resolution linkage for Save-First & AoE spells / Monster Breaths / Contested checks
+  combatantId?: string;
+  saveBatchId?: string;
+  pendingDamage?: number;
+  damageType?: string;
+  saveHalfOnSuccess?: boolean;
+  effectName?: string;
+  contestedSkillOptions?: ('athletics' | 'acrobatics')[];
+}
+
+export interface MapPingPayload {
+  id: string;
+  x: number;
+  y: number;
+  senderName: string;
+  color: string;
+  timestamp: number;
+}

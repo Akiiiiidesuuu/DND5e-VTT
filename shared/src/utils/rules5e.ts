@@ -1,0 +1,1450 @@
+import type {
+  AbilityKey,
+  AoeShape5e,
+  CharacterAttack,
+  CharacterSheet,
+  CharacterSpell,
+  SkillKey,
+  SpellTargetSpec,
+  TargetDisposition5e,
+} from '../types/character.js';
+import type { Combatant, OpportunityAttackWindow } from '../types/combat.js';
+import type { AdvantageMode } from '../types/dice.js';
+import type { BattleMapState, MapToken } from '../types/map.js';
+import type { MonsterAction } from '../types/monster.js';
+import {
+  getCantripScalingMultiplier,
+  getMonkMartialArtsDie,
+  resolveClassIdByName,
+  SRD_SPELLS,
+} from '../constants/srdProgression.js';
+import { calcAbilityMod, calcProficiencyBonus, SKILL_LIST } from '../constants/dnd5e.js';
+
+// ============================================================================
+// 1. Token <-> Combatant Matching (fixes renamed PC tokens!)
+// ============================================================================
+export function findCombatantForToken(
+  token: MapToken,
+  combatants: Combatant[]
+): Combatant | undefined {
+  if (token.ownerClientId) {
+    const byOwner = combatants.find(
+      (c) => c.type === 'pc' && c.ownerClientId === token.ownerClientId
+    );
+    if (byOwner) return byOwner;
+  }
+  if (token.entityId) {
+    const byEntity = combatants.find((c) => c.entityId && c.entityId === token.entityId);
+    if (byEntity) return byEntity;
+  }
+  return combatants.find((c) => c.name === token.name);
+}
+
+export function findTokenForCombatant(
+  combatant: Combatant,
+  tokens: MapToken[]
+): MapToken | undefined {
+  if (combatant.ownerClientId && combatant.type === 'pc') {
+    const byOwner = tokens.find(
+      (t) => t.kind === 'PC' && t.ownerClientId === combatant.ownerClientId
+    );
+    if (byOwner) return byOwner;
+  }
+  if (combatant.entityId) {
+    const byEntity = tokens.find((t) => t.entityId && t.entityId === combatant.entityId);
+    if (byEntity) return byEntity;
+  }
+  return tokens.find((t) => t.name === combatant.name);
+}
+
+// ============================================================================
+// 2. D&D 5e Battle Map Distance & Range / Reach Enforcement (PHB p.192 & p.195)
+// ============================================================================
+
+/**
+ * Computes D&D 5e Chebyshev edge-to-edge distance in feet between two tokens,
+ * accounting for creature footprint size (`sizeInCells`).
+ * Two adjacent tokens (even 2x2 Large next to 1x1 Medium) are 5 ft apart.
+ */
+export function calcTokenDistanceFt(
+  a: MapToken,
+  b: MapToken,
+  gridSize: number
+): number {
+  const g = Math.max(16, gridSize || 50);
+  const aHalf = ((a.sizeInCells || 1) * g) / 2;
+  const bHalf = ((b.sizeInCells || 1) * g) / 2;
+
+  const dxCenter = Math.abs(a.x - b.x);
+  const dyCenter = Math.abs(a.y - b.y);
+
+  // Edge-to-edge pixel gap (0 if touching/overlapping)
+  const edgeGapX = Math.max(0, dxCenter - (aHalf + bHalf));
+  const edgeGapY = Math.max(0, dyCenter - (aHalf + bHalf));
+
+  // If centers overlap completely, distance is 0; otherwise 1 cell (5ft) for adjacent touching edges
+  if (dxCenter < 1 && dyCenter < 1) return 0;
+
+  const cellsBetween = Math.max(Math.round(edgeGapX / g), Math.round(edgeGapY / g));
+  // Adjacent tokens have edgeGap ≈ 0 -> 1 cell = 5 ft
+  return (cellsBetween + 1) * 5;
+}
+
+export interface ParsedRange {
+  kind: 'self' | 'melee' | 'ranged';
+  normalFt: number;
+  longFt?: number;
+}
+
+/**
+ * Parses Chinese/English 5e range strings such as:
+ * "自身", "接触", "近战 5 尺", "近战 10 尺", "远程 80/320 尺", "近战 5 尺 / 投掷 30/120 尺", "120尺", "30尺锥形"
+ */
+export function parseRangeStringFt(
+  rangeStr?: string,
+  fallbackKind: 'melee' | 'ranged' = 'melee'
+): ParsedRange {
+  const s = (rangeStr || '').trim();
+  if (!s) {
+    return fallbackKind === 'ranged'
+      ? { kind: 'ranged', normalFt: 60 }
+      : { kind: 'melee', normalFt: 5 };
+  }
+  if (/自身|self/i.test(s)) {
+    return { kind: 'self', normalFt: 0 };
+  }
+  if (/接触|触及|touch/i.test(s)) {
+    return { kind: 'melee', normalFt: 5 };
+  }
+  // Ranged normal/long like 80/320 or 30/120
+  const slashMatch = /(\d+)\s*\/\s*(\d+)/.exec(s);
+  if (slashMatch) {
+    return {
+      kind: 'ranged',
+      normalFt: parseInt(slashMatch[1], 10),
+      longFt: parseInt(slashMatch[2], 10),
+    };
+  }
+  const numMatch = /(\d+)\s*尺?/.exec(s);
+  if (numMatch) {
+    const val = parseInt(numMatch[1], 10);
+    if (/近战|melee|触及/i.test(s) || (fallbackKind === 'melee' && val <= 15)) {
+      return { kind: 'melee', normalFt: val };
+    }
+    return { kind: 'ranged', normalFt: val };
+  }
+  return fallbackKind === 'ranged'
+    ? { kind: 'ranged', normalFt: 60 }
+    : { kind: 'melee', normalFt: 5 };
+}
+
+export function inferAttackRangeFt(atk: CharacterAttack): ParsedRange {
+  if (atk.rangeFt !== undefined) {
+    return {
+      kind: atk.attackType === 'melee' ? 'melee' : 'ranged',
+      normalFt: atk.rangeFt,
+      longFt: atk.longRangeFt,
+    };
+  }
+  const name = atk.name || '';
+  if (atk.attackType === 'melee') {
+    if (/戟|长柄|长鞭|长枪|长矛|关刀|长斧|glaive|halberd|pike|whip|lance|reach/i.test(name)) {
+      return { kind: 'melee', normalFt: 10 };
+    }
+    if (/匕首|手斧|标枪|投掷/.test(name)) return { kind: 'melee', normalFt: 5, longRangeFt: 60 } as ParsedRange;
+    return { kind: 'melee', normalFt: 5 };
+  }
+  if (atk.attackType === 'ranged') {
+    if (/长弓/.test(name)) return { kind: 'ranged', normalFt: 150, longFt: 600 };
+    if (/短弓|轻弩|重弩/.test(name)) return { kind: 'ranged', normalFt: 80, longFt: 320 };
+    if (/标枪/.test(name)) return { kind: 'ranged', normalFt: 30, longFt: 120 };
+    if (/飞镖|匕首|手斧/.test(name)) return { kind: 'ranged', normalFt: 20, longFt: 60 };
+    return { kind: 'ranged', normalFt: 80, longFt: 320 };
+  }
+  // Spell attack
+  if (/电爪|触|亡灵之触/.test(name)) return { kind: 'melee', normalFt: 5 };
+  if (/冷冻射线|毒气喷涌/.test(name)) return { kind: 'ranged', normalFt: 60 };
+  return { kind: 'ranged', normalFt: 120 };
+}
+
+export function hasHostileWithin5ft(
+  attacker: Combatant,
+  attackerToken: MapToken,
+  battleMap: BattleMapState,
+  combatants: Combatant[]
+): Combatant | undefined {
+  for (const other of combatants) {
+    if (other.id === attacker.id) continue;
+    if ((other.hp ?? 1) <= 0) continue;
+    // Incapacitated enemies do not impose ranged-in-melee disadvantage (PHB p.195)
+    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕')) continue;
+    const isHostile =
+      (attacker.type === 'pc' && other.type === 'monster') ||
+      (attacker.type === 'monster' && other.type === 'pc');
+    if (!isHostile) continue;
+    const otherToken = findTokenForCombatant(other, battleMap.tokens);
+    if (!otherToken || otherToken.isHidden) continue;
+    if (calcTokenDistanceFt(attackerToken, otherToken, battleMap.gridSize) <= 5) {
+      return other;
+    }
+  }
+  return undefined;
+}
+
+export interface RangeCheckResult {
+  status: 'ok' | 'disadvantage' | 'out_of_range' | 'no_tokens';
+  distanceFt?: number;
+  normalFt?: number;
+  longFt?: number;
+  reason?: string;
+}
+
+export function evaluateActionRange5e(params: {
+  attacker?: Combatant;
+  target?: Combatant;
+  battleMap?: BattleMapState | null;
+  combatants: Combatant[];
+  range: ParsedRange;
+  isAttackRoll?: boolean;
+}): RangeCheckResult {
+  const { attacker, target, battleMap, combatants, range, isAttackRoll } = params;
+  if (range.kind === 'self') {
+    return { status: 'ok', distanceFt: 0, normalFt: 0 };
+  }
+  if (!attacker || !target || !battleMap) {
+    return { status: 'no_tokens' };
+  }
+  if (attacker.id === target.id) {
+    return { status: 'ok', distanceFt: 0, normalFt: range.normalFt, longFt: range.longFt };
+  }
+
+  const aToken = findTokenForCombatant(attacker, battleMap.tokens);
+  const tToken = findTokenForCombatant(target, battleMap.tokens);
+  if (!aToken || !tToken) {
+    return { status: 'no_tokens' };
+  }
+
+  const distanceFt = calcTokenDistanceFt(aToken, tToken, battleMap.gridSize);
+
+  // Melee check (also supports thrown weapons that have a longFt)
+  if (range.kind === 'melee') {
+    if (distanceFt <= range.normalFt) {
+      return { status: 'ok', distanceFt, normalFt: range.normalFt };
+    }
+    if (range.longFt && distanceFt <= range.longFt) {
+      return {
+        status: 'disadvantage',
+        distanceFt,
+        normalFt: range.normalFt,
+        longFt: range.longFt,
+        reason: `距离 ${distanceFt} 尺（超出近战 ${range.normalFt} 尺，改为远距投掷 · 劣势）`,
+      };
+    }
+    return {
+      status: 'out_of_range',
+      distanceFt,
+      normalFt: range.normalFt,
+      reason: `目标距离 ${distanceFt} 尺，超出近战触及范围（${range.normalFt} 尺）`,
+    };
+  }
+
+  // Ranged check
+  const maxFt = range.longFt ?? range.normalFt;
+  if (distanceFt > maxFt) {
+    return {
+      status: 'out_of_range',
+      distanceFt,
+      normalFt: range.normalFt,
+      longFt: range.longFt,
+      reason: `目标距离 ${distanceFt} 尺，超出最大射程（${maxFt} 尺）`,
+    };
+  }
+
+  const reasons: string[] = [];
+  if (range.longFt && distanceFt > range.normalFt) {
+    reasons.push(`远射程 ${distanceFt} 尺 > 常规 ${range.normalFt} 尺（劣势）`);
+  }
+  if (isAttackRoll) {
+    const adjacentEnemy = hasHostileWithin5ft(attacker, aToken, battleMap, combatants);
+    if (adjacentEnemy) {
+      reasons.push(`5 尺内有敌对生物【${adjacentEnemy.name}】，远程攻击劣势`);
+    }
+  }
+
+  if (reasons.length > 0) {
+    return {
+      status: 'disadvantage',
+      distanceFt,
+      normalFt: range.normalFt,
+      longFt: range.longFt,
+      reason: reasons.join('；'),
+    };
+  }
+
+  return {
+    status: 'ok',
+    distanceFt,
+    normalFt: range.normalFt,
+    longFt: range.longFt,
+  };
+}
+
+// ============================================================================
+// 3. D&D 5e Condition Advantage / Disadvantage & Auto-Crit Engine (PHB p.173, p.290)
+// ============================================================================
+
+export interface ConditionAttackEval {
+  mode: AdvantageMode;
+  advSources: string[];
+  disSources: string[];
+  autoCritOnHit: boolean;
+  summary: string;
+}
+
+export function computeAttackAdvantage5e(params: {
+  attackerConditions?: string[];
+  targetConditions?: string[];
+  isMelee: boolean;
+  distanceFt?: number;
+  rangeDisadvantageReason?: string;
+  userOverride?: AdvantageMode;
+}): ConditionAttackEval {
+  const advSources: string[] = [];
+  const disSources: string[] = [];
+  let autoCritOnHit = false;
+
+  const atkConds = new Set(params.attackerConditions || []);
+  const tgtConds = new Set(params.targetConditions || []);
+  const within5ft = params.distanceFt !== undefined ? params.distanceFt <= 5 : params.isMelee;
+
+  // Attacker conditions
+  if (atkConds.has('隐形')) advSources.push('攻击者【隐形】');
+  if (atkConds.has('中毒')) disSources.push('攻击者【中毒】');
+  if (atkConds.has('失明')) disSources.push('攻击者【失明】');
+  if (atkConds.has('恐慌')) disSources.push('攻击者【恐慌】');
+  if (atkConds.has('束缚')) disSources.push('攻击者【束缚】');
+  if (atkConds.has('倒地')) disSources.push('攻击者【倒地】');
+
+  // Target conditions
+  if (tgtConds.has('束缚')) advSources.push('目标【束缚】');
+  if (tgtConds.has('失明')) advSources.push('目标【失明】');
+  if (tgtConds.has('眩晕')) advSources.push('目标【眩晕】');
+  if (tgtConds.has('麻痹')) {
+    advSources.push('目标【麻痹】');
+    if (within5ft) autoCritOnHit = true;
+  }
+  if (tgtConds.has('昏迷')) {
+    advSources.push('目标【昏迷】');
+    if (within5ft) autoCritOnHit = true;
+  }
+  if (tgtConds.has('倒地')) {
+    if (within5ft) advSources.push('目标【倒地】(5尺内优势)');
+    else disSources.push('目标【倒地】(5尺外劣势)');
+  }
+  if (tgtConds.has('隐形')) disSources.push('目标【隐形】');
+  if (tgtConds.has('回避')) disSources.push('目标【回避】');
+
+  if (params.rangeDisadvantageReason) {
+    disSources.push(params.rangeDisadvantageReason);
+  }
+
+  // User manual override from DiceComposer / inspiration adds a source or overrides directly
+  if (params.userOverride === 'advantage') {
+    advSources.push('手动/激励优势');
+  } else if (params.userOverride === 'disadvantage') {
+    disSources.push('手动劣势');
+  }
+
+  // PHB p.173: Advantage and Disadvantage cancel each other out regardless of count
+  let mode: AdvantageMode = 'normal';
+  if (advSources.length > 0 && disSources.length === 0) mode = 'advantage';
+  else if (disSources.length > 0 && advSources.length === 0) mode = 'disadvantage';
+
+  const parts: string[] = [];
+  if (advSources.length > 0) parts.push(`优势：${advSources.join('、')}`);
+  if (disSources.length > 0) parts.push(`劣势：${disSources.join('、')}`);
+  if (advSources.length > 0 && disSources.length > 0) parts.push('优劣势抵消→正常');
+  if (autoCritOnHit) parts.push('5尺内命中必重击');
+
+  return {
+    mode,
+    advSources,
+    disSources,
+    autoCritOnHit,
+    summary: parts.join(' | '),
+  };
+}
+
+// ============================================================================
+// 4. D&D 5e Spell Upcasting, Rage Damage & Resistance / Immunity / Vulnerability
+// ============================================================================
+
+export function getBarbarianRageDamageBonus(level: number): number {
+  if (level >= 16) return 4;
+  if (level >= 9) return 3;
+  return 2;
+}
+
+export function computeUpcastSpellEffect(
+  spell: CharacterSpell,
+  castLevel: number
+): { damageExpr?: string; tempHp?: number; extraTargets?: number; note?: string } {
+  const extra = Math.max(0, castLevel - spell.level);
+  if (spell.id === 'sp-armor-of-agathys') {
+    const tempHp = 5 * Math.max(1, castLevel);
+    return { tempHp, note: `${castLevel}环：${tempHp} 临时HP` };
+  }
+  if (extra === 0 || !spell.damageExpr) {
+    if (extra > 0 && (spell.id === 'sp-hold-person' || spell.id === 'sp-bless' || spell.id === 'sp-invisibility')) {
+      return {
+        damageExpr: spell.damageExpr,
+        extraTargets: extra,
+        note: `${castLevel}环升阶：可额外指定 +${extra} 个目标`,
+      };
+    }
+    return { damageExpr: spell.damageExpr };
+  }
+
+  // Magic Missile: 3 darts at 1st level -> (3 + extra) * (1d4 + 1)
+  if (spell.id === 'sp-magic-missile') {
+    const darts = 3 + extra;
+    return {
+      damageExpr: `${darts}d4+${darts}`,
+      note: `${castLevel}环升阶：${darts} 发力场飞弹`,
+    };
+  }
+
+  // Scorching Ray: 3 rays of 2d6 -> +1 ray per slot above 2nd
+  if (spell.id === 'sp-scorching-ray') {
+    return {
+      damageExpr: spell.damageExpr,
+      extraTargets: extra,
+      note: `${castLevel}环升阶：共 ${3 + extra} 道火焰射线`,
+    };
+  }
+
+  // Standard +1 die per slot level above base for iconic PHB spells
+  const m = /^(\d+)d(\d+)(.*)$/i.exec(spell.damageExpr.trim());
+  if (m) {
+    const baseCount = parseInt(m[1], 10);
+    const sides = parseInt(m[2], 10);
+    const tail = m[3] || '';
+    const scaled = `${baseCount + extra}d${sides}${tail}`;
+    return {
+      damageExpr: scaled,
+      note: `${castLevel}环升阶：${spell.damageExpr} → ${scaled}`,
+    };
+  }
+
+  return { damageExpr: spell.damageExpr };
+}
+
+export function inferCharacterDamageTraits(character: CharacterSheet): {
+  resistances: string[];
+  immunities: string[];
+  vulnerabilities: string[];
+} {
+  const res = new Set<string>();
+  const imm = new Set<string>();
+  const vul = new Set<string>();
+
+  if ((character.conditions || []).includes('狂暴')) {
+    res.add('钝击');
+    res.add('穿刺');
+    res.add('挥砍');
+  }
+  if (character.race.includes('提夫林')) {
+    res.add('火焰');
+  }
+  if (character.race.includes('矮人')) {
+    res.add('毒素');
+  }
+
+  return {
+    resistances: Array.from(res),
+    immunities: Array.from(imm),
+    vulnerabilities: Array.from(vul),
+  };
+}
+
+export function applyDamageModifiers5e(
+  rawDamage: number,
+  damageType: string | undefined,
+  target: Pick<Combatant, 'resistances' | 'immunities' | 'vulnerabilities' | 'conditions' | 'statBlock'>
+): {
+  finalDamage: number;
+  tag?: 'resistant' | 'immune' | 'vulnerable';
+  note?: string;
+} {
+  const cleanDmg = Math.max(0, Math.floor(rawDamage));
+  const dtype = (damageType || '').trim();
+  if (!dtype || cleanDmg === 0) {
+    return { finalDamage: cleanDmg };
+  }
+
+  const immunities = new Set<string>([
+    ...(target.immunities || []),
+    ...(target.statBlock?.immunities || []),
+  ]);
+  const resistances = new Set<string>([
+    ...(target.resistances || []),
+    ...(target.statBlock?.resistances || []),
+  ]);
+  const vulnerabilities = new Set<string>([
+    ...(target.vulnerabilities || []),
+    ...(target.statBlock?.vulnerabilities || []),
+  ]);
+
+  if ((target.conditions || []).includes('狂暴')) {
+    resistances.add('钝击');
+    resistances.add('穿刺');
+    resistances.add('挥砍');
+  }
+
+  const matches = (set: Set<string>) =>
+    Array.from(set).some((t) => dtype.includes(t) || t.includes(dtype));
+
+  if (matches(immunities)) {
+    return { finalDamage: 0, tag: 'immune', note: `免疫${dtype}伤害 → 0` };
+  }
+  if (matches(resistances)) {
+    const half = Math.floor(cleanDmg / 2);
+    return { finalDamage: half, tag: 'resistant', note: `${dtype}抗性减半：${cleanDmg} → ${half}` };
+  }
+  if (matches(vulnerabilities)) {
+    const doubled = cleanDmg * 2;
+    return { finalDamage: doubled, tag: 'vulnerable', note: `${dtype}易伤翻倍：${cleanDmg} → ${doubled}` };
+  }
+
+  return { finalDamage: cleanDmg };
+}
+
+/**
+ * Infers how many weapon attacks a Monster Multiattack grants (e.g. 2 or 3).
+ */
+export function inferMultiattackCount(act: MonsterAction): number {
+  if (act.multiattackCount && act.multiattackCount > 0) return act.multiattackCount;
+  const text = `${act.name} ${act.description || ''}`;
+  if (!/多重攻击|multiattack/i.test(text)) return 0;
+  if (/三次|×3|3次|三下|啃咬.*两次爪击/.test(text)) return 3;
+  if (/两次|×2|2次|两下|一次.*一次/.test(text)) return 2;
+  return 2;
+}
+
+// ============================================================================
+// 5. D&D 5e Cantrip Scaling, Martial Arts, Spell Target Spec & Spatial AoE Engine
+// ============================================================================
+
+export function scaleCantripDamageExpr(expr: string, casterLevel: number): string {
+  const mult = getCantripScalingMultiplier(casterLevel);
+  if (mult <= 1) return expr;
+  const m = /^(\d+)d(\d+)(.*)$/i.exec(expr.trim());
+  if (!m) return expr;
+  const baseCount = parseInt(m[1], 10);
+  const sides = parseInt(m[2], 10);
+  const tail = m[3] || '';
+  return `${baseCount * mult}d${sides}${tail}`;
+}
+
+export function getMonkUnarmedDamageExpr(level: number, strScore: number, dexScore: number): {
+  dieSides: number;
+  abilityMod: number;
+  damageExpr: string;
+} {
+  const dieSides = getMonkMartialArtsDie(level);
+  const strMod = Math.floor((strScore - 10) / 2);
+  const dexMod = Math.floor((dexScore - 10) / 2);
+  const abilityMod = Math.max(strMod, dexMod);
+  const modStr = abilityMod === 0 ? '' : abilityMod > 0 ? `+${abilityMod}` : `${abilityMod}`;
+  return {
+    dieSides,
+    abilityMod,
+    damageExpr: `1d${dieSides}${modStr}`,
+  };
+}
+
+export interface ResolvedSpellMeta5e {
+  spec: SpellTargetSpec;
+  castRangeFt: number;
+  scaledDamageExpr?: string;
+  tempHp?: number;
+  strikeCount: number;
+  isMarkBuff: boolean;
+  addSpellModToDamage: boolean;
+  upcastNote?: string;
+}
+
+/**
+ * Resolves authoritative 5e targeting spec, AoE geometry, beam/dart count,
+ * cantrip level scaling, and upcasting for any CharacterSpell (even legacy saved ones).
+ */
+export function resolveSpellMeta5e(
+  spell: CharacterSpell,
+  castLevel: number,
+  casterLevel: number
+): ResolvedSpellMeta5e {
+  const preset = SRD_SPELLS.find((s) => s.id === spell.id || s.name === spell.name);
+  const merged: CharacterSpell = preset
+    ? {
+        ...preset,
+        ...spell,
+        targetSpec: spell.targetSpec || preset.targetSpec,
+        isMarkBuff: spell.isMarkBuff ?? preset.isMarkBuff,
+        addSpellModToDamage: spell.addSpellModToDamage ?? preset.addSpellModToDamage,
+        range: spell.range || preset.range,
+      }
+    : spell;
+
+  const baseSpec: SpellTargetSpec = merged.targetSpec
+    ? { ...merged.targetSpec }
+    : { mode: 'single' };
+
+  const extra = Math.max(0, castLevel - merged.level);
+
+  // Determine cast range in feet
+  const rangeStr = (merged.range || '').trim();
+  let castRangeFt = 60;
+  if (/^自身\s*$/.test(rangeStr)) {
+    castRangeFt = 0;
+  } else if (/接触|触及|touch/i.test(rangeStr)) {
+    castRangeFt = 5;
+  } else {
+    const firstNum = /(\d+)\s*尺/.exec(rangeStr);
+    if (firstNum) castRangeFt = parseInt(firstNum[1], 10);
+  }
+
+  // Multi-target upcast scaling (Hold Person, Hold Monster, Bless, Invisibility, Banishment)
+  if (
+    extra > 0 &&
+    baseSpec.mode === 'multi' &&
+    baseSpec.maxTargets !== undefined &&
+    ['sp-hold-person', 'sp-hold-monster', 'sp-bless', 'sp-invisibility', 'sp-banishment'].includes(
+      merged.id
+    )
+  ) {
+    baseSpec.maxTargets += extra;
+  }
+
+  // Multi-strike / multi-beam / multi-dart count
+  let strikeCount = baseSpec.strikeCount || 1;
+  if (merged.id === 'sp-eldritch-blast') {
+    strikeCount = getCantripScalingMultiplier(casterLevel);
+    baseSpec.strikeCount = strikeCount;
+  } else if (merged.id === 'sp-scorching-ray') {
+    strikeCount = 3 + extra;
+    baseSpec.strikeCount = strikeCount;
+  } else if (merged.id === 'sp-magic-missile') {
+    strikeCount = 3 + extra;
+    baseSpec.strikeCount = strikeCount;
+  }
+
+  // Damage / heal scaling
+  let scaledDamageExpr = merged.damageExpr;
+  let tempHp: number | undefined;
+  let upcastNote: string | undefined;
+
+  if (merged.id === 'sp-magic-missile') {
+    scaledDamageExpr = '1d4+1';
+    upcastNote = `${castLevel}环：共 ${strikeCount} 发飞弹（每发 1d4+1 必中）`;
+  } else if (merged.id === 'sp-scorching-ray') {
+    scaledDamageExpr = '2d6';
+    upcastNote = `${castLevel}环：共 ${strikeCount} 道火焰射线（每道 2d6）`;
+  } else if (merged.id === 'sp-eldritch-blast') {
+    scaledDamageExpr = '1d10';
+    upcastNote = strikeCount > 1 ? `Lv.${casterLevel}：共 ${strikeCount} 束魔能爆（每束 1d10）` : undefined;
+  } else if (merged.id === 'sp-spiritual-weapon') {
+    // PHB p.278: +1d8 for every TWO slot levels above 2nd
+    const extraDice = Math.floor(extra / 2);
+    scaledDamageExpr = `${1 + extraDice}d8`;
+    if (extraDice > 0) upcastNote = `${castLevel}环升阶：${scaledDamageExpr} + 施法修正`;
+  } else if (merged.level === 0 && scaledDamageExpr && !merged.isMarkBuff) {
+    scaledDamageExpr = scaleCantripDamageExpr(scaledDamageExpr, casterLevel);
+    if (scaledDamageExpr !== merged.damageExpr) {
+      upcastNote = `Lv.${casterLevel} 戏法升骰：${scaledDamageExpr}`;
+    }
+  } else if (merged.level >= 1) {
+    const up = computeUpcastSpellEffect(merged, castLevel);
+    scaledDamageExpr = up.damageExpr ?? scaledDamageExpr;
+    tempHp = up.tempHp;
+    upcastNote = up.note;
+  }
+
+  return {
+    spec: baseSpec,
+    castRangeFt,
+    scaledDamageExpr,
+    tempHp,
+    strikeCount,
+    isMarkBuff: Boolean(merged.isMarkBuff),
+    addSpellModToDamage: Boolean(merged.addSpellModToDamage),
+    upcastNote,
+  };
+}
+
+export function resolveMonsterActionTargetSpec(act: MonsterAction): {
+  spec: SpellTargetSpec;
+  castRangeFt: number;
+} {
+  if (act.targetSpec) {
+    const firstNum = /(\d+)\s*尺/.exec(act.range || '');
+    return {
+      spec: act.targetSpec,
+      castRangeFt: act.targetSpec.aoeOrigin === 'self' ? act.targetSpec.aoeSizeFt || 30 : firstNum ? parseInt(firstNum[1], 10) : 30,
+    };
+  }
+  const text = `${act.range || ''} ${act.description || ''}`;
+  const coneM = /(\d+)\s*尺?\s*锥/.exec(text);
+  if (coneM) {
+    const len = parseInt(coneM[1], 10);
+    return {
+      spec: { mode: 'aoe', aoeShape: 'cone', aoeSizeFt: len, aoeOrigin: 'self' },
+      castRangeFt: len,
+    };
+  }
+  const sphereM = /半径\s*(\d+)\s*尺/.exec(text);
+  if (sphereM) {
+    const r = parseInt(sphereM[1], 10);
+    const rangeM = /(\d+)\s*尺/.exec(act.range || '');
+    return {
+      spec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: r, aoeOrigin: 'point' },
+      castRangeFt: rangeM ? parseInt(rangeM[1], 10) : 60,
+    };
+  }
+  const cubeM = /(\d+)\s*尺?\s*立方/.exec(text);
+  if (cubeM) {
+    const s = parseInt(cubeM[1], 10);
+    return {
+      spec: { mode: 'aoe', aoeShape: 'cube', aoeSizeFt: s, aoeOrigin: 'self' },
+      castRangeFt: s,
+    };
+  }
+  const parsed = parseRangeStringFt(act.range, 'melee');
+  return {
+    spec: { mode: 'single' },
+    castRangeFt: parsed.longFt ?? parsed.normalFt,
+  };
+}
+
+export interface AoeTemplateGeometry {
+  shape: AoeShape5e;
+  sizeFt: number;
+  originMode: 'self' | 'point';
+  originX: number;
+  originY: number;
+  angleRad: number;
+}
+
+/**
+ * Geometric inclusion test for a Battle Map Token inside an interactive 5e AoE Template.
+ */
+export function isTokenInsideAoeTemplate(
+  token: MapToken,
+  template: AoeTemplateGeometry,
+  gridSize: number
+): boolean {
+  const g = Math.max(16, gridSize || 50);
+  const pxPerFt = g / 5;
+  const sizePx = template.sizeFt * pxPerFt;
+  const tokRadiusPx = ((token.sizeInCells || 1) * g) / 2;
+
+  const dx = token.x - template.originX;
+  const dy = token.y - template.originY;
+  const dist = Math.hypot(dx, dy);
+
+  if (template.shape === 'sphere' || template.shape === 'aura') {
+    return dist <= sizePx + tokRadiusPx * 0.65;
+  }
+
+  if (template.shape === 'cube') {
+    if (template.originMode === 'point') {
+      const half = sizePx / 2 + tokRadiusPx * 0.55;
+      return Math.abs(dx) <= half && Math.abs(dy) <= half;
+    }
+    // Self-anchored cube (e.g. Thunderwave 15ft cube extending from caster in direction angleRad)
+    const ux = Math.cos(template.angleRad);
+    const uy = Math.sin(template.angleRad);
+    const along = dx * ux + dy * uy;
+    const perp = Math.abs(-dx * uy + dy * ux);
+    return along >= -tokRadiusPx * 0.3 && along <= sizePx + tokRadiusPx * 0.65 && perp <= sizePx / 2 + tokRadiusPx * 0.55;
+  }
+
+  if (template.shape === 'cone') {
+    // 5e PHB p.204 Cone: width equals distance at any point -> half-angle ≈ 26.6° (30° with grid tolerance)
+    if (dist < 2) return false; // Caster's own center is excluded from own cone
+    if (dist > sizePx + tokRadiusPx * 0.65) return false;
+    const tokAngle = Math.atan2(dy, dx);
+    let diff = tokAngle - template.angleRad;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const angularAllowance = Math.PI / 6 + Math.asin(Math.min(0.9, (tokRadiusPx * 0.5) / Math.max(1, dist)));
+    return Math.abs(diff) <= angularAllowance;
+  }
+
+  return false;
+}
+
+/**
+ * Computes minimum circular arc span (in radians) covering a set of angles.
+ * Used to check whether multiple targets can all fit inside a single 60-degree 5e Cone!
+ */
+function computeMinAngularSpanRad(angles: number[]): number {
+  if (angles.length <= 1) return 0;
+  const norm = angles
+    .map((a) => {
+      let x = a % (Math.PI * 2);
+      if (x < 0) x += Math.PI * 2;
+      return x;
+    })
+    .sort((a, b) => a - b);
+
+  let maxGap = 0;
+  for (let i = 0; i < norm.length; i++) {
+    const cur = norm[i];
+    const next = i === norm.length - 1 ? norm[0] + Math.PI * 2 : norm[i + 1];
+    maxGap = Math.max(maxGap, next - cur);
+  }
+  return Math.max(0, Math.PI * 2 - maxGap);
+}
+
+export interface TargetValidationResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Strict 5e Manual Multi-Target & Spatial AoE Geometry Validator!
+ * Blocks:
+ * 1) Multi-targeting with a single-target spell/attack
+ * 2) Exceeding maxTargets (or inter-target distance like Hold Person 30ft)
+ * 3) Selecting multiple targets too far apart or at impossible angles for an AoE (Sphere/Cube/Cone/Aura)
+ */
+export function validateManualTargets5e(params: {
+  actionName: string;
+  attacker?: Combatant;
+  targets: Combatant[];
+  battleMap?: BattleMapState | null;
+  spec: SpellTargetSpec;
+  castRangeFt: number;
+  allowDeadTargets?: boolean;
+}): TargetValidationResult {
+  const { actionName, attacker, targets, battleMap, spec, castRangeFt, allowDeadTargets } = params;
+  if (spec.mode === 'self' || targets.length === 0) {
+    return { ok: true };
+  }
+
+  // 0. Faction / Disposition & Dead-Target check
+  if (attacker) {
+    const disposition = spec.targetDisposition;
+    for (const t of targets) {
+      if (disposition) {
+        const dispCheck = validateTargetDisposition5e({
+          actionName,
+          actor: attacker,
+          target: t,
+          disposition,
+          allowDeadTarget: allowDeadTargets,
+        });
+        if (!dispCheck.ok) return dispCheck;
+      } else if (!allowDeadTargets && t.type === 'monster' && isCombatantDead(t)) {
+        return {
+          ok: false,
+          reason: `目标【${t.name}】已阵亡（0 HP），无法作为【${actionName}】目标`,
+        };
+      }
+    }
+  }
+
+  // 1. Single-target capability enforcement
+  if (spec.mode === 'single') {
+    if (targets.length > 1) {
+      return {
+        ok: false,
+        reason: `【${actionName}】为单体目标，不能同时锁定 ${targets.length} 个目标（请取消多余目标，仅保留 1 个）`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // 2. Multi-target (non-AoE) cap & range & inter-target check
+  if (spec.mode === 'multi') {
+    if (spec.maxTargets !== undefined && targets.length > spec.maxTargets) {
+      return {
+        ok: false,
+        reason: `【${actionName}】当前环阶最多选择 ${spec.maxTargets} 个目标（你选中了 ${targets.length} 个）`,
+      };
+    }
+    if (battleMap && attacker) {
+      const aTok = findTokenForCombatant(attacker, battleMap.tokens);
+      const tToks = targets.map((t) => ({ t, tok: findTokenForCombatant(t, battleMap.tokens) }));
+      if (aTok) {
+        for (const item of tToks) {
+          if (!item.tok) continue;
+          const d = calcTokenDistanceFt(aTok, item.tok, battleMap.gridSize);
+          if (d > castRangeFt) {
+            return {
+              ok: false,
+              reason: `目标【${item.t.name}】距离 ${d} 尺，超出【${actionName}】射程（${castRangeFt} 尺）`,
+            };
+          }
+        }
+      }
+      if (spec.interTargetMaxFt && tToks.length >= 2) {
+        for (let i = 0; i < tToks.length; i++) {
+          for (let j = i + 1; j < tToks.length; j++) {
+            if (!tToks[i].tok || !tToks[j].tok) continue;
+            const pairDist = calcTokenDistanceFt(tToks[i].tok!, tToks[j].tok!, battleMap.gridSize);
+            if (pairDist > spec.interTargetMaxFt) {
+              return {
+                ok: false,
+                reason: `目标【${tToks[i].t.name}】与【${tToks[j].t.name}】相距 ${pairDist} 尺，超出【${actionName}】目标间距上限（${spec.interTargetMaxFt} 尺）`,
+              };
+            }
+          }
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  // 3. True AoE geometric feasibility check (Sphere / Aura / Cube / Cone)
+  if (spec.mode === 'aoe') {
+    if (spec.maxTargets !== undefined && targets.length > spec.maxTargets) {
+      return {
+        ok: false,
+        reason: `【${actionName}】最多影响 ${spec.maxTargets} 个目标（当前选中 ${targets.length} 个）`,
+      };
+    }
+
+    if (!battleMap || !attacker) {
+      return { ok: true };
+    }
+
+    const g = Math.max(16, battleMap.gridSize || 50);
+    const pxPerFt = g / 5;
+    const aTok = findTokenForCombatant(attacker, battleMap.tokens);
+    const targetPairs = targets
+      .map((t) => ({ t, tok: findTokenForCombatant(t, battleMap.tokens) }))
+      .filter((x): x is { t: Combatant; tok: MapToken } => Boolean(x.tok));
+
+    if (!aTok || targetPairs.length === 0) {
+      return { ok: true };
+    }
+
+    const sizeFt = spec.aoeSizeFt || 20;
+
+    if (spec.aoeShape === 'aura') {
+      for (const item of targetPairs) {
+        const d = calcTokenDistanceFt(aTok, item.tok, g);
+        if (d > sizeFt) {
+          return {
+            ok: false,
+            reason: `目标【${item.t.name}】距离你 ${d} 尺，不在【${actionName}】自身 ${sizeFt} 尺半径光环内！`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+
+    if (spec.aoeShape === 'sphere') {
+      // Every target must be reachable within castRange + radius from caster
+      for (const item of targetPairs) {
+        const d = calcTokenDistanceFt(aTok, item.tok, g);
+        if (d > castRangeFt + sizeFt) {
+          return {
+            ok: false,
+            reason: `目标【${item.t.name}】距离 ${d} 尺，超出【${actionName}】最大可达边界（射程 ${castRangeFt} + 半径 ${sizeFt} 尺）！`,
+          };
+        }
+      }
+      // Pairwise diameter check: two points further than 2 * radius cannot lie in one circle!
+      const diameterFt = sizeFt * 2;
+      for (let i = 0; i < targetPairs.length; i++) {
+        for (let j = i + 1; j < targetPairs.length; j++) {
+          const pairDist = calcTokenDistanceFt(targetPairs[i].tok, targetPairs[j].tok, g);
+          if (pairDist > diameterFt) {
+            return {
+              ok: false,
+              reason: `目标【${targetPairs[i].t.name}】与【${targetPairs[j].t.name}】相距 ${pairDist} 尺，超过【${actionName}】球体覆盖直径（${diameterFt} 尺），无法同时命中！`,
+            };
+          }
+        }
+      }
+      // Check bounding center fits all targets within radius + token tolerance
+      if (targetPairs.length >= 2) {
+        const cx = targetPairs.reduce((s, p) => s + p.tok.x, 0) / targetPairs.length;
+        const cy = targetPairs.reduce((s, p) => s + p.tok.y, 0) / targetPairs.length;
+        const maxDistPx = Math.max(
+          ...targetPairs.map((p) => {
+            const tokR = ((p.tok.sizeInCells || 1) * g) / 2;
+            return Math.hypot(p.tok.x - cx, p.tok.y - cy) - tokR * 0.5;
+          })
+        );
+        if (maxDistPx > sizeFt * pxPerFt + g * 0.35) {
+          return {
+            ok: false,
+            reason: `所选 ${targetPairs.length} 个目标过于分散，无法被同一个半径 ${sizeFt} 尺的【${actionName}】球体同时包络！`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+
+    if (spec.aoeShape === 'cube') {
+      if (spec.aoeOrigin === 'self') {
+        for (const item of targetPairs) {
+          const d = calcTokenDistanceFt(aTok, item.tok, g);
+          if (d > sizeFt) {
+            return {
+              ok: false,
+              reason: `目标【${item.t.name}】距离 ${d} 尺，超出自身起【${sizeFt} 尺立方】范围！`,
+            };
+          }
+        }
+      } else {
+        for (const item of targetPairs) {
+          const d = calcTokenDistanceFt(aTok, item.tok, g);
+          if (d > castRangeFt + sizeFt) {
+            return {
+              ok: false,
+              reason: `目标【${item.t.name}】距离 ${d} 尺，超出【${actionName}】施法范围！`,
+            };
+          }
+        }
+      }
+      if (targetPairs.length >= 2) {
+        const xs = targetPairs.map((p) => p.tok.x);
+        const ys = targetPairs.map((p) => p.tok.y);
+        const spanXFt = ((Math.max(...xs) - Math.min(...xs)) / pxPerFt);
+        const spanYFt = ((Math.max(...ys) - Math.min(...ys)) / pxPerFt);
+        if (spanXFt > sizeFt + 5 || spanYFt > sizeFt + 5) {
+          return {
+            ok: false,
+            reason: `所选目标跨度达 ${Math.round(Math.max(spanXFt, spanYFt))} 尺，超过【${actionName}】${sizeFt} 尺立方边长，无法同时覆盖！`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+
+    if (spec.aoeShape === 'cone') {
+      const angles: number[] = [];
+      for (const item of targetPairs) {
+        const d = calcTokenDistanceFt(aTok, item.tok, g);
+        if (d > sizeFt) {
+          return {
+            ok: false,
+            reason: `目标【${item.t.name}】距离 ${d} 尺，超出【${actionName}】${sizeFt} 尺锥状长度！`,
+          };
+        }
+        angles.push(Math.atan2(item.tok.y - aTok.y, item.tok.x - aTok.x));
+      }
+      if (angles.length >= 2) {
+        const spanRad = computeMinAngularSpanRad(angles);
+        const spanDeg = Math.round((spanRad * 180) / Math.PI);
+        if (spanDeg > 68) {
+          return {
+            ok: false,
+            reason: `所选目标位于施法者不同方向（张角约 ${spanDeg}° > 60° 锥角），无法被同一道【${actionName}】锥状范围同时覆盖！`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+  }
+
+  return { ok: true };
+}
+
+// ============================================================================
+// 6. D&D 5e Turn Movement Cost, Opportunity Attack Detection & Class Passives
+// ============================================================================
+
+export const IMMOBILIZING_CONDITIONS = ['束缚', '被擒抱', '麻痹', '昏迷', '眩晕'] as const;
+
+/**
+ * Computes movement cost in feet for moving a token from (fromX, fromY) to (toX, toY).
+ * Accounts for 5e grid Chebyshev cells (5ft/cell), Prone crawling (x2 cost), and Immobilized (Infinity).
+ */
+export function calcTokenMoveCostFt(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  gridSize: number,
+  conditions: string[] = []
+): { baseFt: number; costFt: number; isCrawling: boolean; immobilizedReason?: string } {
+  const g = Math.max(16, gridSize || 50);
+  const dx = Math.abs(toX - fromX);
+  const dy = Math.abs(toY - fromY);
+  const cells = Math.max(Math.round(dx / g), Math.round(dy / g));
+  const baseFt = cells * 5;
+
+  if (baseFt === 0) {
+    return { baseFt: 0, costFt: 0, isCrawling: false };
+  }
+
+  const imm = IMMOBILIZING_CONDITIONS.find((c) => conditions.includes(c));
+  if (imm) {
+    return {
+      baseFt,
+      costFt: Number.POSITIVE_INFINITY,
+      isCrawling: false,
+      immobilizedReason: `处于【${imm}】状态，移动速度为 0`,
+    };
+  }
+
+  const isCrawling = conditions.includes('倒地');
+  return {
+    baseFt,
+    costFt: isCrawling ? baseFt * 2 : baseFt,
+    isCrawling,
+  };
+}
+
+/**
+ * Detects hostile creatures whose 5ft melee reach `mover` was within at `fromPos` and exited at `toPos`.
+ * Returns [] if `mover.disengaged` is true.
+ */
+export function findOpportunityAttackThreateners(params: {
+  mover: Combatant;
+  moverToken: MapToken;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  battleMap: BattleMapState;
+  combatants: Combatant[];
+}): Combatant[] {
+  const { mover, moverToken, fromX, fromY, toX, toY, battleMap, combatants } = params;
+  if (mover.disengaged) return [];
+  const startTok: MapToken = { ...moverToken, x: fromX, y: fromY };
+  const endTok: MapToken = { ...moverToken, x: toX, y: toY };
+  const g = battleMap.gridSize || 50;
+
+  const threateners: Combatant[] = [];
+  for (const other of combatants) {
+    if (other.id === mover.id) continue;
+    if ((other.hp ?? 1) <= 0) continue;
+    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕' || c === '失明')) continue;
+    const isHostile =
+      (mover.type === 'pc' && other.type === 'monster') ||
+      (mover.type === 'npc' && other.type === 'monster') ||
+      (mover.type === 'monster' && (other.type === 'pc' || other.type === 'npc'));
+    if (!isHostile) continue;
+    if (other.turnEconomy && other.turnEconomy.reactions <= 0) continue;
+
+    const otherTok = findTokenForCombatant(other, battleMap.tokens);
+    if (!otherTok || otherTok.isHidden) continue;
+
+    const reachFt = other.meleeReachFt || 5;
+    const startDist = calcTokenDistanceFt(startTok, otherTok, g);
+    const endDist = calcTokenDistanceFt(endTok, otherTok, g);
+    if (startDist <= reachFt && endDist > reachFt) {
+      threateners.push(other);
+    }
+  }
+  return threateners;
+}
+
+/** Bard Lv.2+ Jack of All Trades: half PB rounded down to non-proficient checks & initiative */
+export function hasJackOfAllTrades5e(character: CharacterSheet): boolean {
+  return resolveClassIdByName(character.className) === 'bard' && character.level >= 2;
+}
+
+/** Paladin Lv.6+ Aura of Protection: +max(1, CHA mod) to all saving throws */
+export function getPaladinAuraBonus5e(character: CharacterSheet): number {
+  if (resolveClassIdByName(character.className) !== 'paladin' || character.level < 6) return 0;
+  return Math.max(1, calcAbilityMod(character.abilities.cha));
+}
+
+/** Champion Fighter Improved/Superior Critical: 19 at Lv.3+, 18 at Lv.15+ */
+export function getChampionCritThreshold5e(character: CharacterSheet): number {
+  if (resolveClassIdByName(character.className) === 'fighter' && character.subclass === '冠军勇士') {
+    if (character.level >= 15) return 18;
+    if (character.level >= 3) return 19;
+  }
+  return 20;
+}
+
+/** Rogue Lv.11+ Reliable Talent: proficient skill d20 rolls of 9 or lower count as 10 */
+export function hasReliableTalent5e(character: CharacterSheet): boolean {
+  return resolveClassIdByName(character.className) === 'rogue' && character.level >= 11;
+}
+
+/** Rogue / Monk Lv.7+ Evasion: DEX save half-damage -> 0 on pass, half on fail */
+export function hasEvasion5e(character: CharacterSheet): boolean {
+  const id = resolveClassIdByName(character.className);
+  return (id === 'rogue' || id === 'monk') && character.level >= 7;
+}
+
+export function getCharacterSkillBonus5e(
+  character: CharacterSheet,
+  skillKey: SkillKey
+): { bonus: number; jackApplied: boolean } {
+  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+  const sk = SKILL_LIST.find((s) => s.key === skillKey);
+  const abMod = calcAbilityMod(character.abilities[sk?.ability || 'wis']);
+  const prof = character.skills[skillKey] || 0;
+  if (prof === 0 && hasJackOfAllTrades5e(character)) {
+    return { bonus: abMod + Math.floor(pb / 2), jackApplied: true };
+  }
+  return { bonus: abMod + prof * pb, jackApplied: false };
+}
+
+export function getCharacterSaveBonus5e(
+  character: CharacterSheet,
+  abilityKey: AbilityKey
+): { bonus: number; auraBonus: number } {
+  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+  const abMod = calcAbilityMod(character.abilities[abilityKey]);
+  const prof = character.savingThrows[abilityKey] || 0;
+  const auraBonus = getPaladinAuraBonus5e(character);
+  return { bonus: abMod + prof * pb + auraBonus, auraBonus };
+}
+
+export function getCharacterInitBonus5e(character: CharacterSheet): number {
+  if (character.initBonusOverride !== null) return character.initBonusOverride;
+  const dexMod = calcAbilityMod(character.abilities.dex);
+  if (hasJackOfAllTrades5e(character)) {
+    const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+    return dexMod + Math.floor(pb / 2);
+  }
+  return dexMod;
+}
+
+// ============================================================================
+// 8. V11: Reach Detection, Incapacitation, Faction Disposition & OA Validation
+// ============================================================================
+
+/** Computes a character's maximum melee reach (10ft if carrying a Reach weapon, else 5ft). */
+export function getCharacterMeleeReachFt(character: CharacterSheet): number {
+  let maxReach = 5;
+  for (const atk of character.attacks || []) {
+    if (atk.attackType !== 'melee') continue;
+    const r = inferAttackRangeFt(atk);
+    if (r.kind === 'melee' && r.normalFt > maxReach) {
+      maxReach = r.normalFt;
+    }
+  }
+  return maxReach;
+}
+
+/** Computes a monster's maximum melee reach from its MonsterStatBlock actions (e.g. 10ft for Young Red Dragon / Ogre). */
+export function inferMonsterMeleeReachFt(actions?: MonsterAction[]): number {
+  let maxReach = 5;
+  for (const act of actions || []) {
+    if (act.attackBonus === undefined) continue;
+    const r = parseRangeStringFt(act.range, 'melee');
+    if (r.kind === 'melee' && r.normalFt > maxReach) {
+      maxReach = r.normalFt;
+    }
+  }
+  return maxReach;
+}
+
+/**
+ * 5e Pack Tactics (Wolf, Kobold, etc.): returns true when attacker has Pack Tactics
+ * AND at least one other living, non-incapacitated allied monster is within 5ft of target.
+ */
+export function hasPackTacticsAdvantage5e(params: {
+  attacker: Combatant;
+  target?: Combatant;
+  battleMap?: BattleMapState | null;
+  combatants: Combatant[];
+}): boolean {
+  const { attacker, target, battleMap, combatants } = params;
+  if (!target || !battleMap) return false;
+  const hasTrait = Boolean(
+    attacker.statBlock?.traits?.some((t) => /集群战术|Pack Tactics/i.test(t.name))
+  );
+  if (!hasTrait) return false;
+
+  const targetTok = findTokenForCombatant(target, battleMap.tokens);
+  if (!targetTok) return false;
+
+  for (const ally of combatants) {
+    if (ally.id === attacker.id || ally.id === target.id) continue;
+    if (!isTargetAllyOf(attacker, ally)) continue;
+    if (isCombatantDead(ally) || isCombatantIncapacitated(ally.conditions, ally.hp).incapacitated) continue;
+    const allyTok = findTokenForCombatant(ally, battleMap.tokens);
+    if (!allyTok) continue;
+    const dist = calcTokenDistanceFt(allyTok, targetTok, battleMap.gridSize);
+    if (dist <= 5) return true;
+  }
+  return false;
+}
+
+/** Unified dead-combatant check that works on BOTH DM (hp <= 0) and anti-spoiler PL (healthTier === 'dead') views. */
+export function isCombatantDead(c: Pick<Combatant, 'hp' | 'healthTier'>): boolean {
+  return c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0);
+}
+
+/** 5e Incapacitated check (HP <= 0, or Paralyzed / Unconscious / Stunned): forbids Actions, Bonus Actions & Reactions! */
+export function isCombatantIncapacitated(
+  conditions: string[] = [],
+  hp?: number
+): { incapacitated: boolean; reason?: string } {
+  if (hp !== undefined && hp <= 0) {
+    return { incapacitated: true, reason: '生命值归 0（昏迷濒死）' };
+  }
+  const culprit = conditions.find((c) => c === '麻痹' || c === '昏迷' || c === '眩晕');
+  if (culprit) {
+    return { incapacitated: true, reason: `陷入【${culprit}】（失能状态，无法执行动作、附赠动作或反应）` };
+  }
+  return { incapacitated: false };
+}
+
+/** PC & NPC are mutually allied; Monster is hostile to PC/NPC and allied with other Monsters. */
+export function isTargetAllyOf(actor: Combatant, target: Combatant): boolean {
+  const actorSide = actor.type === 'monster' ? 'monster' : 'party';
+  const targetSide = target.type === 'monster' ? 'monster' : 'party';
+  return actorSide === targetSide;
+}
+
+export function validateTargetDisposition5e(params: {
+  actionName: string;
+  actor: Combatant;
+  target: Combatant;
+  disposition: TargetDisposition5e;
+  allowDeadTarget?: boolean;
+}): TargetValidationResult {
+  const { actionName, actor, target, disposition, allowDeadTarget } = params;
+  const isSelf = actor.id === target.id;
+  const isAlly = isTargetAllyOf(actor, target);
+  const isDead = isCombatantDead(target);
+
+  if (disposition === 'self') {
+    if (!isSelf) {
+      return { ok: false, reason: `【${actionName}】仅可对自身释放` };
+    }
+    return { ok: true };
+  }
+
+  if (disposition === 'ally') {
+    if (!isAlly) {
+      return { ok: false, reason: `【${actionName}】仅可对盟友或自身释放，不能对敌对单位【${target.name}】使用` };
+    }
+    return { ok: true };
+  }
+
+  if (disposition === 'ally_other') {
+    if (isSelf) {
+      return { ok: false, reason: `【${actionName}】仅可对除自身以外的盟友释放` };
+    }
+    if (!isAlly) {
+      return { ok: false, reason: `【${actionName}】仅可对盟友释放，不能对敌对单位【${target.name}】使用` };
+    }
+    return { ok: true };
+  }
+
+  if (disposition === 'enemy') {
+    if (isSelf) {
+      return { ok: false, reason: `【${actionName}】不能以自身为目标` };
+    }
+    if (isAlly) {
+      return { ok: false, reason: `【${actionName}】仅可对敌对目标释放，不能对盟友【${target.name}】使用` };
+    }
+    if (!allowDeadTarget && isDead) {
+      return { ok: false, reason: `目标【${target.name}】已阵亡（0 HP），无法对其释放【${actionName}】` };
+    }
+    return { ok: true };
+  }
+
+  // 'any'
+  if (!allowDeadTarget && isDead && target.type === 'monster') {
+    return { ok: false, reason: `目标【${target.name}】已阵亡（0 HP），无法作为【${actionName}】目标` };
+  }
+  return { ok: true };
+}
+
+export interface OpportunityAttackEval {
+  ok: boolean;
+  reason?: string;
+  usedWindow?: boolean;
+  reachFt: number;
+  distanceFt?: number;
+}
+
+/**
+ * Unified 5e Opportunity Attack Pre-Condition Validator:
+ * 1) Attacker must not be Incapacitated (0 HP / Paralyzed / Unconscious / Stunned) or Blinded (must SEE mover)
+ * 2) Target must exist, be hostile (enemy), and alive (HP > 0)
+ * 3) Target must either be the mover of an active OA Window for this attacker, OR currently within attacker's melee reach (5ft/10ft)
+ */
+export function evaluateOpportunityAttack5e(params: {
+  attacker?: Combatant;
+  attackerConditions: string[];
+  attackerHp: number;
+  attackerReachFt: number;
+  target?: Combatant;
+  battleMap?: BattleMapState | null;
+  activeOaWindow?: OpportunityAttackWindow | null;
+}): OpportunityAttackEval {
+  const {
+    attacker,
+    attackerConditions,
+    attackerHp,
+    attackerReachFt,
+    target,
+    battleMap,
+    activeOaWindow,
+  } = params;
+  const reachFt = Math.max(5, attackerReachFt || 5);
+
+  const incap = isCombatantIncapacitated(attackerConditions, attackerHp);
+  if (incap.incapacitated) {
+    return { ok: false, reason: incap.reason, reachFt };
+  }
+  if (attackerConditions.includes('失明')) {
+    return { ok: false, reason: '处于【失明】状态无法看见目标离开触及，不能发动借机攻击', reachFt };
+  }
+  if (!target) {
+    return { ok: false, reason: '请先锁定 1 名处于近战触及内（或刚离开触及）的敌对目标', reachFt };
+  }
+  if (attacker) {
+    const disp = validateTargetDisposition5e({
+      actionName: '借机攻击',
+      actor: attacker,
+      target,
+      disposition: 'enemy',
+      allowDeadTarget: false,
+    });
+    if (!disp.ok) {
+      return { ok: false, reason: disp.reason, reachFt };
+    }
+  } else if (target.type !== 'monster') {
+    return { ok: false, reason: `借机攻击仅可对敌对目标发动，不能攻击盟友【${target.name}】`, reachFt };
+  } else if (isCombatantDead(target)) {
+    return { ok: false, reason: `目标【${target.name}】已阵亡，无法发动借机攻击`, reachFt };
+  }
+
+  // If server opened an active Opportunity Attack window for this exact mover & attacker -> VALID!
+  if (
+    activeOaWindow &&
+    attacker &&
+    activeOaWindow.moverCombatantId === target.id &&
+    activeOaWindow.eligibleCombatantIds.includes(attacker.id)
+  ) {
+    return { ok: true, usedWindow: true, reachFt };
+  }
+
+  // Otherwise check live Battle Map melee reach (5ft or 10ft Reach weapon)
+  if (battleMap && attacker) {
+    const aTok = findTokenForCombatant(attacker, battleMap.tokens);
+    const tTok = findTokenForCombatant(target, battleMap.tokens);
+    if (aTok && tTok) {
+      const dist = calcTokenDistanceFt(aTok, tTok, battleMap.gridSize);
+      if (dist > reachFt) {
+        return {
+          ok: false,
+          reason: `目标【${target.name}】距离 ${dist} 尺，超出近战触及（${reachFt} 尺）且未触发借机窗口`,
+          reachFt,
+          distanceFt: dist,
+        };
+      }
+      return { ok: true, reachFt, distanceFt: dist };
+    }
+  }
+
+  return { ok: true, reachFt };
+}
