@@ -2,9 +2,11 @@ import type { Server } from 'socket.io';
 import {
   ABILITY_LIST,
   applyDamageModifiers5e,
+  buildInjuryNarrative,
   calcAbilityMod,
   calcTokenDistanceFt,
   computeConcentrationDc,
+  computeCoverBonus5e,
   computeHealthTier,
   findTokenForCombatant,
   HEALTH_TIER_META,
@@ -80,7 +82,7 @@ function pruneStores(): void {
 }
 
 export function getEffectiveAc(c: Combatant): number {
-  return (c.ac ?? 10) + (c.tempAcBonus ?? 0);
+  return (c.ac ?? 10) + (c.tempAcBonus ?? 0) + computeCoverBonus5e(c.cover);
 }
 
 /** Checks creature conditionImmunities before automatically applying a condition. */
@@ -90,6 +92,47 @@ export function isCombatantImmuneToCondition(target: Combatant, cond: string): b
     ...(target.statBlock?.conditionImmunities || []),
   ]);
   return imm.has(cond);
+}
+
+/** Releases anyone currently grappled by `grappler` when grappler dies or becomes incapacitated (5e PHB p.290). */
+export function releaseGrapplesHeldBy(
+  io: Server,
+  room: ServerRoomState,
+  grappler: Combatant
+): void {
+  const released: string[] = [];
+  for (const other of room.combat.combatants) {
+    if (other.grappledBy?.combatantId === grappler.id) {
+      other.grappledBy = undefined;
+      if (other.conditions.includes('被擒抱')) {
+        other.conditions = other.conditions.filter((c) => c !== '被擒抱');
+        if (other.type === 'pc' && other.ownerClientId) {
+          const member = room.members[other.ownerClientId];
+          if (member?.characterSummary) member.characterSummary.conditions = other.conditions;
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:condition-delta', {
+              add: [],
+              remove: ['被擒抱'],
+              conditions: other.conditions,
+            });
+          }
+        }
+      }
+      released.push(other.name);
+    }
+  }
+  if (released.length > 0) {
+    broadcastCombat(io, room);
+    appendLog(io, room, {
+      id: `grapple-rel-${Date.now()}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: 'public',
+      senderName: '状态结算',
+      senderRole: 'DM',
+      content: `🔓【${grappler.name}】失能或倒下，被其擒抱的【${released.join('、')}】已自动挣脱【被擒抱】状态！`,
+    });
+  }
 }
 
 export function applyConditionRespectingImmunity(
@@ -118,7 +161,18 @@ export function applyConditionRespectingImmunity(
     condSet.delete('专注');
   }
   target.conditions = Array.from(condSet);
+  if ((cond === '被擒抱' || cond === '束缚') && !target.grappledBy) {
+    const dcMatch = /DC\s*(\d+)/i.exec(effectName);
+    target.grappledBy = {
+      name: effectName,
+      escapeDc: dcMatch ? parseInt(dcMatch[1], 10) : 13,
+    };
+  }
   broadcastCombat(io, room);
+
+  if (INCAPACITATING_CONDITIONS.includes(cond)) {
+    releaseGrapplesHeldBy(io, room, target);
+  }
 
   if (target.type === 'pc' && target.ownerClientId) {
     const member = room.members[target.ownerClientId];
@@ -264,6 +318,9 @@ export function applyHpDeltaToCombatant(
   let regenSuppressedNote = '';
   let maxHpReducedNote = '';
 
+  let massiveDamageKill = false;
+  const prevTier = target.healthTier;
+
   if (effectiveDelta < 0) {
     const dmgAmt = Math.abs(effectiveDelta);
     if (oldHp === 0 && target.type === 'pc' && dmgAmt > 0) {
@@ -286,6 +343,9 @@ export function applyHpDeltaToCombatant(
       const absorbed = Math.min(nextTemp, remaining);
       nextTemp -= absorbed;
       remaining -= absorbed;
+    }
+    if (target.type === 'pc' && oldHp > 0 && remaining - oldHp >= maxHp && maxHp > 0) {
+      massiveDamageKill = true;
     }
     nextHp = Math.max(0, oldHp - remaining);
 
@@ -335,6 +395,10 @@ export function applyHpDeltaToCombatant(
 
   broadcastCombat(io, room);
 
+  if (oldHp > 0 && nextHp === 0) {
+    releaseGrapplesHeldBy(io, room, target);
+  }
+
   if (target.type === 'pc' && target.ownerClientId) {
     const member = room.members[target.ownerClientId];
     if (member) {
@@ -358,6 +422,11 @@ export function applyHpDeltaToCombatant(
           io.to(member.socketId).emit('character:death-save-damage', {
             failuresToAdd: zeroHpDeathSaveFails,
             reason: reasonLabel,
+          });
+        }
+        if (massiveDamageKill) {
+          io.to(member.socketId).emit('character:instant-death', {
+            reason: `巨额伤害即死（PHB p.197）：溢出伤害达到或超过最大生命值 ${maxHp}！`,
           });
         }
       }
@@ -405,6 +474,17 @@ export function applyHpDeltaToCombatant(
     });
   } else if (delta < 0) {
     const dmgDisplay = Math.abs(effectiveDelta);
+    const narrativeLine =
+      room.houseRules?.narrativeLogEnabled !== false && dmgDisplay > 0
+        ? buildInjuryNarrative(target, prevTier, target.healthTier, opts?.damageType)
+        : null;
+    const baseText =
+      dmgDisplay === 0 && modTag === 'immune'
+        ? `🛡️【${target.name}】免疫此次${reasonLabel}（伤害为 0）！${statusText}`
+        : `⚔️【${target.name}】受到 ${dmgDisplay} 点${reasonLabel}${modSuffix}！${statusText}`;
+    const massiveNote = massiveDamageKill
+      ? `\n☠️【巨额伤害即死 (PHB p.197)】溢出伤害 ≥ 最大生命值（${maxHp}），【${target.name}】当场陨落！`
+      : '';
     appendLog(io, room, {
       id: logId,
       timestamp: Date.now(),
@@ -412,10 +492,7 @@ export function applyHpDeltaToCombatant(
       visibility: target.isHidden ? 'dm' : 'public',
       senderName: '战斗自动结算',
       senderRole: 'DM',
-      content:
-        dmgDisplay === 0 && modTag === 'immune'
-          ? `🛡️【${target.name}】免疫此次${reasonLabel}（伤害为 0）！${statusText}`
-          : `⚔️【${target.name}】受到 ${dmgDisplay} 点${reasonLabel}${modSuffix}！${statusText}`,
+      content: `${baseText}${narrativeLine ? `\n📖 ${narrativeLine}` : ''}${massiveNote}`,
       meta: {
         undoToken,
         damageModifierTag: modTag,
@@ -666,7 +743,8 @@ function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
     hasMagicRes ||
     (saveAbility === 'dex' && conds.has('回避')) ||
     (saveAbility === 'str' && conds.has('狂暴'));
-  const hasDis = saveAbility === 'dex' && conds.has('束缚');
+  const hasDis =
+    (saveAbility === 'dex' && conds.has('束缚')) || (target.exhaustion || 0) >= 3;
   if (hasAdv && !hasDis) return { adv: 'advantage', magicResistanceAdv: hasMagicRes };
   if (hasDis && !hasAdv) return { adv: 'disadvantage' };
   return { adv: 'normal' };
@@ -842,8 +920,10 @@ export function initiateSaveBatch(
           content: `❌【${target.name}】${saveCheck.autoFail}（对抗${opts.effectName}）！`,
         });
       } else {
+        const coverDex = opts.saveAbility === 'dex' ? computeCoverBonus5e(target.cover) : 0;
         const saveBonus =
-          sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility]);
+          (sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility])) +
+          coverDex;
         const roll = rollDiceExpression(
           `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}`,
           saveCheck.adv
@@ -857,7 +937,7 @@ export function initiateSaveBatch(
           visibility: target.isHidden ? 'dm' : 'public',
           senderName: target.name,
           senderRole: 'DM',
-          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}）`,
+          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}）`,
           roll,
           meta: { dcTarget: opts.saveDc, dcSuccess: success },
         });
@@ -875,6 +955,14 @@ export function initiateSaveBatch(
     });
 
     if (!success) {
+      if (opts.contestedKind === 'grapple') {
+        const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
+        target.grappledBy = {
+          combatantId: srcCmb?.id,
+          name: opts.sourceName,
+          escapeDc: opts.saveDc,
+        };
+      }
       if (opts.applyConditionOnFail) {
         const applied = applyConditionRespectingImmunity(
           io,
@@ -968,6 +1056,15 @@ export function recordPcSaveResultInBatch(
   if (!success) {
     const pcTarget = room.combat.combatants.find((c) => c.id === entry.combatantId);
     if (pcTarget) {
+      if (batch.contestedKind === 'grapple') {
+        const srcCmb = room.combat.combatants.find((c) => c.name === batch.sourceName);
+        pcTarget.grappledBy = {
+          combatantId: srcCmb?.id,
+          name: batch.sourceName,
+          escapeDc: batch.saveDc,
+        };
+        broadcastCombat(io, room);
+      }
       if (batch.reduceMaxHpAmount && batch.reduceMaxHpAmount > 0) {
         const oldMax = pcTarget.maxHp ?? pcTarget.hp ?? 10;
         const oldHp = pcTarget.hp ?? oldMax;
@@ -1216,8 +1313,10 @@ export function resolveTargetSavingThrow(
       content: `❌【${target.name}】${saveCheck.autoFail}（对抗${opts.effectName}）！`,
     });
   } else {
+    const coverDex = opts.saveAbility === 'dex' ? computeCoverBonus5e(target.cover) : 0;
     const saveBonus =
-      sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility]);
+      (sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility])) +
+      coverDex;
     const expr = `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}`;
     const saveRoll = rollDiceExpression(expr, saveCheck.adv);
     success = saveRoll.total >= opts.saveDc;
@@ -1229,7 +1328,7 @@ export function resolveTargetSavingThrow(
       visibility: target.isHidden ? 'dm' : 'public',
       senderName: target.name,
       senderRole: 'DM',
-      title: `${abLabel}豁免（对抗${opts.effectName}）`,
+      title: `${abLabel}豁免（对抗${opts.effectName}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}）`,
       roll: saveRoll,
       meta: {
         dcTarget: opts.saveDc,

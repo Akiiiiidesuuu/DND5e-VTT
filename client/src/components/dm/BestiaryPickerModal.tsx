@@ -599,11 +599,11 @@ export const BestiaryPickerModal: React.FC = () => {
 
             {/* Spawn Instance Configuration */}
             <div className="space-y-3 rounded-xl border border-obsidian-700 bg-obsidian-950/60 p-3">
-              <div className="font-bold text-slate-200">召唤配置（可微调数值并批量投放）</div>
+              <div className="font-bold text-slate-200">召唤配置</div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <label className="block sm:col-span-2">
-                  <span className="text-[10px] text-slate-400">名称（数量 &gt; 1 自动编号）</span>
+                  <span className="text-[10px] text-slate-400">名称</span>
                   <input
                     type="text"
                     value={spawnName}

@@ -38,6 +38,7 @@ import {
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
+import { RichTooltip } from '../common/RichTooltip';
 
 export const LevelUpModal: React.FC<{
   open: boolean;
@@ -986,7 +987,9 @@ export const LevelUpModal: React.FC<{
                           }`}
                         >
                           <div className="font-bold">{sp.name}</div>
-                          <p className="line-clamp-1 text-[10px] text-slate-400">{sp.summary}</p>
+                          <RichTooltip title={sp.name} meta={sp.range} content={sp.summary}>
+                            <p className="line-clamp-1 text-[10px] text-slate-400">{sp.summary}</p>
+                          </RichTooltip>
                         </button>
                       );
                     })}
@@ -1186,7 +1189,13 @@ export const LevelUpModal: React.FC<{
                             <span className="font-bold">{sp.name}</span>
                             {sp.concentration && <Flame className="h-3 w-3 text-amber-400" />}
                           </div>
-                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">{sp.summary}</p>
+                          <RichTooltip
+                            title={sp.name}
+                            meta={`${sp.level === 0 ? '戏法' : `${sp.level} 环`}${sp.range ? ` · ${sp.range}` : ''}${sp.concentration ? ' · 专注' : ''}`}
+                            content={sp.summary}
+                          >
+                            <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">{sp.summary}</p>
+                          </RichTooltip>
                         </button>
                       );
                     })}
@@ -1237,7 +1246,13 @@ export const LevelUpModal: React.FC<{
                             </span>
                             {sp.concentration && <Flame className="h-3 w-3 text-amber-400" />}
                           </div>
-                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">{sp.summary}</p>
+                          <RichTooltip
+                            title={sp.name}
+                            meta={`${sp.level === 0 ? '戏法' : `${sp.level} 环`}${sp.range ? ` · ${sp.range}` : ''}${sp.concentration ? ' · 专注' : ''}`}
+                            content={sp.summary}
+                          >
+                            <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">{sp.summary}</p>
+                          </RichTooltip>
                         </button>
                       );
                     })}
@@ -1283,7 +1298,13 @@ export const LevelUpModal: React.FC<{
                         <span>{sp.name}</span>
                         <span className="text-[10px] text-gold-300">{sp.level === 0 ? '戏法' : `${sp.level}环`}</span>
                       </div>
-                      <p className="line-clamp-1 text-[10px] text-slate-400">{sp.summary}</p>
+                      <RichTooltip
+                        title={sp.name}
+                        meta={`${sp.level === 0 ? '戏法' : `${sp.level} 环`}${sp.range ? ` · ${sp.range}` : ''}`}
+                        content={sp.summary}
+                      >
+                        <p className="line-clamp-1 text-[10px] text-slate-400">{sp.summary}</p>
+                      </RichTooltip>
                     </button>
                   );
                 })}

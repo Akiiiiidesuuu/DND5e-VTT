@@ -42,6 +42,11 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       healthTier,
       conditions: combatant.conditions,
       turnEconomy: combatant.turnEconomy,
+      grappledBy: combatant.grappledBy,
+      helpedBy: combatant.helpedBy,
+      readiedAction: combatant.readiedAction,
+      cover: combatant.cover,
+      exhaustion: combatant.exhaustion,
       isHidden: false,
     };
   }
@@ -82,6 +87,7 @@ export function sanitizeRoomForRole(room: ServerRoomState, role: MemberRole): Cl
     combat: sanitizeCombatForRole(room.combat, role),
     logs: role === 'DM' ? room.logs : room.logs.filter((l) => l.visibility === 'public'),
     publishedHandouts: room.publishedHandouts,
+    houseRules: room.houseRules,
   };
 
   if (role === 'DM') {

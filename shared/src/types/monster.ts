@@ -105,6 +105,10 @@ export interface MonsterStatBlock {
   hasEvasion?: boolean;
   /** Legendary Resistance uses per day (e.g. 3 for Lich / Adult Red Dragon) */
   legendaryResistancesMax?: number;
+  /** Legendary Action points per round (e.g. 3 for Lich / Adult Red Dragon / Vampire) */
+  legendaryActionsMax?: number;
+  /** Structured off-turn Legendary Actions available at end of another creature's turn */
+  legendaryActions?: Array<MonsterAction & { legendaryCost: number }>;
   /** Death Burst triggered automatically when creature drops to 0 HP (e.g. Balor Death Throes) */
   deathBurst?: {
     name: string;

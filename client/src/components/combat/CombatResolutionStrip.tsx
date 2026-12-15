@@ -757,8 +757,8 @@ export const PendingActionStrip: React.FC = () => {
             <span className="font-bold text-amber-100">{activeStrikeQueue.label}</span>
             <span className="text-[11px] text-slate-300">
               {primaryTarget
-                ? `当前锁定：【${primaryTarget.name}】（可随时切换目标）`
-                : '请先锁定 1 名目标（支持每次击打切换不同目标）'}
+                ? `当前锁定：【${primaryTarget.name}】`
+                : '请先锁定 1 名目标'}
             </span>
             <span className="font-mono text-[10px] text-rose-300">
               伤害 {activeStrikeQueue.damageExpr} {activeStrikeQueue.damageType}

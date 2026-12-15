@@ -5,6 +5,7 @@ import {
   type CharacterSummary,
   type ConditionTag,
   type MemberRole,
+  type RoomHouseRules,
   type RoomSnapshotExport,
 } from '@dnd-vtt/shared';
 import { roomManager } from '../store/roomManager.js';
@@ -140,6 +141,9 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         if (summary.resistances !== undefined) c.resistances = summary.resistances;
         if (summary.immunities !== undefined) c.immunities = summary.immunities;
         if (summary.vulnerabilities !== undefined) c.vulnerabilities = summary.vulnerabilities;
+        if (summary.exhaustion !== undefined) c.exhaustion = summary.exhaustion;
+        if (summary.cover !== undefined) c.cover = summary.cover;
+        if (summary.concentrationSpell !== undefined) c.concentrationSpell = summary.concentrationSpell;
         c.initBonus = summary.initBonus;
         if (summary.speed && c.turnEconomy) {
           c.turnEconomy.maxMovement = summary.speed;
@@ -208,6 +212,51 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
     }
   });
+
+  socket.on(
+    'room:update-house-rules',
+    (
+      payload: { patch: Partial<RoomHouseRules> },
+      ack?: (res: { ok: boolean; houseRules?: RoomHouseRules; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.patch) {
+        ack?.({ ok: false, error: '仅 DM 可调整房规开关' });
+        return;
+      }
+      const { room } = ctx;
+      room.houseRules = {
+        ...room.houseRules,
+        ...payload.patch,
+      };
+      io.to(allChannel(room.roomCode)).emit('room:house-rules-updated', {
+        houseRules: room.houseRules,
+      });
+      const summaryParts: string[] = [];
+      if (payload.patch.narrativeLogEnabled !== undefined) {
+        summaryParts.push(
+          `战报画面描写：${room.houseRules.narrativeLogEnabled ? '已开启' : '已关闭'}`
+        );
+      }
+      if (payload.patch.potionBonusAction !== undefined) {
+        summaryParts.push(
+          `喝药动作经济：${room.houseRules.potionBonusAction ? '附赠动作 (BG3/2024)' : '标准动作 (2014 PHB)'}`
+        );
+      }
+      if (summaryParts.length > 0) {
+        appendLog(io, room, {
+          id: `hr-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: 'DM 房规设置',
+          senderRole: 'DM',
+          content: `⚖️ DM 更新了房间规则：${summaryParts.join(' · ')}`,
+        });
+      }
+      ack?.({ ok: true, houseRules: room.houseRules });
+    }
+  );
 
   socket.on(
     'room:export-snapshot',

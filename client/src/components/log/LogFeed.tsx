@@ -12,6 +12,7 @@ import {
 import { formatSigned, getCharacterSaveBonus5e, type LogEntry } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
+import { RichTooltip } from '../common/RichTooltip';
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -144,7 +145,9 @@ const LogCard: React.FC<{
           </span>
           <span className="text-[10px] text-slate-400">{formatTime(entry.timestamp)}</span>
         </div>
-        <p className="line-clamp-3 whitespace-pre-wrap text-xs text-slate-300">{entry.content}</p>
+        <RichTooltip title={entry.title} content={entry.content}>
+          <p className="line-clamp-3 whitespace-pre-wrap text-xs text-slate-300">{entry.content}</p>
+        </RichTooltip>
       </div>
     );
   }

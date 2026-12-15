@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { RoomSnapshotExport, ServerRoomState } from '@dnd-vtt/shared';
+import { DEFAULT_ROOM_HOUSE_RULES, type RoomSnapshotExport, type ServerRoomState } from '@dnd-vtt/shared';
 
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -49,6 +49,7 @@ class RoomManager {
         },
       ],
       publishedHandouts: [],
+      houseRules: { ...DEFAULT_ROOM_HOUSE_RULES },
       module: null,
       activeSceneId: null,
     };

@@ -4,14 +4,18 @@ import {
   buildClassFeatureKit,
   calcAbilityMod,
   calcProficiencyBonus,
+  computeEquipmentDerivedStats5e,
   createDefaultCharacter,
   createDefaultTurnEconomy,
+  createStarterInventory,
+  DEFAULT_ROOM_HOUSE_RULES,
   evaluateActionRange5e,
   formatSigned,
   getBarbarianRageDamageBonus,
   getBardInspirationDie,
   getCharacterInitBonus5e,
   getCharacterMeleeReachFt,
+  getCharacterSkillBonus5e,
   getExtraAttackCountForClassLevel,
   getMonkUnarmedDamageExpr,
   getSuperiorityDie,
@@ -35,6 +39,7 @@ import {
   type CombatState,
   type ConcentrationPromptPayload,
   type ConditionTag,
+  type InventoryItem,
   type LogEntry,
   type MapPingPayload,
   type MapToken,
@@ -43,6 +48,7 @@ import {
   type OpportunityAttackWindow,
   type ParsedRange,
   type PublishedHandout,
+  type RoomHouseRules,
   type RoomMember,
   type SpellLevel,
   type TargetDisposition5e,
@@ -100,13 +106,19 @@ function loadSavedCharacter(): CharacterSheet {
           knownSpells: Array.isArray(parsed.knownSpells) ? parsed.knownSpells : [],
           featureActions: Array.isArray(parsed.featureActions) ? parsed.featureActions : [],
           conditions: Array.isArray(parsed.conditions) ? parsed.conditions : [],
+          exhaustion: typeof parsed.exhaustion === 'number' ? parsed.exhaustion : 0,
+          inventory: Array.isArray(parsed.inventory) ? parsed.inventory : createStarterInventory(),
         };
       }
     }
   } catch {
     // ignore
   }
-  return createDefaultCharacter();
+  return {
+    ...createDefaultCharacter(),
+    exhaustion: 0,
+    inventory: createStarterInventory(),
+  };
 }
 
 export function loadSavedDmModule(): ModulePackage | null {
@@ -259,6 +271,7 @@ interface VttStore {
   combat: CombatState;
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
+  houseRules: RoomHouseRules;
   module: ModulePackage | null;
   activeSceneId: string | null;
 
@@ -271,6 +284,7 @@ interface VttStore {
   pendingCheckRequests: CheckRequestPayload[];
   requestCheckModalOpen: boolean;
   bestiaryModalOpen: boolean;
+  dmOverrideTargetId: string | null;
   inspectedMonsterId: string | null;
   selectedTargetId: string | null;
   selectedTargetIds: string[];
@@ -305,6 +319,14 @@ interface VttStore {
   dismissCheckRequest: (id: string) => void;
   setRequestCheckModalOpen: (open: boolean) => void;
   setBestiaryModalOpen: (open: boolean) => void;
+  setDmOverrideTargetId: (id: string | null) => void;
+  updateHouseRules: (patch: Partial<RoomHouseRules>) => void;
+  addInventoryItem: (item: Omit<InventoryItem, 'id'>) => void;
+  removeInventoryItem: (itemId: string) => void;
+  toggleEquipItem: (itemId: string) => void;
+  toggleAttuneItem: (itemId: string) => void;
+  consumeInventoryItem: (itemId: string) => void;
+  setCharacterExhaustion: (level: number) => void;
   setInspectedMonsterId: (id: string | null) => void;
   setSelectedTargetId: (id: string | null) => void;
   toggleSelectedTarget: (id: string, multi?: boolean) => void;
@@ -373,6 +395,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   combat: { round: 1, activeTurnIndex: -1, combatants: [] },
   logs: [],
   publishedHandouts: [],
+  houseRules: { ...DEFAULT_ROOM_HOUSE_RULES },
   module: null,
   activeSceneId: null,
 
@@ -384,6 +407,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   pendingCheckRequests: [],
   requestCheckModalOpen: false,
   bestiaryModalOpen: false,
+  dmOverrideTargetId: null,
   inspectedMonsterId: null,
   selectedTargetId: null,
   selectedTargetIds: [],
@@ -444,6 +468,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     socket.on('room:members-updated', ({ members }: { members: RoomMember[] }) => {
       set({ members });
+    });
+
+    socket.on('room:house-rules-updated', ({ houseRules }: { houseRules: RoomHouseRules }) => {
+      set({ houseRules });
     });
 
     socket.on('log:append', ({ entry }: { entry: LogEntry }) => {
@@ -812,6 +840,128 @@ export const useVttStore = create<VttStore>((set, get) => ({
       }
     });
 
+    socket.on('character:stabilized', (payload?: { byName?: string; viaKit?: boolean }) => {
+      set((s) => {
+        const nextChar: CharacterSheet = {
+          ...s.character,
+          deathSaves: {
+            ...s.character.deathSaves,
+            stable: true,
+          },
+          updatedAt: Date.now(),
+        };
+        try {
+          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
+        } catch {
+          // ignore
+        }
+        return { character: nextChar };
+      });
+      get().pushToast(
+        `🩹 【${payload?.byName || '队友'}】${payload?.viaKit ? '使用治疗包' : ''}成功稳定了你的伤势，脱离死亡豁免！`,
+        'gold'
+      );
+    });
+
+    socket.on('character:instant-death', (payload?: { reason?: string }) => {
+      set((s) => {
+        const nextChar: CharacterSheet = {
+          ...s.character,
+          hp: { ...s.character.hp, current: 0 },
+          deathSaves: { successes: 0, failures: 3, stable: false },
+          updatedAt: Date.now(),
+        };
+        try {
+          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
+        } catch {
+          // ignore
+        }
+        return { character: nextChar };
+      });
+      get().pushToast(`☠️ ${payload?.reason || '巨额伤害导致角色当场陨落！'}`, 'error');
+    });
+
+    socket.on(
+      'character:dm-override',
+      (payload: {
+        hp?: number;
+        maxHp?: number;
+        tempHp?: number;
+        ac?: number;
+        speed?: number;
+        exhaustion?: number;
+        conditions?: string[];
+        inspiration?: boolean;
+        giveItem?: InventoryItem;
+        note?: string;
+      }) => {
+        set((s) => {
+          const prev = s.character;
+          let nextInv = prev.inventory || [];
+          if (payload.giveItem) {
+            const existing = nextInv.find(
+              (i) => i.name === payload.giveItem!.name && i.kind === 'consumable'
+            );
+            if (existing) {
+              nextInv = nextInv.map((i) =>
+                i.id === existing.id
+                  ? { ...i, quantity: i.quantity + (payload.giveItem!.quantity || 1) }
+                  : i
+              );
+            } else {
+              nextInv = [
+                ...nextInv,
+                {
+                  ...payload.giveItem,
+                  id:
+                    payload.giveItem.id ||
+                    `gift-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                },
+              ];
+            }
+          }
+          const nextHp = payload.hp !== undefined ? payload.hp : prev.hp.current;
+          const nextMaxHp = payload.maxHp !== undefined ? payload.maxHp : prev.hp.max;
+          const nextTemp = payload.tempHp !== undefined ? payload.tempHp : prev.hp.temp;
+          const nextChar: CharacterSheet = {
+            ...prev,
+            hp: { current: nextHp, max: nextMaxHp, temp: nextTemp },
+            ac: payload.ac !== undefined ? payload.ac : prev.ac,
+            speed: payload.speed !== undefined ? payload.speed : prev.speed,
+            exhaustion: payload.exhaustion !== undefined ? payload.exhaustion : prev.exhaustion,
+            conditions: payload.conditions !== undefined ? payload.conditions : prev.conditions,
+            concentrating:
+              payload.conditions !== undefined
+                ? payload.conditions.includes('专注')
+                : prev.concentrating,
+            inspiration:
+              payload.inspiration !== undefined ? payload.inspiration : prev.inspiration,
+            inventory: nextInv,
+            deathSaves:
+              nextHp > 0
+                ? { successes: 0, failures: 0, stable: false }
+                : prev.deathSaves,
+            updatedAt: Date.now(),
+          };
+          try {
+            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
+          } catch {
+            // ignore
+          }
+          return { character: nextChar };
+        });
+        const msgs: string[] = [];
+        if (payload.inspiration) msgs.push('获得 DM 授予的【激励点】');
+        if (payload.giveItem)
+          msgs.push(`收到道具【${payload.giveItem.name} ×${payload.giveItem.quantity}】`);
+        if (payload.note) msgs.push(payload.note);
+        get().pushToast(
+          msgs.length > 0 ? `🎛️ DM 裁决：${msgs.join(' · ')}` : '🎛️ DM 调整了你的角色状态数值',
+          'gold'
+        );
+      }
+    );
+
     socket.on('log:undone', ({ logId }: { logId: string }) => {
       set((s) => ({
         logs: s.logs.map((entry) =>
@@ -843,6 +993,163 @@ export const useVttStore = create<VttStore>((set, get) => ({
     })),
   setRequestCheckModalOpen: (requestCheckModalOpen) => set({ requestCheckModalOpen }),
   setBestiaryModalOpen: (bestiaryModalOpen) => set({ bestiaryModalOpen }),
+  setDmOverrideTargetId: (dmOverrideTargetId) => set({ dmOverrideTargetId }),
+  updateHouseRules: (patch) => {
+    getSocket().emit(
+      'room:update-house-rules',
+      { patch },
+      (res: { ok: boolean; houseRules?: RoomHouseRules; error?: string }) => {
+        if (res?.ok && res.houseRules) {
+          set({ houseRules: res.houseRules });
+        } else if (res?.error) {
+          get().pushToast(res.error, 'error');
+        }
+      }
+    );
+  },
+  addInventoryItem: (item) => {
+    get().updateCharacter((prev) => {
+      const inv = prev.inventory || [];
+      if (item.kind === 'consumable') {
+        const existing = inv.find((i) => i.name === item.name && i.kind === 'consumable');
+        if (existing) {
+          return {
+            ...prev,
+            inventory: inv.map((i) =>
+              i.id === existing.id ? { ...i, quantity: i.quantity + (item.quantity || 1) } : i
+            ),
+          };
+        }
+      }
+      return {
+        ...prev,
+        inventory: [
+          ...inv,
+          {
+            ...item,
+            id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          },
+        ],
+      };
+    });
+  },
+  removeInventoryItem: (itemId) => {
+    get().updateCharacter((prev) => {
+      const nextInv = (prev.inventory || []).filter((i) => i.id !== itemId);
+      const nextChar: CharacterSheet = {
+        ...prev,
+        inventory: nextInv,
+        attacks: (prev.attacks || []).filter((a) => a.id !== `eq-${itemId}`),
+      };
+      const derived = computeEquipmentDerivedStats5e(nextChar);
+      if (derived.computedAc !== null) nextChar.ac = derived.computedAc;
+      return nextChar;
+    });
+  },
+  toggleEquipItem: (itemId) => {
+    const state = get();
+    const target = (state.character.inventory || []).find((i) => i.id === itemId);
+    if (!target || target.kind === 'consumable') return;
+    const equipping = !target.equipped;
+
+    state.updateCharacter((prev) => {
+      const prevDerived = computeEquipmentDerivedStats5e(prev);
+      const nextInv = (prev.inventory || []).map((i) => {
+        if (i.id === itemId) {
+          return {
+            ...i,
+            equipped: equipping,
+            // Auto-attune if equipping a wondrous item and attunement slots < 3
+            attuned:
+              equipping && i.requiresAttunement && prevDerived.attunedCount < 3
+                ? true
+                : i.attuned,
+          };
+        }
+        // Only one armor or one shield equipped at a time
+        if (equipping && target.kind === 'armor' && i.kind === 'armor' && i.equipped) {
+          return { ...i, equipped: false };
+        }
+        if (equipping && target.kind === 'shield' && i.kind === 'shield' && i.equipped) {
+          return { ...i, equipped: false };
+        }
+        return i;
+      });
+
+      const nextChar: CharacterSheet = { ...prev, inventory: nextInv };
+      const nextDerived = computeEquipmentDerivedStats5e(nextChar);
+
+      // Sync AC if wearing armor/shield/AC wondrous
+      if (nextDerived.computedAc !== null) {
+        nextChar.ac = nextDerived.computedAc;
+      }
+
+      // Sync speed delta from boots/wondrous items
+      const speedDelta = nextDerived.speedBonus - prevDerived.speedBonus;
+      if (speedDelta !== 0) {
+        nextChar.speed = Math.max(5, (prev.speed || 30) + speedDelta);
+      }
+
+      // Sync equipped weapon into attacks list cleanly (remove unequipped eq-* items, add equipped ones)
+      const manualAttacks = (prev.attacks || []).filter((a) => !a.id.startsWith('eq-'));
+      nextChar.attacks = [...manualAttacks, ...nextDerived.equippedWeaponAttacks];
+
+      return nextChar;
+    });
+    state.pushToast(
+      equipping ? `🛡️ 已装备【${target.name}】，属性与动作栏已自动联动！` : `已卸下【${target.name}】`,
+      equipping ? 'gold' : 'info'
+    );
+  },
+  toggleAttuneItem: (itemId) => {
+    const state = get();
+    const inv = state.character.inventory || [];
+    const target = inv.find((i) => i.id === itemId);
+    if (!target || !target.requiresAttunement) return;
+    const nextAttune = !target.attuned;
+    const curCount = inv.filter((i) => i.attuned).length;
+    if (nextAttune && curCount >= 3) {
+      state.pushToast('🚫 5e 规则：每名角色最多同时同调 3 件魔法物品！', 'error');
+      return;
+    }
+    state.updateCharacter((prev) => {
+      const prevDerived = computeEquipmentDerivedStats5e(prev);
+      const nextInv = (prev.inventory || []).map((i) =>
+        i.id === itemId ? { ...i, attuned: nextAttune } : i
+      );
+      const nextChar: CharacterSheet = { ...prev, inventory: nextInv };
+      const nextDerived = computeEquipmentDerivedStats5e(nextChar);
+      if (nextDerived.computedAc !== null) nextChar.ac = nextDerived.computedAc;
+      const speedDelta = nextDerived.speedBonus - prevDerived.speedBonus;
+      if (speedDelta !== 0) nextChar.speed = Math.max(5, (prev.speed || 30) + speedDelta);
+      return nextChar;
+    });
+    state.pushToast(
+      nextAttune ? `✨ 已同调【${target.name}】（${curCount + 1}/3）` : `已解除【${target.name}】同调`,
+      'gold'
+    );
+  },
+  consumeInventoryItem: (itemId) => {
+    get().updateCharacter((prev) => ({
+      ...prev,
+      inventory: (prev.inventory || [])
+        .map((i) => (i.id === itemId ? { ...i, quantity: i.quantity - 1 } : i))
+        .filter((i) => i.quantity > 0),
+    }));
+  },
+  setCharacterExhaustion: (level) => {
+    const clamped = Math.max(0, Math.min(6, Math.floor(level)));
+    get().updateCharacter((prev) => {
+      const conds = new Set(prev.conditions || []);
+      if (clamped > 0) conds.add('力竭');
+      else conds.delete('力竭');
+      return {
+        ...prev,
+        exhaustion: clamped,
+        conditions: Array.from(conds),
+      };
+    });
+  },
   setInspectedMonsterId: (inspectedMonsterId) => set({ inspectedMonsterId }),
   setSelectedTargetId: (selectedTargetId) =>
     set({
@@ -955,8 +1262,9 @@ export const useVttStore = create<VttStore>((set, get) => ({
     const myId = state.findMyPcCombatantId();
     const isMyTurn = state.isMyPcActiveTurn();
 
-    // Outside own turn during active combat: ONLY Reaction actions/spells are permitted!
+    // Outside own turn during active combat: ONLY Reaction or triggered Free actions (e.g. Ready attack) are permitted!
     if (!isMyTurn) {
+      if (cost === 'free') return true;
       if (cost !== 'reaction') return false;
       if (!myId) return true;
       const me = state.combat.combatants.find((c) => c.id === myId);
@@ -995,7 +1303,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
     const myId = state.findMyPcCombatantId();
     const isMyTurn = state.isMyPcActiveTurn();
 
-    if (!isMyTurn && cost !== 'reaction') {
+    if (!isMyTurn && cost !== 'reaction' && cost !== 'free') {
       const active = state.combat.combatants[state.combat.activeTurnIndex];
       state.pushToast(
         `⏳ 当前是【${active?.name || '他人'}】的回合，非己方回合仅可使用反应动作！`,
@@ -1991,6 +2299,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
       condSet.delete('专注');
     }
     const traits = inferCharacterDamageTraits(character);
+    const eqDerived = computeEquipmentDerivedStats5e(character);
+    const mergedResistances = Array.from(
+      new Set([...(traits.resistances || []), ...eqDerived.resistances])
+    );
     getSocket().emit('character:sync-summary', {
       name: character.name,
       className: character.className,
@@ -2004,9 +2316,12 @@ export const useVttStore = create<VttStore>((set, get) => ({
       meleeReachFt: getCharacterMeleeReachFt(character),
       speed: character.speed,
       initBonus,
+      passivePerception: 10 + getCharacterSkillBonus5e(character, 'perception').bonus,
+      exhaustion: character.exhaustion || 0,
       concentrating: condSet.has('专注'),
+      concentrationSpell: character.concentrationSpell || '',
       conditions: Array.from(condSet),
-      resistances: traits.resistances,
+      resistances: mergedResistances,
       immunities: traits.immunities,
       vulnerabilities: traits.vulnerabilities,
     });
@@ -2069,6 +2384,7 @@ function applyRoomSnapshot(
     combat: state.combat,
     logs: state.logs,
     publishedHandouts: state.publishedHandouts,
+    houseRules: state.houseRules || { ...DEFAULT_ROOM_HOUSE_RULES },
     ...(state.module !== undefined ? { module: state.module } : {}),
     ...(state.activeSceneId !== undefined ? { activeSceneId: state.activeSceneId } : {}),
   });

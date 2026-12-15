@@ -32,8 +32,10 @@ import {
   getChampionCritThreshold5e,
   getCharacterMeleeReachFt,
   getCharacterSkillBonus5e,
+  getExhaustionEffects5e,
   getMonkUnarmedDamageExpr,
   hasPackTacticsAdvantage5e,
+  hasReliableTalent5e,
   inferAttackRangeFt,
   inferMultiattackCount,
   isCombatantDead,
@@ -42,6 +44,7 @@ import {
   resolveMonsterActionTargetSpec,
   resolveMonsterStatBlock,
   resolveSpellMeta5e,
+  validateGrappleOrShoveSize5e,
   validateManualTargets5e,
   validateTargetDisposition5e,
   type ActionCostType,
@@ -50,12 +53,15 @@ import {
   type ClassResource,
   type Combatant,
   type ConditionTag,
+  type CoverLevel,
+  type InventoryItem,
   type MonsterAction,
   type SpellLevel,
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 import { PendingActionStrip, TargetSelectorBar } from './CombatResolutionStrip';
+import { RichTooltip } from '../common/RichTooltip';
 
 const SPELL_LEVELS: SpellLevel[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
@@ -70,11 +76,14 @@ export const CombatTurnDock: React.FC = () => {
   const {
     combat,
     battleMap,
+    houseRules,
     role,
     clientId,
     nickname,
     character,
     updateCharacter,
+    consumeInventoryItem,
+    setDmOverrideTargetId,
     rollDice,
     defaultAdvantage,
     critAttackIds,
@@ -107,10 +116,12 @@ export const CombatTurnDock: React.FC = () => {
   } = useVttStore();
 
   const [collapsed, setCollapsed] = useState(false);
-  const [plTab, setPlTab] = useState<'actions' | 'spells' | 'resources'>('actions');
+  const [plTab, setPlTab] = useState<'actions' | 'spells' | 'items' | 'resources'>('actions');
   const [dmTab, setDmTab] = useState<'actions' | 'statblock'>('actions');
   const [spellCastLevels, setSpellCastLevels] = useState<Record<string, SpellLevel>>({});
   const [layOnHandsAmt, setLayOnHandsAmt] = useState(5);
+  const [plReadyChoiceId, setPlReadyChoiceId] = useState<string>('');
+  const [dmReadyAtkByMon, setDmReadyAtkByMon] = useState<Record<string, string>>({});
 
   const socket = getSocket();
 
@@ -280,6 +291,301 @@ export const CombatTurnDock: React.FC = () => {
       </div>
     ) : null;
 
+  // Shared DM Off-Turn Monster Ready Reaction & Boss Legendary Actions Executor (works during PL turns!)
+  const handleDmMonsterOffTurnTrigger = async (
+    monster: Combatant,
+    act: MonsterAction,
+    mode: 'ready' | 'legendary',
+    legendaryCost = 1
+  ) => {
+    const incap = isCombatantIncapacitated(monster.conditions, monster.hp);
+    if (incap.incapacitated || (monster.hp ?? 0) <= 0) {
+      pushToast(`🚫 【${monster.name}】无法行动`, 'error');
+      return;
+    }
+
+    // Target resolution: use locked target, or default to currently active PC during PL turn!
+    const fallbackPc =
+      activeCombatant && activeCombatant.type === 'pc' && (activeCombatant.hp ?? 0) > 0
+        ? activeCombatant
+        : combat.combatants.find((c) => c.type === 'pc' && (c.hp ?? 0) > 0);
+    const chosenTarget =
+      (selectedTargetId ? combat.combatants.find((c) => c.id === selectedTargetId) : undefined) ||
+      fallbackPc;
+
+    if (act.saveAbility && act.saveDc && act.targetSpec?.mode === 'aoe') {
+      if (mode === 'legendary') {
+        const ack = await new Promise<{ ok: boolean; error?: string }>((res) =>
+          socket.emit(
+            'combat:use-legendary-action',
+            { combatantId: monster.id, cost: legendaryCost, actionName: act.name },
+            res
+          )
+        );
+        if (!ack?.ok) {
+          pushToast(ack?.error || '传奇动作点不足', 'error');
+          return;
+        }
+      } else {
+        socket.emit('combat:trigger-ready', { combatantId: monster.id });
+      }
+      const pcTargets = combat.combatants
+        .filter((c) => c.type === 'pc' && (c.hp ?? 0) > 0)
+        .map((c) => c.id);
+      const targetIds = selectedTargetIds.length > 0 ? selectedTargetIds : pcTargets;
+      if (targetIds.length > 0) {
+        socket.emit('combat:initiate-save', {
+          sourceName: monster.name,
+          effectName: act.name,
+          targetCombatantIds: targetIds,
+          saveAbility: act.saveAbility,
+          saveDc: act.saveDc,
+          damageExpr: act.damageExpr,
+          damageType: act.damageType,
+          saveHalfOnSuccess: act.saveHalfOnSuccess !== false,
+          applyConditionOnFail: act.applyConditionOnFail as ConditionTag | undefined,
+        });
+      }
+      return;
+    }
+
+    if (!chosenTarget) {
+      pushToast('请先在先攻表或地图中锁定 1 名攻击目标', 'warn');
+      return;
+    }
+    const parsedRange = parseRangeStringFt(
+      act.range,
+      act.range && /远程|箭|弓|弩|投掷|射/.test(act.range) ? 'ranged' : 'melee'
+    );
+    const rangeRes = evaluateActionRange5e({
+      attacker: monster,
+      target: chosenTarget,
+      battleMap,
+      combatants: combat.combatants,
+      range: parsedRange,
+      isAttackRoll: act.attackBonus !== undefined,
+    });
+    if (rangeRes.status === 'out_of_range') {
+      pushToast(`🚫 【${monster.name}·${act.name}】超出射程：${rangeRes.reason}`, 'error');
+      return;
+    }
+
+    if (mode === 'ready') {
+      const monEco = monster.turnEconomy || createDefaultTurnEconomy(monster.statBlock?.speed || 30);
+      if (monEco.reactions <= 0) {
+        pushToast(`🚫 【${monster.name}】本轮反应已用尽`, 'error');
+        return;
+      }
+      socket.emit('combat:trigger-ready', { combatantId: monster.id });
+    } else {
+      const ack = await new Promise<{ ok: boolean; error?: string }>((res) =>
+        socket.emit(
+          'combat:use-legendary-action',
+          { combatantId: monster.id, cost: legendaryCost, actionName: act.name },
+          res
+        )
+      );
+      if (!ack?.ok) {
+        pushToast(ack?.error || '传奇动作点不足', 'error');
+        return;
+      }
+    }
+
+    if (act.attackBonus === undefined) return;
+    const isMelee = parsedRange.kind === 'melee';
+    const packAdv = hasPackTacticsAdvantage5e({
+      attacker: monster,
+      target: chosenTarget,
+      battleMap,
+      combatants: combat.combatants,
+    });
+    const helpAdv = Boolean(chosenTarget.helpedBy && chosenTarget.helpedBy.bySide === 'monster');
+    const hiddenAdv = monster.hiddenStealth !== undefined;
+    const exhDis = (monster.exhaustion || 0) >= 3;
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: monster.conditions,
+      targetConditions: chosenTarget.conditions,
+      isMelee,
+      distanceFt: rangeRes.distanceFt,
+      rangeDisadvantageReason:
+        [rangeRes.status === 'disadvantage' ? rangeRes.reason : '', exhDis ? '力竭 3+ 级攻击劣势' : '']
+          .filter(Boolean)
+          .join('；') || undefined,
+      userOverride:
+        defaultAdvantage !== 'normal'
+          ? defaultAdvantage
+          : packAdv || helpAdv || hiddenAdv
+            ? 'advantage'
+            : undefined,
+    });
+
+    const prefix = mode === 'ready' ? '预备反应' : '传奇动作';
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(act.attackBonus)}`,
+      label: `${prefix} · ${act.name}命中检定`,
+      advantage: condEval.mode,
+      senderOverride: monster.name,
+      consumeInspiration: false,
+      meta: {
+        isAttack: true,
+        targetCombatantId: chosenTarget.id,
+        attackAutoCrit: condEval.autoCritOnHit,
+        conditionAdvNote:
+          [
+            condEval.summary,
+            packAdv ? '集群战术优势' : '',
+            helpAdv ? '协助优势' : '',
+            hiddenAdv ? '隐匿优势' : '',
+            exhDis ? '力竭劣势' : '',
+          ]
+            .filter(Boolean)
+            .join(' | ') || undefined,
+      },
+    });
+
+    if (entry?.roll && act.damageExpr) {
+      const outcome: 'hit' | 'miss' = entry.meta?.attackHit ? 'hit' : 'miss';
+      setPendingHitAttack({
+        id: `ph-dmot-${Date.now()}`,
+        actorKind: 'monster',
+        actorId: monster.id,
+        actorName: monster.name,
+        attackId: act.id,
+        attackName: `${prefix} · ${act.name}`,
+        targetId: chosenTarget.id,
+        targetName: chosenTarget.name,
+        outcome,
+        rollTotal: entry.roll.total,
+        isCrit: Boolean(entry.roll.isCritSuccess),
+        isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
+        damageExpr: act.damageExpr,
+        damageType: act.damageType || '物理',
+        bonusDamageExpr: act.bonusDamageExpr,
+        bonusDamageType: act.bonusDamageType,
+        lifesteal: act.lifesteal,
+        isWeaponAttack: true,
+        isMelee,
+        autoApplyConditionOnHit: act.autoApplyConditionOnHit as ConditionTag | undefined,
+        saveAbility: act.saveAbility,
+        saveDc: act.saveDc,
+        applyConditionOnFail: act.applyConditionOnFail as ConditionTag | undefined,
+        extraSaveDamageExpr: act.extraSaveDamageExpr,
+        extraSaveDamageType: act.extraSaveDamageType,
+        reduceMaxHpOnFail: act.reduceMaxHpOnFail,
+        forcedMoveFt: act.forcedMoveFt,
+      });
+      if (outcome === 'miss') {
+        pushToast(`❌ 【${monster.name}】${prefix}未命中【${chosenTarget.name}】AC`, 'info');
+      }
+    }
+  };
+
+  const dmReadiedMonsters =
+    role === 'DM' && combat.activeTurnIndex >= 0
+      ? combat.combatants.filter(
+          (c) =>
+            (c.type === 'monster' || c.type === 'npc') &&
+            c.id !== activeCombatant?.id &&
+            c.readiedAction &&
+            (c.hp ?? 0) > 0 &&
+            !isCombatantIncapacitated(c.conditions, c.hp).incapacitated &&
+            (c.turnEconomy?.reactions ?? 1) > 0
+        )
+      : [];
+
+  const dmLegendaryBosses =
+    role === 'DM' && combat.activeTurnIndex >= 0
+      ? combat.combatants.filter(
+          (c) =>
+            c.type === 'monster' &&
+            c.id !== activeCombatant?.id &&
+            c.legendaryActions &&
+            c.legendaryActions.current > 0 &&
+            (c.hp ?? 0) > 0 &&
+            !isCombatantIncapacitated(c.conditions, c.hp).incapacitated
+        )
+      : [];
+
+  const dmReadyAndLegendaryBanner =
+    role === 'DM' && (dmReadiedMonsters.length > 0 || dmLegendaryBosses.length > 0) ? (
+      <div className="flex flex-wrap items-center gap-2 border-b border-gold-500/40 bg-amber-950/45 px-4 py-1.5 text-xs">
+        {dmReadiedMonsters.map((m) => {
+          const msb = resolveMonsterStatBlock(m);
+          const atkList = msb.actions.filter((a) => a.attackBonus !== undefined || (a.saveAbility && a.saveDc));
+          const chosenAct =
+            atkList.find((a) => a.id === dmReadyAtkByMon[m.id]) || atkList[0];
+          if (!chosenAct) return null;
+          return (
+            <div
+              key={`rdy-${m.id}`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-gold-400/60 bg-obsidian-950/90 px-2 py-1"
+            >
+              <span className="font-bold text-gold-300">⏳ {m.name}</span>
+              {atkList.length > 1 && (
+                <select
+                  value={chosenAct.id}
+                  onChange={(e) =>
+                    setDmReadyAtkByMon((prev) => ({ ...prev, [m.id]: e.target.value }))
+                  }
+                  className="rounded border border-obsidian-700 bg-obsidian-900 px-1.5 py-0.5 text-[11px] text-slate-200 focus:border-gold-400 focus:outline-none"
+                >
+                  {atkList.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                onClick={() => handleDmMonsterOffTurnTrigger(m, chosenAct, 'ready')}
+                className="rounded-md bg-gradient-to-r from-gold-500 to-amber-400 px-2.5 py-0.5 text-[11px] font-extrabold text-obsidian-950 hover:brightness-110"
+              >
+                ⚡ 触发{atkList.length <= 1 ? ` ${chosenAct.name}` : ''} [反应]
+              </button>
+            </div>
+          );
+        })}
+
+        {dmLegendaryBosses.map((boss) => {
+          const bsb = resolveMonsterStatBlock(boss);
+          const laList =
+            bsb.legendaryActions && bsb.legendaryActions.length > 0
+              ? bsb.legendaryActions
+              : bsb.actions
+                  .filter((a) => a.attackBonus !== undefined)
+                  .slice(0, 2)
+                  .map((a) => ({ ...a, legendaryCost: 1 }));
+          return (
+            <div
+              key={`la-${boss.id}`}
+              className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-purple-400/60 bg-purple-950/60 px-2 py-1"
+            >
+              <span className="font-bold text-purple-200">
+                👑 {boss.name} 传奇动作 ({boss.legendaryActions!.current}/{boss.legendaryActions!.max})
+              </span>
+              {laList.map((la) => {
+                const cost = la.legendaryCost || 1;
+                const canAffordLa = boss.legendaryActions!.current >= cost;
+                return (
+                  <button
+                    key={la.id}
+                    type="button"
+                    disabled={!canAffordLa}
+                    onClick={() => handleDmMonsterOffTurnTrigger(boss, la, 'legendary', cost)}
+                    title={la.description}
+                    className="rounded-md border border-purple-400/60 bg-purple-600/35 px-2 py-0.5 text-[11px] font-bold text-purple-100 hover:bg-purple-500/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    {la.name} ({cost}点)
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+    ) : null;
+
   // ==========================================================
   // MODE A: DM MONSTER STAT BLOCK & FULL 5E ACTION DOCK
   // ==========================================================
@@ -318,7 +624,7 @@ export const CombatTurnDock: React.FC = () => {
     const canMonsterAfford = (act: MonsterAction | ActionCostType): boolean => {
       if (monsterDead || monsterIncap.incapacitated) return false;
       const cost = typeof act === 'string' ? act : act.actionCost;
-      if (!isActiveTurn && combat.activeTurnIndex >= 0 && cost !== 'reaction') {
+      if (!isActiveTurn && combat.activeTurnIndex >= 0 && cost !== 'reaction' && cost !== 'free') {
         return false;
       }
       const isWeaponAtk = typeof act !== 'string' && act.attackBonus !== undefined;
@@ -645,6 +951,14 @@ export const CombatTurnDock: React.FC = () => {
           battleMap,
           combatants: combat.combatants,
         });
+        const monsterSide: 'party' | 'monster' = targetMonster.type === 'monster' ? 'monster' : 'party';
+        const helpAdv = Boolean(primaryTarget?.helpedBy && primaryTarget.helpedBy.bySide === monsterSide);
+        const hiddenAdv = targetMonster.hiddenStealth !== undefined;
+        const monAdvReasons = [
+          packAdv ? '集群战术优势' : '',
+          helpAdv ? '协助干扰优势' : '',
+          hiddenAdv ? '隐匿未察觉优势' : '',
+        ].filter(Boolean);
         const condEval = computeAttackAdvantage5e({
           attackerConditions: targetMonster.conditions,
           targetConditions: primaryTarget?.conditions,
@@ -655,7 +969,7 @@ export const CombatTurnDock: React.FC = () => {
           userOverride:
             defaultAdvantage !== 'normal'
               ? defaultAdvantage
-              : packAdv
+              : packAdv || helpAdv || hiddenAdv
                 ? 'advantage'
                 : undefined,
         });
@@ -672,7 +986,7 @@ export const CombatTurnDock: React.FC = () => {
             attackAutoCrit: condEval.autoCritOnHit,
             rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
             conditionAdvNote:
-              [condEval.summary, packAdv ? '集群战术优势' : ''].filter(Boolean).join(' | ') ||
+              [condEval.summary, ...monAdvReasons].filter(Boolean).join(' | ') ||
               undefined,
           },
         });
@@ -843,11 +1157,10 @@ export const CombatTurnDock: React.FC = () => {
         const stealth =
           sb.skills?.find((s) => s.key === 'stealth')?.bonus ??
           calcAbilityMod(sb.abilities.dex);
-        await rollDice({
-          expression: `1d20${formatSigned(stealth)}`,
+        socket.emit('combat:hide-action', {
+          combatantId: targetMonster.id,
+          stealthBonus: stealth,
           label: `${act.name}（隐匿检定）`,
-          senderOverride: targetMonster.name,
-          consumeInspiration: false,
         });
       } else {
         socket.emit('log:system-note', {
@@ -876,6 +1189,16 @@ export const CombatTurnDock: React.FC = () => {
       });
       if (!disp.ok) {
         pushToast(`🚫 ${disp.reason}`, 'error');
+        return;
+      }
+      const sizeCheck = validateGrappleOrShoveSize5e({
+        actionName: actionLabel,
+        actor: targetMonster,
+        target: primaryTarget,
+        battleMap,
+      });
+      if (!sizeCheck.ok) {
+        pushToast(`🚫 ${sizeCheck.reason}`, 'error');
         return;
       }
       const rangeRes = evaluateActionRange5e({
@@ -975,6 +1298,24 @@ export const CombatTurnDock: React.FC = () => {
               </span>
             )}
 
+            {targetMonster.hiddenStealth !== undefined && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-purple-400/60 bg-purple-950/60 px-2 py-0.5 font-mono text-[10px] font-bold text-purple-200">
+                🥷 隐匿中 ({targetMonster.hiddenStealth})
+              </span>
+            )}
+
+            {targetMonster.readiedAction && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/50 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                ⏳ 已预备动作
+              </span>
+            )}
+
+            {targetMonster.helpedBy && (
+              <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-950/50 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                🤝 被【{targetMonster.helpedBy.byName}】干扰（下次受攻优势）
+              </span>
+            )}
+
             {sb.regeneration && !monsterDead && (
               <span
                 className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold ${
@@ -1050,6 +1391,32 @@ export const CombatTurnDock: React.FC = () => {
 
             {/* Multi-Target Selector & DM Quick-Pull Online PLs */}
             <TargetSelectorBar actorCombatant={targetMonster} />
+
+            {/* 5e Cover Selector & DM Override Button */}
+            <select
+              value={targetMonster.cover || 'none'}
+              onChange={(e) =>
+                socket.emit('combat:set-cover', {
+                  combatantId: targetMonster.id,
+                  cover: e.target.value as CoverLevel,
+                })
+              }
+              title="5e 掩体状态（自动计入有效 AC 与敏捷豁免）"
+              className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 focus:border-gold-400 focus:outline-none"
+            >
+              <option value="none">无掩体</option>
+              <option value="half">🧱 半掩体 +2</option>
+              <option value="three_quarters">🏰 3/4掩体 +5</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setDmOverrideTargetId(targetMonster.id)}
+              title="DM 自由裁决：修改任意数值/抗性/力竭/动作"
+              className="rounded-lg border border-gold-500/40 bg-gold-500/15 px-2 py-0.5 text-[10px] font-bold text-gold-200 hover:bg-gold-500/30"
+            >
+              🎛️ 裁决/改数
+            </button>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -1102,6 +1469,7 @@ export const CombatTurnDock: React.FC = () => {
         {/* Two-Step Gated Hit & Save-First AoE Confirmation Strip */}
         <PendingActionStrip />
         {dmOaBanner}
+        {dmReadyAndLegendaryBanner}
 
         {/* Dead Monster Exclusive Lock Banner (0 HP -> cannot act, move, or react) */}
         {!collapsed && dmTab === 'actions' && monsterDead && (
@@ -1255,7 +1623,25 @@ export const CombatTurnDock: React.FC = () => {
                             </div>
                           )}
                           {act.description && (
-                            <p className="mt-1 line-clamp-2 text-[10px] text-slate-400">{act.description}</p>
+                            <RichTooltip
+                              title={act.name}
+                              meta={[
+                                badge.label,
+                                act.range,
+                                act.attackBonus !== undefined ? `命中 ${formatSigned(act.attackBonus)}` : '',
+                                act.saveDc ? `DC ${act.saveDc}` : '',
+                                act.damageExpr
+                                  ? `${act.damageExpr}${act.bonusDamageExpr ? `+${act.bonusDamageExpr}` : ''} ${act.damageType || ''}`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                              content={act.description}
+                            >
+                              <p className="mt-1 line-clamp-2 cursor-help text-[10px] text-slate-400">
+                                {act.description}
+                              </p>
+                            </RichTooltip>
                           )}
                         </div>
 
@@ -1411,26 +1797,39 @@ export const CombatTurnDock: React.FC = () => {
                     type="button"
                     disabled={!canMonsterAfford('action')}
                     onClick={() => {
-                      if (!spendMonsterCost('action')) return;
-                      socket.emit('log:system-note', {
-                        title: '协助 (Help)',
-                        content: `${targetMonster.name} 消耗 1 动作协助盟友，令下一次对 5 尺内敌人的攻击获得优势。`,
-                      });
+                      socket.emit(
+                        'combat:help-action',
+                        {
+                          actorCombatantId: targetMonster.id,
+                          targetCombatantId: primaryTarget?.id,
+                        },
+                        (res: { ok: boolean; error?: string }) => {
+                          if (!res?.ok) {
+                            pushToast(`🚫 ${res?.error || '协助失败'}`, 'error');
+                            return;
+                          }
+                          spendMonsterCost('action');
+                          pushToast(
+                            primaryTarget
+                              ? `🤝 已干扰【${primaryTarget.name}】，下一名盟友攻击自动优势！`
+                              : `🤝 ${targetMonster.name} 已执行协助动作`,
+                            'gold'
+                          );
+                        }
+                      );
                     }}
                     className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
                   >
-                    协助
+                    协助{primaryTarget ? ` (${primaryTarget.name})` : ''}
                   </button>
                   <button
                     type="button"
                     disabled={!canMonsterAfford('action')}
                     onClick={() => {
                       if (!spendMonsterCost('action')) return;
-                      rollDice({
-                        expression: `1d20${formatSigned(monsterStealthBonus)}`,
-                        label: '躲藏 (隐匿检定)',
-                        senderOverride: targetMonster.name,
-                        consumeInspiration: false,
+                      socket.emit('combat:hide-action', {
+                        combatantId: targetMonster.id,
+                        stealthBonus: monsterStealthBonus,
                       });
                     }}
                     className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
@@ -1466,15 +1865,68 @@ export const CombatTurnDock: React.FC = () => {
                     disabled={!canMonsterAfford('action')}
                     onClick={() => {
                       if (!spendMonsterCost('action')) return;
-                      socket.emit('log:system-note', {
-                        title: '预备动作 (Ready)',
-                        content: `${targetMonster.name} 消耗 1 动作进入【预备】状态，将在触发条件满足时以反应行动。`,
-                      });
+                      socket.emit('combat:ready-action', { combatantId: targetMonster.id });
+                      pushToast(`⏳ ${targetMonster.name} 已进入预备状态（他人回合可消耗反应出招）`, 'gold');
                     }}
                     className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     预备
                   </button>
+                  {(targetMonster.conditions.includes('被擒抱') || targetMonster.conditions.includes('束缚')) &&
+                    isActiveTurn && (
+                      <button
+                        type="button"
+                        disabled={!canMonsterAfford('action')}
+                        onClick={() => {
+                          if (!spendMonsterCost('action')) return;
+                          const acr =
+                            sb.skills?.find((s) => s.key === 'acrobatics')?.bonus ??
+                            calcAbilityMod(sb.abilities.dex);
+                          const useAth = monsterAthBonus >= acr;
+                          socket.emit(
+                            'combat:escape-grapple',
+                            {
+                              combatantId: targetMonster.id,
+                              skill: useAth ? 'athletics' : 'acrobatics',
+                              bonus: useAth ? monsterAthBonus : acr,
+                            },
+                            (res: { ok: boolean; escaped?: boolean; total?: number; dc?: number }) => {
+                              if (res?.ok) {
+                                pushToast(
+                                  res.escaped
+                                    ? `🔓 ${targetMonster.name} 成功挣脱束缚/擒抱！`
+                                    : `❌ ${targetMonster.name} 挣脱失败（${res.total} < DC ${res.dc}）`,
+                                  res.escaped ? 'gold' : 'info'
+                                );
+                              }
+                            }
+                          );
+                        }}
+                        className="rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        🔓 挣脱擒抱 (DC {targetMonster.grappledBy?.escapeDc ?? 13})
+                      </button>
+                    )}
+                  {targetMonster.readiedAction && !isActiveTurn && (
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-gold-400/60 bg-gold-500/10 px-1.5 py-0.5">
+                      {sb.actions
+                        .filter((a) => a.attackBonus !== undefined || (a.saveAbility && a.saveDc))
+                        .slice(0, 3)
+                        .map((atkOpt) => (
+                          <button
+                            key={`mrdy-${atkOpt.id}`}
+                            type="button"
+                            disabled={!canMonsterAfford('reaction')}
+                            onClick={() =>
+                              handleDmMonsterOffTurnTrigger(targetMonster, atkOpt, 'ready')
+                            }
+                            className="rounded-md bg-gold-500/25 px-2 py-0.5 text-[11px] font-bold text-gold-200 hover:bg-gold-500/45 disabled:opacity-35"
+                          >
+                            ⚡ 预备 · {atkOpt.name} [反应]
+                          </button>
+                        ))}
+                    </div>
+                  )}
                   <button
                     type="button"
                     disabled={
@@ -1772,21 +2224,31 @@ export const CombatTurnDock: React.FC = () => {
     const vowAdv = Boolean(
       primaryTarget && activeCombatBuffs.vowOfEnmityTargetId === primaryTarget.id
     );
+    const helpAdv = Boolean(primaryTarget?.helpedBy && primaryTarget.helpedBy.bySide === 'party');
+    const hiddenAdv = myPcCombatant?.hiddenStealth !== undefined;
     const buffAdvReasons: string[] = [];
     if (recklessAdv) buffAdvReasons.push('鲁莽攻击优势');
     if (vowAdv) buffAdvReasons.push('仇敌誓言优势');
+    if (helpAdv) buffAdvReasons.push('协助干扰优势');
+    if (hiddenAdv) buffAdvReasons.push('隐匿未察觉优势');
 
+    const exhDis = (character.exhaustion || 0) >= 3;
     const condEval = computeAttackAdvantage5e({
       attackerConditions: activeConditions,
       targetConditions: primaryTarget?.conditions,
       isMelee: atk.attackType === 'melee',
       distanceFt: rangeCheck.distanceFt,
       rangeDisadvantageReason:
-        rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+        [
+          rangeCheck.status === 'disadvantage' ? rangeCheck.reason : '',
+          exhDis ? '力竭 3+ 级攻击劣势' : '',
+        ]
+          .filter(Boolean)
+          .join('；') || undefined,
       userOverride:
         defaultAdvantage !== 'normal'
           ? defaultAdvantage
-          : recklessAdv || vowAdv
+          : recklessAdv || vowAdv || helpAdv || hiddenAdv
             ? 'advantage'
             : undefined,
     });
@@ -2405,6 +2867,16 @@ export const CombatTurnDock: React.FC = () => {
         pushToast(`🚫 ${disp.reason}`, 'error');
         return;
       }
+      const sizeCheck = validateGrappleOrShoveSize5e({
+        actionName: actionLabel,
+        actor: myPcCombatant,
+        target: primaryTarget,
+        battleMap,
+      });
+      if (!sizeCheck.ok) {
+        pushToast(`🚫 ${sizeCheck.reason}`, 'error');
+        return;
+      }
       const rangeRes = evaluateActionRange5e({
         attacker: myPcCombatant,
         target: primaryTarget,
@@ -2418,7 +2890,8 @@ export const CombatTurnDock: React.FC = () => {
         return;
       }
     }
-    if (!tryConsumeMyAction('action')) return;
+    // PHB p.195: Grapple / Shove replaces ONE attack of the Attack action (supports Extra Attack!)
+    if (!tryConsumeMyAction('action', { isWeaponAttack: true })) return;
     const label =
       kind === 'grapple'
         ? '擒抱对抗 (运动检定)'
@@ -2680,6 +3153,44 @@ export const CombatTurnDock: React.FC = () => {
                 </button>
               )}
 
+              {myPcCombatant?.hiddenStealth !== undefined && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-purple-400/60 bg-purple-950/60 px-2 py-0.5 font-mono text-[10px] font-bold text-purple-200">
+                  🥷 隐匿中 ({myPcCombatant.hiddenStealth})
+                </span>
+              )}
+
+              {myPcCombatant?.readiedAction && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/50 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                  ⏳ 已预备动作
+                </span>
+              )}
+
+              {(character.exhaustion || 0) > 0 && (
+                <RichTooltip content={getExhaustionEffects5e(character.exhaustion).summary}>
+                  <span className="inline-flex items-center gap-1 rounded-lg border border-orange-500/60 bg-orange-950/60 px-2 py-0.5 text-[10px] font-bold text-orange-200">
+                    😵 力竭 {character.exhaustion} 级
+                  </span>
+                </RichTooltip>
+              )}
+
+              {myPcCombatant && (
+                <select
+                  value={myPcCombatant.cover || 'none'}
+                  onChange={(e) =>
+                    socket.emit('combat:set-cover', {
+                      combatantId: myPcCombatant.id,
+                      cover: e.target.value as CoverLevel,
+                    })
+                  }
+                  title="5e 掩体状态（自动计入有效 AC 与敏捷豁免）"
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 focus:border-gold-400 focus:outline-none"
+                >
+                  <option value="none">无掩体</option>
+                  <option value="half">🧱 半掩体 +2</option>
+                  <option value="three_quarters">🏰 3/4掩体 +5</option>
+                </select>
+              )}
+
               {/* BG3 Multi-Target Selector & Live Distance Bar for PL */}
               <TargetSelectorBar actorCombatant={myPcCombatant} />
 
@@ -2772,6 +3283,18 @@ export const CombatTurnDock: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  setPlTab('items');
+                  setCollapsed(false);
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold ${
+                  plTab === 'items' ? 'bg-emerald-500/25 text-emerald-200' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                🎒 道具 ({(character.inventory || []).filter((i) => i.kind === 'consumable').reduce((s, i) => s + i.quantity, 0)})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setPlTab('resources');
                   setCollapsed(false);
                 }}
@@ -2812,6 +3335,7 @@ export const CombatTurnDock: React.FC = () => {
       {/* Two-Step Gated Hit & Save-First AoE Confirmation Strip */}
       <PendingActionStrip />
       {dmOaBanner}
+      {dmReadyAndLegendaryBanner}
 
       {/* Live Server-Triggered Opportunity Attack Window Banner */}
       {role === 'PL' && activeOaForMe && canAffordMyAction('reaction') && !incapState.incapacitated && (
@@ -2899,6 +3423,51 @@ export const CombatTurnDock: React.FC = () => {
             <span className="rounded-lg border border-amber-500/40 bg-amber-950/35 px-2 py-1 text-[11px] font-bold text-amber-200">
               ⏳ 等待【{activeCombatant?.name}】行动中（非己方回合仅可使用反应）
             </span>
+
+            {myPcCombatant?.readiedAction && (() => {
+              const readyWeapons = character.attacks || [];
+              const readyCantrips = (character.knownSpells || []).filter(
+                (sp) => sp.level === 0 && (sp.attackType === 'spell' || sp.attackType === 'save')
+              );
+              const options: Array<{ id: string; label: string; kind: 'atk' | 'spell'; atk?: CharacterAttack; spell?: CharacterSpell }> = [
+                ...readyWeapons.map((a) => ({ id: `atk:${a.id}`, label: `⚔️ ${a.name}`, kind: 'atk' as const, atk: a })),
+                ...readyCantrips.map((s) => ({ id: `sp:${s.id}`, label: `✨ ${s.name}`, kind: 'spell' as const, spell: s })),
+              ];
+              const chosen = options.find((o) => o.id === plReadyChoiceId) || options[0];
+              return (
+                <div className="inline-flex items-center gap-1 rounded-lg border border-gold-400/70 bg-gold-500/15 px-1.5 py-0.5">
+                  {options.length > 1 && (
+                    <select
+                      value={chosen?.id || ''}
+                      onChange={(e) => setPlReadyChoiceId(e.target.value)}
+                      className="rounded border border-obsidian-700 bg-obsidian-950 px-1.5 py-0.5 text-[11px] text-slate-200 focus:border-gold-400 focus:outline-none"
+                    >
+                      {options.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!canAffordMyAction('reaction') || !chosen}
+                    onClick={() => {
+                      if (!chosen || !myPcCombatant) return;
+                      socket.emit('combat:trigger-ready', { combatantId: myPcCombatant.id });
+                      if (chosen.kind === 'atk' && chosen.atk) {
+                        void handlePlAttackHit({ ...chosen.atk, actionCost: 'free' });
+                      } else if (chosen.kind === 'spell' && chosen.spell) {
+                        void handleCastSpell({ ...chosen.spell, actionCost: 'free' }, false);
+                      }
+                    }}
+                    className="rounded-md bg-gold-500/35 px-2 py-0.5 text-[11px] font-extrabold text-gold-100 hover:bg-gold-500/55 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    ⚡ 触发预备{options.length <= 1 && chosen ? ` · ${chosen.label}` : ''} [反应]
+                  </button>
+                </div>
+              );
+            })()}
 
             <button
               type="button"
@@ -3206,26 +3775,61 @@ export const CombatTurnDock: React.FC = () => {
                   type="button"
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
-                    if (!tryConsumeMyAction('action')) return;
-                    socket.emit('log:system-note', {
-                      title: '协助 (Help)',
-                      content: `${character.name} 消耗 1 动作协助盟友，赋予下一次检定或对 5 尺内敌人的攻击优势！`,
-                    });
+                    if (!myPcCombatant) {
+                      if (!tryConsumeMyAction('action')) return;
+                      socket.emit('log:system-note', {
+                        title: '协助 (Help)',
+                        content: `${character.name} 消耗 1 动作协助盟友，赋予下一次检定优势。`,
+                      });
+                      return;
+                    }
+                    socket.emit(
+                      'combat:help-action',
+                      {
+                        actorCombatantId: myPcCombatant.id,
+                        targetCombatantId: primaryTarget?.id,
+                      },
+                      (res: { ok: boolean; error?: string }) => {
+                        if (!res?.ok) {
+                          pushToast(`🚫 ${res?.error || '协助失败'}`, 'error');
+                          return;
+                        }
+                        tryConsumeMyAction('action');
+                        pushToast(
+                          primaryTarget
+                            ? `🤝 已干扰【${primaryTarget.name}】，下一名盟友攻击自动优势！`
+                            : '🤝 已执行协助动作',
+                          'gold'
+                        );
+                      }
+                    );
                   }}
                   className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
                 >
-                  协助
+                  协助{primaryTarget ? ` (${primaryTarget.name})` : ''}
                 </button>
                 <button
                   type="button"
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
                     if (!tryConsumeMyAction('action')) return;
-                    rollDice({
-                      expression: `1d20${formatSigned(stealthBonus)}`,
-                      label: '躲藏 (隐匿检定)',
-                      senderOverride: character.name,
-                    });
+                    if (myPcCombatant) {
+                      const reliableMin =
+                        hasReliableTalent5e(character) && (character.skills.stealth ?? 0) >= 1
+                          ? 10
+                          : undefined;
+                      socket.emit('combat:hide-action', {
+                        combatantId: myPcCombatant.id,
+                        stealthBonus,
+                        reliableMinRoll: reliableMin,
+                      });
+                    } else {
+                      rollDice({
+                        expression: `1d20${formatSigned(stealthBonus)}`,
+                        label: '躲藏 (隐匿检定)',
+                        senderOverride: character.name,
+                      });
+                    }
                   }}
                   className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
                 >
@@ -3260,15 +3864,59 @@ export const CombatTurnDock: React.FC = () => {
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
                     if (!tryConsumeMyAction('action')) return;
-                    socket.emit('log:system-note', {
-                      title: '预备动作 (Ready)',
-                      content: `${character.name} 消耗 1 动作进入【预备】状态，触发时消耗反应执行。`,
-                    });
+                    if (myPcCombatant) {
+                      socket.emit('combat:ready-action', { combatantId: myPcCombatant.id });
+                      pushToast('⏳ 已进入预备动作状态（他人回合可消耗反应出招）', 'gold');
+                    } else {
+                      socket.emit('log:system-note', {
+                        title: '预备动作 (Ready)',
+                        content: `${character.name} 消耗 1 动作进入【预备】状态，触发时消耗反应执行。`,
+                      });
+                    }
                   }}
                   className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
                 >
                   预备
                 </button>
+                {(activeConditions.includes('被擒抱') || activeConditions.includes('束缚')) &&
+                  myPcCombatant && (
+                    <button
+                      type="button"
+                      disabled={!canAffordMyAction('action')}
+                      onClick={() => {
+                        if (!tryConsumeMyAction('action')) return;
+                        const acrBonus = getCharacterSkillBonus5e(character, 'acrobatics').bonus;
+                        const useAth = athBonus >= acrBonus;
+                        const skillKey = useAth ? 'athletics' : 'acrobatics';
+                        const reliableMin =
+                          hasReliableTalent5e(character) && (character.skills[skillKey] ?? 0) >= 1
+                            ? 10
+                            : undefined;
+                        socket.emit(
+                          'combat:escape-grapple',
+                          {
+                            combatantId: myPcCombatant.id,
+                            skill: skillKey,
+                            bonus: useAth ? athBonus : acrBonus,
+                            reliableMinRoll: reliableMin,
+                          },
+                          (res: { ok: boolean; escaped?: boolean; total?: number; dc?: number }) => {
+                            if (res?.ok) {
+                              pushToast(
+                                res.escaped
+                                  ? '🔓 成功挣脱擒抱/束缚，恢复自由移动！'
+                                  : `❌ 挣脱失败（${res.total} < DC ${res.dc}）`,
+                                res.escaped ? 'gold' : 'info'
+                              );
+                            }
+                          }
+                        );
+                      }}
+                      className="rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      🔓 挣脱擒抱 (DC {myPcCombatant.grappledBy?.escapeDc ?? 13})
+                    </button>
+                  )}
                 <button
                   type="button"
                   disabled={!canAffordMyAction('reaction') || !oaEval.ok}
@@ -3413,17 +4061,37 @@ export const CombatTurnDock: React.FC = () => {
                               </span>
                             </span>
                           </div>
-                          <div className="mt-1 line-clamp-1 text-[10px] text-slate-400">
-                            {sp.range ? `${sp.range} · ` : ''}
-                            {meta5e.scaledDamageExpr && !meta5e.isMarkBuff
-                              ? `${meta5e.scaledDamageExpr}${
-                                  meta5e.addSpellModToDamage && spellMod !== 0
-                                    ? formatSigned(spellMod)
-                                    : ''
-                                } ${sp.damageType || ''} · `
-                              : ''}
-                            {meta5e.upcastNote || sp.summary}
-                          </div>
+                          <RichTooltip
+                            title={sp.name}
+                            meta={[
+                              sp.level === 0 ? '戏法' : `${sp.level} 环`,
+                              badge.label,
+                              sp.range,
+                              sp.concentration ? '专注' : '',
+                              meta5e.scaledDamageExpr && !meta5e.isMarkBuff
+                                ? `${meta5e.scaledDamageExpr}${
+                                    meta5e.addSpellModToDamage && spellMod !== 0
+                                      ? formatSigned(spellMod)
+                                      : ''
+                                  } ${sp.damageType || ''}`
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                            content={sp.summary}
+                          >
+                            <div className="mt-1 line-clamp-1 cursor-help text-[10px] text-slate-400">
+                              {sp.range ? `${sp.range} · ` : ''}
+                              {meta5e.scaledDamageExpr && !meta5e.isMarkBuff
+                                ? `${meta5e.scaledDamageExpr}${
+                                    meta5e.addSpellModToDamage && spellMod !== 0
+                                      ? formatSigned(spellMod)
+                                      : ''
+                                  } ${sp.damageType || ''} · `
+                                : ''}
+                              {meta5e.upcastNote || sp.summary}
+                            </div>
+                          </RichTooltip>
                           {invalidTargets && (
                             <div className="mt-0.5 text-[10px] font-semibold text-rose-400">
                               🚫 {targetCheck.reason}
@@ -3516,6 +4184,178 @@ export const CombatTurnDock: React.FC = () => {
               </div>
             </div>
           )}
+
+          {plTab === 'items' && (() => {
+            const consumables = (character.inventory || []).filter(
+              (i) => i.kind === 'consumable' && i.quantity > 0
+            );
+            const selfPotionCost: ActionCostType = houseRules.potionBonusAction ? 'bonus' : 'action';
+            const dyingAlly = combat.combatants.find(
+              (c) => c.type === 'pc' && (c.hp ?? 1) <= 0 && c.id !== myPcCombatant?.id
+            );
+
+            const executeUseConsumable = (item: InventoryItem, targetId?: string, isSelfDrink = false) => {
+              const eff = item.consumableEffect;
+              if (!eff) {
+                consumeInventoryItem(item.id);
+                socket.emit('log:system-note', {
+                  title: `使用道具 · ${item.name}`,
+                  content: `${character.name} 使用了【${item.name}】。`,
+                });
+                return;
+              }
+              const actionCost: ActionCostType =
+                isSelfDrink && eff.isPotion ? selfPotionCost : 'action';
+              if (!canAffordMyAction(actionCost)) {
+                pushToast(
+                  `🚫 本回合${actionCost === 'bonus' ? '附赠动作' : '标准动作'}已用尽，无法使用【${item.name}】！`,
+                  'error'
+                );
+                return;
+              }
+              const finalTargetId = isSelfDrink ? myPcCombatant?.id : targetId || primaryTarget?.id;
+              if (!finalTargetId) {
+                pushToast(`请先锁定 1 名目标（或先加入先攻表）再使用【${item.name}】`, 'warn');
+                return;
+              }
+              socket.emit(
+                'combat:use-item',
+                {
+                  actorCombatantId: myPcCombatant?.id,
+                  actorName: character.name,
+                  targetCombatantId: finalTargetId,
+                  itemName: item.name,
+                  effectType: eff.effectType,
+                  diceExpr: eff.diceExpr,
+                  damageType: eff.damageType,
+                  rangeFt: eff.rangeFt,
+                  saveAbility: eff.saveAbility,
+                  saveDc: eff.saveDc,
+                  applyConditionOnFail: eff.applyConditionOnFail,
+                  effectiveVsTypes: eff.effectiveVsTypes,
+                },
+                (res: { ok: boolean; error?: string }) => {
+                  if (!res?.ok) {
+                    pushToast(`🚫 ${res?.error || '道具使用失败'}`, 'error');
+                    return;
+                  }
+                  tryConsumeMyAction(actionCost);
+                  consumeInventoryItem(item.id);
+                }
+              );
+            };
+
+            return (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span>
+                    当前喝药房规：
+                    <strong className="text-gold-300">
+                      {houseRules.potionBonusAction ? '附赠动作自饮 (BG3/2024)' : '标准动作自饮 (2014 PHB)'}
+                    </strong>
+                    {' · '}喂服/投掷他人消耗标准动作
+                  </span>
+                  {dyingAlly && (
+                    <button
+                      type="button"
+                      disabled={!canAffordMyAction('action')}
+                      onClick={() => {
+                        if (!tryConsumeMyAction('action')) return;
+                        const medBonus = getCharacterSkillBonus5e(character, 'medicine').bonus;
+                        socket.emit(
+                          'combat:stabilize',
+                          {
+                            actorCombatantId: myPcCombatant?.id,
+                            actorName: character.name,
+                            targetCombatantId: dyingAlly.id,
+                            medicineBonus: medBonus,
+                          },
+                          (res: { ok: boolean; error?: string }) => {
+                            if (!res?.ok && res?.error) pushToast(`🚫 ${res.error}`, 'error');
+                          }
+                        );
+                      }}
+                      className="rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/35 disabled:opacity-35"
+                    >
+                      🩹 急救稳伤 {dyingAlly.name} (医药 DC 10)
+                    </button>
+                  )}
+                </div>
+
+                {consumables.length === 0 ? (
+                  <div className="text-xs text-slate-500">
+                    背包暂无战斗消耗品，可在「完整人物卡 → 装备与背包」添加药水/投掷瓶。
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {consumables.map((item) => {
+                      const eff = item.consumableEffect;
+                      const isAllyItem =
+                        eff?.targetDisposition === 'ally' || eff?.targetDisposition === 'self';
+                      const canSelfDrink = Boolean(
+                        eff && (eff.effectType === 'heal' || eff.effectType === 'temp_hp' || eff.effectType === 'cure_poison')
+                      );
+                      const selfCostLabel =
+                        eff?.isPotion && houseRules.potionBonusAction ? '附赠' : '动作';
+                      const selfCanAfford = canAffordMyAction(
+                        eff?.isPotion ? selfPotionCost : 'action'
+                      );
+                      const throwCanAfford = canAffordMyAction('action');
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex min-w-[205px] max-w-[270px] flex-col justify-between gap-1.5 rounded-xl border border-emerald-500/35 bg-obsidian-900 p-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-bold text-emerald-200">{item.name}</span>
+                            <span className="rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold-300">
+                              ×{item.quantity}
+                            </span>
+                          </div>
+                          <RichTooltip content={item.summary}>
+                            <div className="line-clamp-2 text-[10px] text-slate-400">
+                              {item.summary}
+                            </div>
+                          </RichTooltip>
+                          <div className="flex flex-wrap gap-1.5">
+                            {canSelfDrink && (
+                              <button
+                                type="button"
+                                disabled={!selfCanAfford}
+                                onClick={() => executeUseConsumable(item, myPcCombatant?.id, true)}
+                                className="flex-1 rounded-lg bg-emerald-500/20 px-2 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                              >
+                                🧪 自饮 [{selfCostLabel}]
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!throwCanAfford || !primaryTarget}
+                              title={
+                                !primaryTarget
+                                  ? `请先锁定 1 名${isAllyItem ? '队友' : '敌对'}目标`
+                                  : `对【${primaryTarget.name}】使用（射程 ${eff?.rangeFt || 20} 尺）`
+                              }
+                              onClick={() => executeUseConsumable(item, primaryTarget?.id, false)}
+                              className={`flex-1 rounded-lg px-2 py-1 text-[11px] font-bold disabled:cursor-not-allowed disabled:opacity-35 ${
+                                isAllyItem
+                                  ? 'bg-sky-500/20 text-sky-200 hover:bg-sky-500/35'
+                                  : 'bg-crimson-700/40 text-rose-200 hover:bg-crimson-600/55'
+                              }`}
+                            >
+                              {isAllyItem
+                                ? `🎯 投掷/喂服${primaryTarget ? `→${primaryTarget.name}` : ''}`
+                                : `💥 投掷${primaryTarget ? `→${primaryTarget.name}` : ''}`}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {plTab === 'resources' && (
             <div className="flex flex-wrap gap-2">

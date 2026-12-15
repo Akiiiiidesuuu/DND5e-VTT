@@ -1,5 +1,6 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  buildAttackFlavorNarrative,
   INCAPACITATING_CONDITIONS,
   parseSlashRollCommand,
   rollDiceExpression,
@@ -17,6 +18,7 @@ import {
   initiateSaveBatch,
   pushCombatantTokenAway,
   recordPcSaveResultInBatch,
+  releaseGrapplesHeldBy,
   resolveTargetSavingThrow,
   undoCombatEffect,
   useLegendaryResistanceOnSave,
@@ -89,6 +91,33 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
+        // Consume one-shot Help distraction on target & break attacker's Hide upon making an attack roll!
+        if (meta?.isAttack && !isSecret) {
+          let combatFlagsChanged = false;
+          const attackerSide: 'party' | 'monster' =
+            session.role === 'PL'
+              ? 'party'
+              : room.combat.combatants.find((c) => c.name === (payload.senderOverride || session.nickname))?.type === 'monster'
+                ? 'monster'
+                : 'party';
+          if (targetCombatant?.helpedBy && targetCombatant.helpedBy.bySide === attackerSide) {
+            targetCombatant.helpedBy = undefined;
+            combatFlagsChanged = true;
+          }
+          const attackerCmb = room.combat.combatants.find(
+            (c) =>
+              (session.role === 'PL' && c.ownerClientId === session.clientId) ||
+              c.name === (payload.senderOverride || session.nickname)
+          );
+          if (attackerCmb?.hiddenStealth !== undefined) {
+            attackerCmb.hiddenStealth = undefined;
+            combatFlagsChanged = true;
+          }
+          if (combatFlagsChanged) {
+            broadcastCombat(io, room);
+          }
+        }
+
         const entry: LogEntry = {
           id: `roll-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           timestamp: Date.now(),
@@ -102,6 +131,33 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         };
 
         appendLog(io, room, entry);
+
+        // Vivid attack flavor narrative for Critical Hits, Critical Misses & Normal Misses
+        if (
+          room.houseRules?.narrativeLogEnabled !== false &&
+          !isSecret &&
+          meta?.isAttack &&
+          targetCombatant
+        ) {
+          const flavor = buildAttackFlavorNarrative({
+            attackerName: entry.senderName,
+            targetName: targetCombatant.name,
+            isCritSuccess: result.isCritSuccess,
+            isCritFail: result.isCritFail,
+            attackHit: meta.attackHit,
+          });
+          if (flavor) {
+            appendLog(io, room, {
+              id: `nar-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: targetCombatant.isHidden ? 'dm' : 'public',
+              senderName: '战况描写',
+              senderRole: 'DM',
+              content: flavor,
+            });
+          }
+        }
 
         // Automated Target Damage / Healing / SaveBatch Resolution!
         if (meta && !isSecret) {
@@ -266,6 +322,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               toRemove.forEach((t) => set.delete(t));
               c.conditions = Array.from(set);
               latestConditions = c.conditions;
+              if (Array.from(toAdd).some((t) => INCAPACITATING_CONDITIONS.includes(t))) {
+                releaseGrapplesHeldBy(io, room, c);
+              }
             }
             if (matchingCombatants.length > 0) {
               broadcastCombat(io, room);

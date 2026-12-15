@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   SAMPLE_GOBLIN_MODULE,
+  type ModuleEntity,
   type ModulePackage,
   type SceneStatus,
 } from '@dnd-vtt/shared';
@@ -26,6 +27,7 @@ import { getSocket } from '../../stores/socket';
 import { loadSavedDmModule, useVttStore } from '../../stores/useVttStore';
 import { downloadJsonFile } from '../../utils/imageCompress';
 import { AssetDropSlot } from './AssetDropSlot';
+import { EntityStatBlockModal } from './EntityStatBlockModal';
 import { StoryFlowGraph } from './StoryFlowGraph';
 
 function normalizeModuleJson(raw: unknown): ModulePackage {
@@ -86,6 +88,7 @@ export const DmConsole: React.FC = () => {
 
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(activeSceneId);
   const [editingScene, setEditingScene] = useState(false);
+  const [inspectEntity, setInspectEntity] = useState<ModuleEntity | null>(null);
 
   // Sync selectedSceneId when activeSceneId or module loads
   useEffect(() => {
@@ -237,7 +240,7 @@ export const DmConsole: React.FC = () => {
         <div className="flex items-center gap-2 min-w-0">
           <Crown className="h-4 w-4 shrink-0 text-gold-400" />
           <span className="font-fantasy text-sm font-bold text-gold-300 truncate">
-            {module ? module.meta.title : 'DM 模组控制台（仅 DM 可见）'}
+            {module ? module.meta.title : 'DM 模组控制台'}
           </span>
           {module?.meta.levelRange && (
             <span className="rounded bg-gold-500/20 px-2 py-0.5 text-[10px] font-bold text-gold-300">
@@ -292,9 +295,7 @@ export const DmConsole: React.FC = () => {
               尚未加载跑团模组包
             </h3>
             <p className="text-xs leading-relaxed text-slate-400">
-              支持一键导入由外部 AI Agent 生成的标准 <code className="text-gold-300">.json</code>{' '}
-              模组文件（含剧情分支树、朗读文本、DM 秘闻、预设地图与怪物），兼容纯文本模组现场拖入图片绑定。
-              所有模组数据仅存在于 DM 端与服务端受保护区，<strong>绝不向 PL 玩家泄露</strong>。
+              支持导入标准 <code className="text-gold-300">.json</code> 模组包，亦可在右侧场景内绑定本地地图底图与角色立绘。
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               <button
@@ -444,7 +445,7 @@ export const DmConsole: React.FC = () => {
                       onBindImage={(url) => handleBindMapImage(linkedMap.id, url)}
                     />
                     <div className="text-[11px] text-slate-400">
-                      预设棋子：{linkedMap.presetTokens.length} 个（切图时怪物默认设为“DM 隐藏”，右键棋子即可显形）
+                      预设棋子：{linkedMap.presetTokens.length} 个
                     </div>
                   </div>
                 )}
@@ -452,7 +453,7 @@ export const DmConsole: React.FC = () => {
                 {/* Read-Aloud Parchment Card */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-amber-300">朗读文本（向玩家展示）</span>
+                    <span className="font-bold text-amber-300">朗读文本</span>
                     <button
                       type="button"
                       onClick={handleSendReadAloud}
@@ -481,7 +482,7 @@ export const DmConsole: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-bold text-purple-300">
                       <EyeOff className="h-4 w-4" />
-                      DM 秘闻与检定 DC（绝不对玩家公开）
+                      DM 秘闻与检定 DC
                     </div>
                     <button
                       type="button"
@@ -510,29 +511,40 @@ export const DmConsole: React.FC = () => {
                 {linkedEntities.length > 0 && (
                   <div className="space-y-2">
                     <div className="font-bold text-gold-300">
-                      本幕登场角色 / 怪物（点击左侧头像框可现场拖入立绘）
+                      本幕登场角色 / 怪物
                     </div>
                     <div className="grid grid-cols-1 gap-2">
                       {linkedEntities.map((ent) => (
                         <div
                           key={ent.id}
-                          className="flex items-start gap-3 rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-2.5"
+                          onClick={() => setInspectEntity(ent)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') setInspectEntity(ent);
+                          }}
+                          className="group flex cursor-pointer items-start gap-3 rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-2.5 transition hover:border-gold-500/60 hover:bg-obsidian-850"
                         >
-                          <AssetDropSlot
-                            label={ent.name}
-                            imageUrl={ent.avatar}
-                            compact
-                            onBindImage={(url) => handleBindEntityAvatar(ent.id, url)}
-                          />
+                          <div onClick={(e) => e.stopPropagation()}>
+                            <AssetDropSlot
+                              label={ent.name}
+                              imageUrl={ent.avatar}
+                              compact
+                              onBindImage={(url) => handleBindEntityAvatar(ent.id, url)}
+                            />
+                          </div>
                           <div className="flex-1 min-w-0">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5 font-bold text-slate-100">
+                              <div className="flex items-center gap-1.5 font-bold text-slate-100 group-hover:text-gold-200">
                                 {ent.role === 'Monster' ? (
                                   <Skull className="h-3.5 w-3.5 text-rose-400" />
                                 ) : (
                                   <Shield className="h-3.5 w-3.5 text-sky-400" />
                                 )}
                                 {ent.name}
+                                <span className="rounded border border-gold-500/30 bg-gold-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-gold-300">
+                                  查看数据卡
+                                </span>
                               </div>
                               <div className="flex items-center gap-2 font-mono text-[11px]">
                                 <span className="rounded bg-crimson-900/60 px-1.5 py-0.5 text-rose-200">
@@ -547,13 +559,13 @@ export const DmConsole: React.FC = () => {
                               </div>
                             </div>
                             {ent.actions && (
-                              <p className="mt-1 text-[11px] text-slate-300">
+                              <p className="mt-1 truncate text-[11px] text-slate-300">
                                 <strong className="text-gold-400">动作：</strong>
                                 {ent.actions}
                               </p>
                             )}
                             {ent.personality && (
-                              <p className="mt-0.5 text-[11px] text-slate-400">
+                              <p className="mt-0.5 truncate text-[11px] text-slate-400">
                                 <strong className="text-slate-300">扮演：</strong>
                                 {ent.personality}
                               </p>
@@ -628,6 +640,8 @@ export const DmConsole: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Entity Full 5e StatBlock Preview Modal */}
+      <EntityStatBlockModal entity={inspectEntity} onClose={() => setInspectEntity(null)} />
     </div>
   );
 };

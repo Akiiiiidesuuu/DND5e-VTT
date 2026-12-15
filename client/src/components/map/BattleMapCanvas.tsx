@@ -839,7 +839,7 @@ export const BattleMapCanvas: React.FC = () => {
       {role === 'DM' && dmMoveMode === 'free' && !aoePlacement && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gold-500/50 bg-gold-500/15 px-3 py-1.5 text-xs text-gold-200">
           <span className="font-bold">
-            👑 DM 自由场控模式已开启：可随时随意拖拽任意怪物、NPC、PL 或尸体棋子（不扣移动力、不触发借机）
+            👑 自由场控模式：可自由调整任意棋子位置
           </span>
           <button
             type="button"
@@ -1380,7 +1380,7 @@ export const BattleMapCanvas: React.FC = () => {
                 ) : (
                   <>
                     <EyeOff className="h-3.5 w-3.5 text-purple-400" />
-                    隐藏棋子（仅 DM 可见）
+                    隐藏棋子
                   </>
                 )}
               </button>

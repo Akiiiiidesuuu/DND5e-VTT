@@ -4,11 +4,12 @@ import type {
   CharacterAttack,
   CharacterSheet,
   CharacterSpell,
+  InventoryItem,
   SkillKey,
   SpellTargetSpec,
   TargetDisposition5e,
 } from '../types/character.js';
-import type { Combatant, OpportunityAttackWindow } from '../types/combat.js';
+import type { Combatant, CoverLevel, OpportunityAttackWindow } from '../types/combat.js';
 import type { AdvantageMode } from '../types/dice.js';
 import type { BattleMapState, MapToken } from '../types/map.js';
 import type { MonsterAction } from '../types/monster.js';
@@ -1480,4 +1481,217 @@ export function evaluateOpportunityAttack5e(params: {
   }
 
   return { ok: true, reachFt };
+}
+
+/**
+ * 5e PHB p.195 Grapple / Shove size limit:
+ * Cannot grapple or shove a creature more than 1 size category larger than the actor.
+ * (sizeInCells: 1 = Small/Medium, 2 = Large, 3 = Huge, 4 = Gargantuan)
+ */
+export function validateGrappleOrShoveSize5e(params: {
+  actionName: string;
+  actor?: Combatant;
+  target?: Combatant;
+  battleMap?: BattleMapState | null;
+}): TargetValidationResult {
+  const { actionName, actor, target, battleMap } = params;
+  if (!actor || !target) return { ok: true };
+
+  const getSize = (c: Combatant): number => {
+    const tok = battleMap ? findTokenForCombatant(c, battleMap.tokens) : undefined;
+    if (tok?.sizeInCells && tok.sizeInCells >= 1) return tok.sizeInCells;
+    if (c.statBlock?.sizeInCells && c.statBlock.sizeInCells >= 1) return c.statBlock.sizeInCells;
+    const st = c.statBlock?.sizeAndType || '';
+    if (st.includes('超巨型')) return 4;
+    if (st.includes('巨型')) return 3;
+    if (st.includes('大型')) return 2;
+    return 1;
+  };
+
+  const actorSize = getSize(actor);
+  const targetSize = getSize(target);
+  if (targetSize > actorSize + 1) {
+    const sizeLabel = (n: number) =>
+      n >= 4 ? '超巨型' : n === 3 ? '巨型' : n === 2 ? '大型' : '中/小型';
+    return {
+      ok: false,
+      reason: `体型悬殊：【${target.name}】（${sizeLabel(targetSize)}）比【${actor.name}】（${sizeLabel(actorSize)}）大超过 1 个体型，无法执行【${actionName}】！`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Computes a combatant's 5e Passive Perception (10 + Perception bonus). */
+export function getCombatantPassivePerception5e(
+  c: Combatant,
+  pcPassivePerception?: number
+): number {
+  if (c.type === 'pc') {
+    return pcPassivePerception ?? 10;
+  }
+  const sb = c.statBlock;
+  if (sb) {
+    const percSkill = sb.skills?.find((s) => s.key === 'perception');
+    if (percSkill) return 10 + percSkill.bonus;
+    if (sb.senses) {
+      const m = /被动察觉\s*(\d+)/.exec(sb.senses);
+      if (m) return parseInt(m[1], 10);
+    }
+    return 10 + calcAbilityMod(sb.abilities?.wis ?? 10);
+  }
+  return 10;
+}
+
+// ============================================================================
+// 8. 5e Cover, Exhaustion (Lv.1-6), Bonus Action Spell Rule & Equipment Engine
+// ============================================================================
+
+export function computeCoverBonus5e(cover?: CoverLevel): number {
+  if (cover === 'half') return 2;
+  if (cover === 'three_quarters') return 5;
+  return 0;
+}
+
+export interface ExhaustionEffects5e {
+  level: number;
+  abilityCheckDisadv: boolean;
+  speedHalved: boolean;
+  attackSaveDisadv: boolean;
+  maxHpHalved: boolean;
+  speedZero: boolean;
+  dead: boolean;
+  summary: string;
+}
+
+export function getExhaustionEffects5e(rawLevel?: number): ExhaustionEffects5e {
+  const level = Math.max(0, Math.min(6, Math.floor(rawLevel || 0)));
+  const parts: string[] = [];
+  if (level >= 1) parts.push('属性检定劣势');
+  if (level >= 2 && level < 5) parts.push('移速减半');
+  if (level >= 3) parts.push('攻击与豁免劣势');
+  if (level >= 4) parts.push('HP上限减半');
+  if (level >= 5) parts.push('移速归0');
+  if (level >= 6) parts.push('死亡');
+  return {
+    level,
+    abilityCheckDisadv: level >= 1,
+    speedHalved: level >= 2 && level < 5,
+    attackSaveDisadv: level >= 3,
+    maxHpHalved: level >= 4,
+    speedZero: level >= 5,
+    dead: level >= 6,
+    summary: level > 0 ? `力竭 ${level} 级：${parts.join(' / ')}` : '',
+  };
+}
+
+/**
+ * 5e PHB p.202 Bonus Action Spellcasting Rule:
+ * If you cast any spell as a Bonus Action this turn, the ONLY other spell you can cast
+ * during the same turn is a Cantrip (level 0) with a casting time of 1 Action.
+ */
+export function validateBonusActionSpellRule5e(params: {
+  bonusLeveledSpellCast?: boolean;
+  spellLevel: number;
+  actionCost: 'action' | 'bonus' | 'reaction' | 'free';
+}): { ok: boolean; reason?: string } {
+  if (params.bonusLeveledSpellCast && params.actionCost === 'action' && params.spellLevel > 0) {
+    return {
+      ok: false,
+      reason: '5e 规则（PHB p.202）：本回合已使用附赠动作施法，动作施法仅限 0 环戏法！',
+    };
+  }
+  return { ok: true };
+}
+
+export interface EquipmentDerivedStats5e {
+  computedAc: number | null;
+  acFormula?: string;
+  saveBonus: number;
+  speedBonus: number;
+  stealthDisadvantage: boolean;
+  resistances: string[];
+  attunedCount: number;
+  equippedWeaponAttacks: CharacterAttack[];
+}
+
+export function computeEquipmentDerivedStats5e(character: CharacterSheet): EquipmentDerivedStats5e {
+  const inv: InventoryItem[] = character.inventory || [];
+  const dexMod = calcAbilityMod(character.abilities.dex);
+
+  let armorBase: number | null = null;
+  let armorFormula = '';
+  let flatAcBonus = 0;
+  let saveBonus = 0;
+  let speedBonus = 0;
+  let stealthDisadvantage = false;
+  const resSet = new Set<string>();
+  let attunedCount = 0;
+  const equippedWeaponAttacks: CharacterAttack[] = [];
+
+  for (const item of inv) {
+    if (item.attuned) attunedCount += 1;
+    if (!item.equipped) continue;
+    const magicActive = !item.requiresAttunement || Boolean(item.attuned);
+
+    if (item.kind === 'armor' && item.armorBaseAc !== undefined) {
+      let ac = item.armorBaseAc;
+      if (item.armorCategory === 'light') {
+        ac = item.armorBaseAc + dexMod;
+        armorFormula = `${item.name}(${item.armorBaseAc}+敏捷${dexMod >= 0 ? `+${dexMod}` : dexMod})`;
+      } else if (item.armorCategory === 'medium') {
+        const capped = Math.min(2, dexMod);
+        ac = item.armorBaseAc + capped;
+        armorFormula = `${item.name}(${item.armorBaseAc}+敏捷${capped >= 0 ? `+${capped}` : capped})`;
+      } else {
+        armorFormula = `${item.name}(${item.armorBaseAc})`;
+      }
+      armorBase = ac;
+      if (item.stealthDisadvantage) stealthDisadvantage = true;
+    }
+
+    if (item.acBonus && (item.kind === 'shield' || magicActive)) {
+      flatAcBonus += item.acBonus;
+    }
+    if (item.saveBonus && magicActive) {
+      saveBonus += item.saveBonus;
+    }
+    if (item.speedBonus && magicActive) {
+      speedBonus += item.speedBonus;
+    }
+    if (item.resistances && magicActive) {
+      item.resistances.forEach((r) => resSet.add(r));
+    }
+    if (item.kind === 'weapon' && item.linkedAttack) {
+      equippedWeaponAttacks.push({
+        ...item.linkedAttack,
+        id: `eq-${item.id}`,
+      });
+    }
+  }
+
+  let computedAc: number | null = null;
+  if (armorBase !== null) {
+    computedAc = armorBase + flatAcBonus;
+  } else if (flatAcBonus > 0) {
+    const cls = character.className || '';
+    let baseUnarmored = 10 + dexMod;
+    if (cls.includes('野蛮人')) {
+      baseUnarmored = Math.max(baseUnarmored, 10 + dexMod + calcAbilityMod(character.abilities.con));
+    } else if (cls.includes('武僧') && !inv.some((i) => i.equipped && i.kind === 'shield')) {
+      baseUnarmored = Math.max(baseUnarmored, 10 + dexMod + calcAbilityMod(character.abilities.wis));
+    }
+    computedAc = baseUnarmored + flatAcBonus;
+    armorFormula = `无甲(${baseUnarmored})+装备(${flatAcBonus})`;
+  }
+
+  return {
+    computedAc,
+    acFormula: armorFormula || undefined,
+    saveBonus,
+    speedBonus,
+    stealthDisadvantage,
+    resistances: Array.from(resSet),
+    attunedCount,
+    equippedWeaponAttacks,
+  };
 }

@@ -13,6 +13,7 @@ import {
   type CheckRequestPayload,
 } from '@dnd-vtt/shared';
 import { useVttStore } from '../../stores/useVttStore';
+import { RichTooltip } from '../common/RichTooltip';
 import { RequestCheckModal } from '../dm/RequestCheckModal';
 
 export const HandoutAndOverlays: React.FC = () => {
@@ -219,7 +220,7 @@ export const HandoutAndOverlays: React.FC = () => {
                 <div className="mt-2.5 flex items-center justify-between rounded-xl border border-gold-500/30 bg-obsidian-950 px-3 py-2 text-xs">
                   <div>
                     <div className="text-[11px] text-slate-400">
-                      已按【{character.name}】人物卡自动计算
+                      【{character.name}】检定加值
                     </div>
                     <div className="text-[11px] text-sky-300">{detail}</div>
                   </div>
@@ -437,7 +438,9 @@ export const HandoutAndOverlays: React.FC = () => {
                   className="parchment-card block w-full rounded-xl p-3 text-left transition hover:brightness-105"
                 >
                   <div className="font-fantasy text-sm font-bold text-amber-950">{h.title}</div>
-                  <p className="mt-1 line-clamp-3 text-xs text-amber-950/80">{h.content}</p>
+                  <RichTooltip title={h.title} content={h.content}>
+                    <p className="mt-1 line-clamp-3 text-xs text-amber-950/80">{h.content}</p>
+                  </RichTooltip>
                 </button>
               ))}
             </div>

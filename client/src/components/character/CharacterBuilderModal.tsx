@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { BookOpen, Check, ChevronLeft, ChevronRight, Dices, Flame, Sparkles, Wand2, X } from 'lucide-react';
+import { RichTooltip } from '../common/RichTooltip';
 import {
   ABILITY_LIST,
   buildClassFeatureKit,
@@ -372,7 +373,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-400">背景（自动赠送 2 项熟练技能）</label>
+                  <label className="mb-1 block text-slate-400">背景</label>
                   <select
                     value={backgroundId}
                     onChange={(e) => handleBackgroundChange(e.target.value)}
@@ -596,7 +597,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                 <div className="space-y-2 rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-3">
                   <div className="flex items-center justify-between">
                     <span className="text-slate-300">
-                      一键连掷 6 组 4d6（自动舍弃最低一颗），随后可<strong>拖拽下方属性卡片互换分配</strong>：
+                      连掷 6 组 4d6 取高三，随后可<strong>拖拽下方属性卡片互换分配</strong>：
                     </span>
                     <button
                       type="button"
@@ -898,7 +899,13 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                               </span>
                             </span>
                           </div>
-                          <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">{sp.summary}</p>
+                          <RichTooltip
+                            title={sp.name}
+                            meta={`${sp.level === 0 ? '戏法' : `${sp.level} 环`}${sp.range ? ` · ${sp.range}` : ''}${sp.concentration ? ' · 专注' : ''}`}
+                            content={sp.summary}
+                          >
+                            <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">{sp.summary}</p>
+                          </RichTooltip>
                         </button>
                       );
                     })}

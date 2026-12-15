@@ -5,16 +5,23 @@ import {
   computeHealthTier,
   createDefaultTurnEconomy,
   findTokenForCombatant,
+  getCombatantPassivePerception5e,
+  getExhaustionEffects5e,
   INCAPACITATING_CONDITIONS,
   inferMonsterMeleeReachFt,
   inferMonsterSizeInCells,
   initMonsterSpellSlots,
+  isCombatantDead,
   isTargetAllyOf,
   resolveMonsterStatBlock,
   rollDiceExpression,
+  type AbilityKey,
   type Combatant,
   type ConditionTag,
+  type CoverLevel,
+  type InventoryItem,
   type MapToken,
+  type MonsterAction,
   type MonsterStatBlock,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
@@ -26,6 +33,10 @@ import {
   getAuthorizedRoom,
   requireDm,
 } from './helpers.js';
+import {
+  applyHpDeltaToCombatant,
+  resolveTargetSavingThrow,
+} from '../utils/combatResolution.js';
 
 function sortCombatantsDesc(combatants: Combatant[], activeId?: string): number {
   combatants.sort((a, b) => {
@@ -40,7 +51,13 @@ function sortCombatantsDesc(combatants: Combatant[], activeId?: string): number 
 }
 
 function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combatant): void {
-  const maxMove = c.turnEconomy?.maxMovement || c.statBlock?.speed || 30;
+  const baseMaxMove = c.turnEconomy?.maxMovement || c.statBlock?.speed || 30;
+  const exh = getExhaustionEffects5e(c.exhaustion);
+  const effectiveMove = exh.speedZero
+    ? 0
+    : exh.speedHalved
+      ? Math.max(5, Math.floor(baseMaxMove / 2))
+      : baseMaxMove;
   const immobilized = c.conditions.some((t) =>
     (['束缚', '麻痹', '昏迷', '眩晕', '被擒抱'] as ConditionTag[]).includes(t)
   );
@@ -51,12 +68,23 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
     maxBonusActions: 1,
     reactions: 1,
     maxReactions: 1,
-    movementRemaining: immobilized ? 0 : maxMove,
-    maxMovement: maxMove,
+    movementRemaining: immobilized ? 0 : effectiveMove,
+    maxMovement: baseMaxMove,
   };
+  if (c.legendaryActions && c.legendaryActions.max > 0) {
+    c.legendaryActions.current = c.legendaryActions.max;
+  }
   c.multiattackRemaining = 0;
   c.bonusLeveledSpellCast = false;
   c.disengaged = false;
+  c.readiedAction = false;
+
+  // 5e Help lasts until the start of the helper's next turn
+  for (const other of room.combat.combatants) {
+    if (other.helpedBy?.combatantId === c.id) {
+      other.helpedBy = undefined;
+    }
+  }
 
   // PHB p.192: Dodge ends at start of your next turn (sync removal back to PC client!)
   if (c.conditions.includes('回避')) {
@@ -211,6 +239,14 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
               max: resolvedStatBlock.legendaryResistancesMax,
             }
           : undefined,
+        legendaryActions: resolvedStatBlock?.legendaryActionsMax
+          ? {
+              current: resolvedStatBlock.legendaryActionsMax,
+              max: resolvedStatBlock.legendaryActionsMax,
+            }
+          : undefined,
+        cover: ownerSummary?.cover ?? 'none',
+        exhaustion: ownerSummary?.exhaustion ?? 0,
         healthTier: computeHealthTier(hp, maxHp),
         conditions: (ownerSummary?.conditions as ConditionTag[] | undefined) || [],
         isHidden: isDm ? Boolean(payload.isHidden) : false,
@@ -1132,6 +1168,14 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
                   max: instanceStatBlock.legendaryResistancesMax,
                 }
               : undefined,
+            legendaryActions: instanceStatBlock.legendaryActionsMax
+              ? {
+                  current: instanceStatBlock.legendaryActionsMax,
+                  max: instanceStatBlock.legendaryActionsMax,
+                }
+              : undefined,
+            cover: 'none',
+            exhaustion: 0,
             healthTier: computeHealthTier(hp, hp),
             conditions: [],
             isHidden,
@@ -1207,6 +1251,869 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       slot.used = Math.max(0, Math.min(slot.max, slot.used + delta));
       broadcastCombat(io, room);
       ack?.({ ok: true, remaining: slot.max - slot.used });
+    }
+  );
+
+  // 5e Standard Combat Action: Escape Grapple / Restraint (Action -> Athletics or Acrobatics vs Escape DC)
+  socket.on(
+    'combat:escape-grapple',
+    (
+      payload: {
+        combatantId: string;
+        skill: 'athletics' | 'acrobatics';
+        bonus: number;
+        reliableMinRoll?: number;
+      },
+      ack?: (res: { ok: boolean; escaped?: boolean; total?: number; dc?: number; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false, error: '参数无效' });
+        return;
+      }
+      const { room, session } = ctx;
+      const c = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!c) {
+        ack?.({ ok: false, error: '未找到单位' });
+        return;
+      }
+      if (session.role !== 'DM' && c.ownerClientId !== session.clientId) {
+        ack?.({ ok: false, error: '无权操作该单位' });
+        return;
+      }
+      const hasGrapple = c.conditions.includes('被擒抱') || c.conditions.includes('束缚');
+      if (!hasGrapple) {
+        ack?.({ ok: false, error: '当前未处于被擒抱或束缚状态' });
+        return;
+      }
+
+      const escapeDc = c.grappledBy?.escapeDc ?? 13;
+      const skillLabel = payload.skill === 'acrobatics' ? '体操' : '运动';
+      const expr = `1d20${payload.bonus >= 0 ? `+${payload.bonus}` : payload.bonus}`;
+      const roll = rollDiceExpression(expr, 'normal');
+      if (payload.reliableMinRoll && payload.reliableMinRoll > 1) {
+        const d20Term = roll.terms.find((t) => t.sides === 20 && t.kept.length === 1);
+        if (d20Term && d20Term.kept[0] < payload.reliableMinRoll) {
+          const diff = payload.reliableMinRoll - d20Term.kept[0];
+          d20Term.kept[0] = payload.reliableMinRoll;
+          roll.total += diff;
+          roll.isCritFail = false;
+        }
+      }
+      const escaped = roll.total >= escapeDc;
+
+      appendLog(io, room, {
+        id: `esc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'roll',
+        visibility: c.isHidden ? 'dm' : 'public',
+        senderName: c.name,
+        senderRole: session.role,
+        title: `挣脱擒抱/束缚（${skillLabel}检定）`,
+        roll,
+        meta: { dcTarget: escapeDc, dcSuccess: escaped },
+      });
+
+      if (escaped) {
+        const removed: ConditionTag[] = [];
+        if (c.conditions.includes('被擒抱')) removed.push('被擒抱');
+        if (c.conditions.includes('束缚')) removed.push('束缚');
+        c.conditions = c.conditions.filter((t) => t !== '被擒抱' && t !== '束缚');
+        c.grappledBy = undefined;
+        // Restore normal turn movement if no other immobilizing condition remains
+        if (c.turnEconomy && c.turnEconomy.movementRemaining === 0) {
+          c.turnEconomy.movementRemaining = c.turnEconomy.maxMovement;
+        }
+        broadcastCombat(io, room);
+
+        if (c.type === 'pc' && c.ownerClientId) {
+          const member = room.members[c.ownerClientId];
+          if (member?.characterSummary) member.characterSummary.conditions = c.conditions;
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:condition-delta', {
+              add: [],
+              remove: removed,
+              conditions: c.conditions,
+            });
+          }
+        }
+
+        appendLog(io, room, {
+          id: `esc-ok-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: c.isHidden ? 'dm' : 'public',
+          senderName: '战斗动作',
+          senderRole: session.role,
+          content: `🔓【${c.name}】${skillLabel}检定 ${roll.total} ≥ DC ${escapeDc}，成功挣脱【${removed.join('、')}】恢复自由移动！`,
+        });
+      }
+
+      ack?.({ ok: true, escaped, total: roll.total, dc: escapeDc });
+    }
+  );
+
+  // 5e Standard Combat Action: Help (distract hostile within 5ft -> grants Advantage to next allied attack!)
+  socket.on(
+    'combat:help-action',
+    (
+      payload: { actorCombatantId: string; targetCombatantId?: string },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.actorCombatantId) {
+        ack?.({ ok: false, error: '参数无效' });
+        return;
+      }
+      const { room, session } = ctx;
+      const actor = room.combat.combatants.find((x) => x.id === payload.actorCombatantId);
+      if (!actor) {
+        ack?.({ ok: false, error: '未找到行动单位' });
+        return;
+      }
+      if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) {
+        ack?.({ ok: false, error: '无权操作该单位' });
+        return;
+      }
+
+      const target = payload.targetCombatantId
+        ? room.combat.combatants.find((x) => x.id === payload.targetCombatantId)
+        : undefined;
+
+      if (target) {
+        if (isTargetAllyOf(actor, target)) {
+          ack?.({ ok: false, error: '干扰攻击协助请锁定 5 尺内的敌对目标（或取消目标进行常规技能协助）' });
+          return;
+        }
+        if (target.type === 'monster' && isCombatantDead(target)) {
+          ack?.({ ok: false, error: `目标【${target.name}】已阵亡` });
+          return;
+        }
+        const aTok = findTokenForCombatant(actor, room.battleMap.tokens);
+        const tTok = findTokenForCombatant(target, room.battleMap.tokens);
+        if (aTok && tTok) {
+          const dist = calcTokenDistanceFt(aTok, tTok, room.battleMap.gridSize);
+          if (dist > 5) {
+            ack?.({ ok: false, error: `【${target.name}】距离 ${dist} 尺，超出协助干扰范围（5 尺）` });
+            return;
+          }
+        }
+        const bySide: 'party' | 'monster' = actor.type === 'monster' ? 'monster' : 'party';
+        target.helpedBy = { combatantId: actor.id, byName: actor.name, bySide };
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `help-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: actor.isHidden ? 'dm' : 'public',
+          senderName: '协助 (Help)',
+          senderRole: session.role,
+          content: `🤝【${actor.name}】干扰了 5 尺内的【${target.name}】，下回合前下一名盟友对其发动的攻击检定自动获得【优势】！`,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      appendLog(io, room, {
+        id: `help-gen-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: actor.isHidden ? 'dm' : 'public',
+        senderName: '协助 (Help)',
+        senderRole: session.role,
+        content: `🤝【${actor.name}】消耗 1 动作协助盟友，赋予其下一次属性/技能检定优势。`,
+      });
+      ack?.({ ok: true });
+    }
+  );
+
+  // 5e Standard Combat Action: Hide (rolls Stealth vs highest hostile Passive Perception -> grants Unseen Attacker Advantage!)
+  socket.on(
+    'combat:hide-action',
+    (
+      payload: { combatantId: string; stealthBonus: number; reliableMinRoll?: number; label?: string },
+      ack?: (res: { ok: boolean; hidden?: boolean; total?: number; maxPP?: number }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const actor = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!actor) {
+        ack?.({ ok: false });
+        return;
+      }
+      if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
+
+      const expr = `1d20${payload.stealthBonus >= 0 ? `+${payload.stealthBonus}` : payload.stealthBonus}`;
+      const roll = rollDiceExpression(expr, 'normal');
+      if (payload.reliableMinRoll && payload.reliableMinRoll > 1) {
+        const d20Term = roll.terms.find((t) => t.sides === 20 && t.kept.length === 1);
+        if (d20Term && d20Term.kept[0] < payload.reliableMinRoll) {
+          const diff = payload.reliableMinRoll - d20Term.kept[0];
+          d20Term.kept[0] = payload.reliableMinRoll;
+          roll.total += diff;
+          roll.isCritFail = false;
+        }
+      }
+
+      // Find highest Passive Perception among living hostile combatants
+      let maxPP = 10;
+      let observerName = '';
+      for (const other of room.combat.combatants) {
+        if (other.id === actor.id) continue;
+        if (isTargetAllyOf(actor, other)) continue;
+        if (other.type === 'monster' && isCombatantDead(other)) continue;
+        if (other.conditions.includes('昏迷') || other.conditions.includes('失明')) continue;
+        const member = other.ownerClientId ? room.members[other.ownerClientId] : undefined;
+        const pp = getCombatantPassivePerception5e(other, member?.characterSummary?.passivePerception);
+        if (pp >= maxPP) {
+          maxPP = pp;
+          observerName = other.name;
+        }
+      }
+
+      const hidden = roll.total >= maxPP;
+      actor.hiddenStealth = hidden ? roll.total : undefined;
+      broadcastCombat(io, room);
+
+      appendLog(io, room, {
+        id: `hide-roll-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'roll',
+        visibility: actor.isHidden ? 'dm' : 'public',
+        senderName: actor.name,
+        senderRole: session.role,
+        title: payload.label || '躲藏 (隐匿检定)',
+        roll,
+        meta: { dcTarget: maxPP, dcSuccess: hidden },
+      });
+
+      appendLog(io, room, {
+        id: `hide-res-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: actor.isHidden ? 'dm' : 'public',
+        senderName: '躲藏判定',
+        senderRole: session.role,
+        content: hidden
+          ? `🥷【${actor.name}】隐匿检定 ${roll.total} ≥ 敌方最高被动察觉 ${maxPP}${observerName ? `（${observerName}）` : ''} → 躲藏成功！下一次攻击自动获得【隐匿优势】（攻击后自动破隐）！`
+          : `👀【${actor.name}】隐匿检定 ${roll.total} < 敌方最高被动察觉 ${maxPP}${observerName ? `（${observerName}）` : ''} → 行踪暴露，未能成功隐匿。`,
+      });
+
+      ack?.({ ok: true, hidden, total: roll.total, maxPP });
+    }
+  );
+
+  // 5e Standard Combat Action: Ready (marks readiedAction -> unlocks off-turn Reaction trigger!)
+  socket.on(
+    'combat:ready-action',
+    (payload: { combatantId: string; triggerNote?: string }, ack?: (res: { ok: boolean }) => void) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const actor = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!actor) {
+        ack?.({ ok: false });
+        return;
+      }
+      if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
+      actor.readiedAction = true;
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `ready-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: actor.isHidden ? 'dm' : 'public',
+        senderName: '预备动作 (Ready)',
+        senderRole: session.role,
+        content: `⏳【${actor.name}】进入【预备动作】状态：他人回合内可点击「⚡ 触发预备攻击 [反应]」消耗反应出招！`,
+      });
+      ack?.({ ok: true });
+    }
+  );
+
+  socket.on('combat:trigger-ready', (payload: { combatantId: string }) => {
+    const ctx = getAuthorizedRoom(socket);
+    if (!ctx || !payload?.combatantId) return;
+    const { room, session } = ctx;
+    const actor = room.combat.combatants.find((x) => x.id === payload.combatantId);
+    if (!actor) return;
+    if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) return;
+    actor.readiedAction = false;
+    if (actor.turnEconomy && actor.turnEconomy.reactions > 0) {
+      actor.turnEconomy.reactions -= 1;
+    }
+    broadcastCombat(io, room);
+  });
+
+  // 5e Cover Toggle (Half Cover +2 AC/DEX save, Three-Quarters Cover +5 AC/DEX save)
+  socket.on(
+    'combat:set-cover',
+    (
+      payload: { combatantId: string; cover: CoverLevel },
+      ack?: (res: { ok: boolean }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const c = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!c) {
+        ack?.({ ok: false });
+        return;
+      }
+      if (session.role !== 'DM' && c.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
+      c.cover = payload.cover;
+      if (c.type === 'pc' && c.ownerClientId && room.members[c.ownerClientId]?.characterSummary) {
+        room.members[c.ownerClientId].characterSummary!.cover = payload.cover;
+      }
+      broadcastCombat(io, room);
+      const label =
+        payload.cover === 'half'
+          ? '半掩体（+2 AC / 敏捷豁免）'
+          : payload.cover === 'three_quarters'
+            ? '四分之三掩体（+5 AC / 敏捷豁免）'
+            : '无掩体';
+      appendLog(io, room, {
+        id: `cov-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: c.isHidden ? 'dm' : 'public',
+        senderName: '掩体状态',
+        senderRole: session.role,
+        content: `🧱【${c.name}】当前掩体已设为【${label}】。`,
+      });
+      ack?.({ ok: true });
+    }
+  );
+
+  // 5e Stabilize Dying Creature (Medicine DC 10 within 5ft, or auto-success with Healer's Kit)
+  socket.on(
+    'combat:stabilize',
+    (
+      payload: {
+        actorCombatantId?: string;
+        actorName?: string;
+        targetCombatantId: string;
+        medicineBonus?: number;
+        autoSuccess?: boolean;
+      },
+      ack?: (res: { ok: boolean; stabilized?: boolean; total?: number; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.targetCombatantId) {
+        ack?.({ ok: false, error: '请选择一名濒死队友' });
+        return;
+      }
+      const { room, session } = ctx;
+      const target = room.combat.combatants.find((x) => x.id === payload.targetCombatantId);
+      if (!target || target.type !== 'pc') {
+        ack?.({ ok: false, error: '仅能对濒死角色执行急救稳伤' });
+        return;
+      }
+      if ((target.hp ?? 1) > 0) {
+        ack?.({ ok: false, error: `【${target.name}】当前生命值高于 0，无需稳伤` });
+        return;
+      }
+      const actor = payload.actorCombatantId
+        ? room.combat.combatants.find((x) => x.id === payload.actorCombatantId)
+        : undefined;
+      if (actor) {
+        const aTok = findTokenForCombatant(actor, room.battleMap.tokens);
+        const tTok = findTokenForCombatant(target, room.battleMap.tokens);
+        if (aTok && tTok) {
+          const dist = calcTokenDistanceFt(aTok, tTok, room.battleMap.gridSize);
+          if (dist > 5) {
+            ack?.({ ok: false, error: `【${target.name}】距离 ${dist} 尺，急救稳伤需在 5 尺内` });
+            return;
+          }
+        }
+      }
+
+      const actorName = payload.actorName || actor?.name || session.nickname;
+      let stabilized = Boolean(payload.autoSuccess);
+      let total = 10;
+
+      if (!payload.autoSuccess) {
+        const bonus = payload.medicineBonus ?? 0;
+        const roll = rollDiceExpression(`1d20${bonus >= 0 ? `+${bonus}` : bonus}`, 'normal');
+        total = roll.total;
+        stabilized = roll.total >= 10;
+        appendLog(io, room, {
+          id: `stab-roll-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: actorName,
+          senderRole: session.role,
+          title: `急救稳伤（医药检定 · 目标 ${target.name}）`,
+          roll,
+          meta: { dcTarget: 10, dcSuccess: stabilized },
+        });
+      }
+
+      if (stabilized && target.ownerClientId) {
+        const member = room.members[target.ownerClientId];
+        if (member?.socketId) {
+          io.to(member.socketId).emit('character:stabilized', {
+            byName: actorName,
+            viaKit: Boolean(payload.autoSuccess),
+          });
+        }
+      }
+
+      appendLog(io, room, {
+        id: `stab-res-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '急救稳伤',
+        senderRole: session.role,
+        content: stabilized
+          ? `🩹【${actorName}】${payload.autoSuccess ? '使用治疗包直接止血' : `医药检定 ${total} ≥ DC 10`}，成功稳定了【${target.name}】的伤势（不再进行死亡豁免）！`
+          : `❌【${actorName}】急救检定失败（${total} < DC 10），未能止住【${target.name}】的伤势。`,
+      });
+
+      ack?.({ ok: true, stabilized, total });
+    }
+  );
+
+  // 5e Battle Consumables Engine (Potions, Thrown Potions, Antitoxin, Healer's Kit, Holy Water, Alchemist's Fire, Acid, Grease)
+  socket.on(
+    'combat:use-item',
+    (
+      payload: {
+        actorCombatantId?: string;
+        actorName: string;
+        targetCombatantId?: string;
+        itemName: string;
+        effectType: 'heal' | 'cure_poison' | 'damage_throw' | 'stabilize' | 'temp_hp' | 'save_condition';
+        diceExpr?: string;
+        damageType?: string;
+        rangeFt?: number;
+        saveAbility?: AbilityKey;
+        saveDc?: number;
+        applyConditionOnFail?: ConditionTag;
+        effectiveVsTypes?: string[];
+      },
+      ack?: (res: { ok: boolean; error?: string; amount?: number }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.itemName) {
+        ack?.({ ok: false, error: '无效的道具参数' });
+        return;
+      }
+      const { room, session } = ctx;
+      const actor = payload.actorCombatantId
+        ? room.combat.combatants.find((x) => x.id === payload.actorCombatantId)
+        : undefined;
+      const target = payload.targetCombatantId
+        ? room.combat.combatants.find((x) => x.id === payload.targetCombatantId)
+        : actor;
+
+      if (!target) {
+        ack?.({ ok: false, error: '请先锁定目标单位（或将自己加入先攻表）' });
+        return;
+      }
+
+      const isSelf = actor ? target.id === actor.id : false;
+      const maxRange = payload.rangeFt ?? 20;
+      if (!isSelf && actor) {
+        const aTok = findTokenForCombatant(actor, room.battleMap.tokens);
+        const tTok = findTokenForCombatant(target, room.battleMap.tokens);
+        if (aTok && tTok) {
+          const dist = calcTokenDistanceFt(aTok, tTok, room.battleMap.gridSize);
+          if (dist > maxRange) {
+            ack?.({
+              ok: false,
+              error: `【${target.name}】距离 ${dist} 尺，超出【${payload.itemName}】使用射程（${maxRange} 尺）`,
+            });
+            return;
+          }
+        }
+      }
+
+      const actorName = payload.actorName || actor?.name || session.nickname;
+      const verb = isSelf
+        ? '饮用/使用了'
+        : maxRange <= 5
+          ? `向【${target.name}】喂服/使用了`
+          : `向【${target.name}】投掷了`;
+
+      if (payload.effectType === 'heal') {
+        const roll = rollDiceExpression(payload.diceExpr || '2d4+2', 'normal');
+        appendLog(io, room, {
+          id: `item-roll-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: actorName,
+          senderRole: session.role,
+          title: `${payload.itemName}（${isSelf ? '自饮回复' : `投掷/喂服 → ${target.name}`}）`,
+          roll,
+        });
+        applyHpDeltaToCombatant(io, room, target, roll.total, `${payload.itemName}治疗`);
+        if (room.houseRules?.narrativeLogEnabled !== false) {
+          appendLog(io, room, {
+            id: `item-nar-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: target.isHidden ? 'dm' : 'public',
+            senderName: '道具效果',
+            senderRole: session.role,
+            content: isSelf
+              ? `🧪 ${actorName} 仰头喝下【${payload.itemName}】，温热的红光迅速抚平了身上的伤口！`
+              : `🧪 ${actorName} 精准抛出【${payload.itemName}】，药瓶在【${target.name}】身旁炸开化作治愈微光！`,
+          });
+        }
+        ack?.({ ok: true, amount: roll.total });
+        return;
+      }
+
+      if (payload.effectType === 'temp_hp') {
+        const roll = rollDiceExpression(payload.diceExpr || '10', 'normal');
+        const nextTemp = Math.max(target.tempHp || 0, roll.total);
+        target.tempHp = nextTemp;
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const member = room.members[target.ownerClientId];
+          if (member?.characterSummary) member.characterSummary.tempHp = nextTemp;
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:hp-synced', {
+              hp: target.hp ?? 0,
+              tempHp: nextTemp,
+              conditions: target.conditions,
+              delta: 0,
+              reason: `${payload.itemName} 赋予 ${roll.total} 点临时生命值`,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `item-thp-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '道具效果',
+          senderRole: session.role,
+          content: `🛡️ ${actorName} ${verb}【${payload.itemName}】，【${target.name}】获得 ${roll.total} 点临时生命值！`,
+        });
+        ack?.({ ok: true, amount: roll.total });
+        return;
+      }
+
+      if (payload.effectType === 'cure_poison') {
+        target.conditions = target.conditions.filter((c) => c !== '中毒');
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const member = room.members[target.ownerClientId];
+          if (member?.characterSummary) member.characterSummary.conditions = target.conditions;
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:condition-delta', {
+              add: [],
+              remove: ['中毒'],
+              conditions: target.conditions,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `item-cure-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '道具效果',
+          senderRole: session.role,
+          content: `🌿 ${actorName} ${verb}【${payload.itemName}】，清除了【${target.name}】的【中毒】状态！`,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      if (payload.effectType === 'stabilize') {
+        if (target.type !== 'pc' || (target.hp ?? 1) > 0) {
+          ack?.({ ok: false, error: `【${target.name}】当前不处于 0 HP 濒死状态` });
+          return;
+        }
+        if (target.ownerClientId) {
+          const member = room.members[target.ownerClientId];
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:stabilized', {
+              byName: actorName,
+              viaKit: true,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `item-kit-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '治疗包急救',
+          senderRole: session.role,
+          content: `🩹 ${actorName} 使用【${payload.itemName}】为【${target.name}】迅速包扎止血，伤势已直接稳定！`,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      if (payload.effectType === 'damage_throw') {
+        if (payload.effectiveVsTypes && payload.effectiveVsTypes.length > 0) {
+          const rawType = `${target.statBlock?.sizeAndType || ''} ${target.statBlock?.category || ''} ${target.name}`;
+          const matched = payload.effectiveVsTypes.some((kw) => rawType.includes(kw));
+          if (!matched) {
+            appendLog(io, room, {
+              id: `item-noeff-${Date.now()}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: target.isHidden ? 'dm' : 'public',
+              senderName: '道具效果',
+              senderRole: session.role,
+              content: `💧 ${actorName} 向【${target.name}】泼洒了【${payload.itemName}】，但该目标并非不死生物或邪魔，未造成伤害！`,
+            });
+            ack?.({ ok: true, amount: 0 });
+            return;
+          }
+        }
+        const roll = rollDiceExpression(payload.diceExpr || '2d6', 'normal');
+        appendLog(io, room, {
+          id: `item-dmg-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: actorName,
+          senderRole: session.role,
+          title: `投掷 ${payload.itemName} → ${target.name}`,
+          roll,
+        });
+        applyHpDeltaToCombatant(
+          io,
+          room,
+          target,
+          -roll.total,
+          `${payload.itemName}（${payload.damageType || '火焰'}伤害）`,
+          { damageType: payload.damageType || '火焰' }
+        );
+        ack?.({ ok: true, amount: roll.total });
+        return;
+      }
+
+      if (payload.effectType === 'save_condition' && payload.saveAbility && payload.saveDc) {
+        resolveTargetSavingThrow(io, room, target, {
+          sourceName: actorName,
+          effectName: payload.itemName,
+          saveAbility: payload.saveAbility,
+          saveDc: payload.saveDc,
+          applyConditionOnFail: payload.applyConditionOnFail,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      ack?.({ ok: true });
+    }
+  );
+
+  // 5e Boss Legendary Action Expenditure (DM-only off-turn boss actions!)
+  socket.on(
+    'combat:use-legendary-action',
+    (
+      payload: { combatantId: string; cost: number; actionName: string },
+      ack?: (res: { ok: boolean; remaining?: number; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false, error: '仅 DM 可消耗传奇动作' });
+        return;
+      }
+      const { room } = ctx;
+      const boss = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!boss || !boss.legendaryActions) {
+        ack?.({ ok: false, error: '该单位没有传奇动作池' });
+        return;
+      }
+      const cost = Math.max(1, Math.min(3, payload.cost || 1));
+      if (boss.legendaryActions.current < cost) {
+        ack?.({ ok: false, error: `传奇动作点不足（剩余 ${boss.legendaryActions.current}/${boss.legendaryActions.max}）` });
+        return;
+      }
+      boss.legendaryActions.current -= cost;
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `la-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: boss.isHidden ? 'dm' : 'public',
+        senderName: 'Boss 传奇动作',
+        senderRole: 'DM',
+        content: `👑【${boss.name}】在回合间隙消耗 ${cost} 点传奇动作，发动【${payload.actionName}】！（剩余 ${boss.legendaryActions.current}/${boss.legendaryActions.max}）`,
+      });
+      ack?.({ ok: true, remaining: boss.legendaryActions.current });
+    }
+  );
+
+  // DM Omnipotent DIY / Free Override Handler (adjust ANY combatant stats, custom monster actions, or grant PL inspiration/items!)
+  socket.on(
+    'combat:dm-override',
+    (
+      payload: {
+        combatantId: string;
+        patch?: {
+          name?: string;
+          hp?: number;
+          maxHp?: number;
+          tempHp?: number;
+          ac?: number;
+          tempAcBonus?: number;
+          initiative?: number;
+          speed?: number;
+          cover?: CoverLevel;
+          exhaustion?: number;
+          resistances?: string[];
+          immunities?: string[];
+          vulnerabilities?: string[];
+          conditions?: ConditionTag[];
+          legendaryResistances?: { current: number; max: number };
+          legendaryActions?: { current: number; max: number };
+          turnEconomy?: Partial<{
+            actions: number;
+            bonusActions: number;
+            reactions: number;
+            movementRemaining: number;
+          }>;
+          customActions?: MonsterAction[];
+        };
+        grantInspiration?: boolean;
+        giveItem?: InventoryItem;
+        note?: string;
+      },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false, error: '仅 DM 可执行自由裁决修改' });
+        return;
+      }
+      const { room } = ctx;
+      const c = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!c) {
+        ack?.({ ok: false, error: '未找到目标单位' });
+        return;
+      }
+
+      const p = payload.patch || {};
+      if (p.name !== undefined) c.name = p.name;
+      if (p.maxHp !== undefined) c.maxHp = Math.max(1, Math.floor(p.maxHp));
+      if (p.hp !== undefined) c.hp = Math.max(0, Math.floor(p.hp));
+      if (p.tempHp !== undefined) c.tempHp = Math.max(0, Math.floor(p.tempHp));
+      if (p.ac !== undefined) c.ac = Math.max(1, Math.floor(p.ac));
+      if (p.tempAcBonus !== undefined) c.tempAcBonus = Math.floor(p.tempAcBonus);
+      if (p.cover !== undefined) c.cover = p.cover;
+      if (p.exhaustion !== undefined) {
+        c.exhaustion = Math.max(0, Math.min(6, Math.floor(p.exhaustion)));
+        if (c.exhaustion > 0 && !c.conditions.includes('力竭')) {
+          c.conditions = [...c.conditions, '力竭'];
+        } else if (c.exhaustion === 0) {
+          c.conditions = c.conditions.filter((t) => t !== '力竭');
+        }
+      }
+      if (p.resistances !== undefined) c.resistances = p.resistances;
+      if (p.immunities !== undefined) c.immunities = p.immunities;
+      if (p.vulnerabilities !== undefined) c.vulnerabilities = p.vulnerabilities;
+      if (p.conditions !== undefined) c.conditions = p.conditions;
+      if (p.legendaryResistances !== undefined) c.legendaryResistances = p.legendaryResistances;
+      if (p.legendaryActions !== undefined) c.legendaryActions = p.legendaryActions;
+      if (p.speed !== undefined) {
+        if (!c.turnEconomy) c.turnEconomy = createDefaultTurnEconomy(p.speed);
+        c.turnEconomy.maxMovement = Math.max(0, Math.floor(p.speed));
+        if (c.statBlock) c.statBlock.speed = Math.max(0, Math.floor(p.speed));
+      }
+      if (p.turnEconomy) {
+        if (!c.turnEconomy) c.turnEconomy = createDefaultTurnEconomy(c.statBlock?.speed || 30);
+        if (p.turnEconomy.actions !== undefined) c.turnEconomy.actions = Math.max(0, p.turnEconomy.actions);
+        if (p.turnEconomy.bonusActions !== undefined) c.turnEconomy.bonusActions = Math.max(0, p.turnEconomy.bonusActions);
+        if (p.turnEconomy.reactions !== undefined) c.turnEconomy.reactions = Math.max(0, p.turnEconomy.reactions);
+        if (p.turnEconomy.movementRemaining !== undefined) {
+          c.turnEconomy.movementRemaining = Math.max(0, p.turnEconomy.movementRemaining);
+        }
+      }
+      if (p.customActions && (c.type === 'monster' || c.type === 'npc')) {
+        const sb = resolveMonsterStatBlock(c);
+        c.statBlock = { ...sb, actions: p.customActions };
+      }
+      if (p.initiative !== undefined) {
+        c.initiative = p.initiative;
+        const activeId =
+          room.combat.activeTurnIndex >= 0
+            ? room.combat.combatants[room.combat.activeTurnIndex]?.id
+            : undefined;
+        room.combat.activeTurnIndex = sortCombatantsDesc(room.combat.combatants, activeId);
+      }
+      c.healthTier = computeHealthTier(c.hp, c.maxHp);
+      broadcastCombat(io, room);
+
+      // Sync direct overrides / Inspiration / Gifted Item back to the owning PL client!
+      if (c.type === 'pc' && c.ownerClientId) {
+        const member = room.members[c.ownerClientId];
+        if (member?.characterSummary) {
+          if (p.hp !== undefined) member.characterSummary.hp = c.hp!;
+          if (p.maxHp !== undefined) member.characterSummary.maxHp = c.maxHp!;
+          if (p.tempHp !== undefined) member.characterSummary.tempHp = c.tempHp!;
+          if (p.ac !== undefined) member.characterSummary.ac = c.ac!;
+          if (p.cover !== undefined) member.characterSummary.cover = c.cover;
+          if (p.exhaustion !== undefined) member.characterSummary.exhaustion = c.exhaustion;
+          if (p.conditions !== undefined) member.characterSummary.conditions = c.conditions;
+        }
+        if (member?.socketId) {
+          io.to(member.socketId).emit('character:dm-override', {
+            hp: p.hp !== undefined ? c.hp : undefined,
+            maxHp: p.maxHp !== undefined ? c.maxHp : undefined,
+            tempHp: p.tempHp !== undefined ? c.tempHp : undefined,
+            ac: p.ac !== undefined ? c.ac : undefined,
+            speed: p.speed,
+            exhaustion: p.exhaustion !== undefined ? c.exhaustion : undefined,
+            conditions: p.conditions !== undefined || p.exhaustion !== undefined ? c.conditions : undefined,
+            inspiration: payload.grantInspiration,
+            giveItem: payload.giveItem,
+            note: payload.note,
+          });
+        }
+      }
+
+      const logDetails: string[] = [];
+      if (payload.grantInspiration) logDetails.push('授予【激励点】');
+      if (payload.giveItem) logDetails.push(`发放道具【${payload.giveItem.name} ×${payload.giveItem.quantity}】`);
+      if (p.cover !== undefined) logDetails.push(`掩体调整`);
+      if (p.exhaustion !== undefined) logDetails.push(`力竭 → ${c.exhaustion} 级`);
+      if (payload.note) logDetails.push(payload.note);
+      if (logDetails.length > 0) {
+        appendLog(io, room, {
+          id: `dm-ov-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: c.type === 'monster' ? 'dm' : 'public',
+          senderName: 'DM 裁决',
+          senderRole: 'DM',
+          content: `🎛️ DM 对【${c.name}】执行裁决：${logDetails.join(' · ')}`,
+        });
+      }
+
+      ack?.({ ok: true });
     }
   );
 }

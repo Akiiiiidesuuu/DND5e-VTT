@@ -35,6 +35,7 @@ import {
   getCharacterInitBonus5e,
   getCharacterSaveBonus5e,
   getCharacterSkillBonus5e,
+  getExhaustionEffects5e,
   getPaladinAuraBonus5e,
   hasEvasion5e,
   hasJackOfAllTrades5e,
@@ -60,9 +61,11 @@ import {
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
+import { RichTooltip } from '../common/RichTooltip';
 import { downloadJsonFile } from '../../utils/imageCompress';
 import { CharacterBuilderModal } from './CharacterBuilderModal';
 import { LevelUpModal, ShortRestModal } from './CharacterModals';
+import { EquipmentInventoryPanel } from './EquipmentInventoryPanel';
 
 const SPELL_LEVELS: SpellLevel[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
@@ -87,6 +90,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     bardicInspirationDie,
     bardicInspirationArmed,
     setBardicInspirationArmed,
+    setCharacterExhaustion,
     critAttackIds,
     setCritAttack,
     setConcentrationPrompt,
@@ -717,13 +721,42 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     );
                   })}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setConditionPickerOpen((v) => !v)}
-                  className="text-[11px] font-semibold text-gold-300 hover:underline"
-                >
-                  {conditionPickerOpen ? '收起状态面板' : '+ 增减状态'}
-                </button>
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-orange-500/40 bg-orange-950/40 px-2 py-0.5 text-[11px]">
+                    <span className="font-semibold text-orange-200">力竭</span>
+                    <button
+                      type="button"
+                      onClick={() => setCharacterExhaustion((character.exhaustion || 0) - 1)}
+                      className="rounded bg-obsidian-900 px-1.5 font-mono text-slate-200 hover:bg-obsidian-800"
+                    >
+                      -
+                    </button>
+                    <RichTooltip
+                      content={
+                        getExhaustionEffects5e(character.exhaustion).summary ||
+                        '0 级：无力竭惩罚（1级检定劣势，2级移速减半，3级攻/豁劣势，4级HP上限减半，5级移速归0，6级死亡）'
+                      }
+                    >
+                      <span className="min-w-[1.5rem] text-center font-mono font-bold text-orange-300">
+                        {character.exhaustion || 0}/6
+                      </span>
+                    </RichTooltip>
+                    <button
+                      type="button"
+                      onClick={() => setCharacterExhaustion((character.exhaustion || 0) + 1)}
+                      className="rounded bg-obsidian-900 px-1.5 font-mono text-slate-200 hover:bg-obsidian-800"
+                    >
+                      +
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setConditionPickerOpen((v) => !v)}
+                    className="text-[11px] font-semibold text-gold-300 hover:underline"
+                  >
+                    {conditionPickerOpen ? '收起状态面板' : '+ 增减状态'}
+                  </button>
+                </div>
               </div>
 
               {activeCondAction && (
@@ -1616,7 +1649,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div className="mb-2.5 flex items-center justify-between">
                 <span className="flex items-center gap-1.5 font-bold text-gold-300">
                   <Swords className="h-4 w-4" />
-                  武器与法术快捷动作栏（重击自动双倍伤害骰）
+                  武器与法术快捷动作
                 </span>
                 <button
                   type="button"
@@ -1826,7 +1859,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 <div className="flex items-center justify-between">
                   <span className="flex items-center gap-1.5 font-bold text-gold-300">
                     <Sparkles className="h-4 w-4" />
-                    职业战技与特殊行动（点击自动扣资源与掷骰）
+                    职业战技与特殊行动
                   </span>
                   <button
                     type="button"
@@ -1869,9 +1902,15 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                               </span>
                             )}
                           </div>
-                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">
-                            {fa.summary}
-                          </p>
+                          <RichTooltip
+                            title={fa.name}
+                            meta={[costLabel, resHint].filter(Boolean).join(' · ')}
+                            content={fa.summary}
+                          >
+                            <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">
+                              {fa.summary}
+                            </p>
+                          </RichTooltip>
                         </div>
                         <button
                           type="button"
@@ -2163,7 +2202,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div className="mt-3 border-t border-obsidian-800 pt-2.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-purple-200">
-                    已学会的戏法与法术（战斗热键栏自动同步）
+                    已学会的戏法与法术
                   </span>
                   <select
                     defaultValue=""
@@ -2227,6 +2266,9 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 )}
               </div>
             </div>
+
+            {/* Structured 5e Equipment & Battle Consumables Backpack */}
+            <EquipmentInventoryPanel />
 
             {/* Currency + Equipment & Notes */}
             <div className="fantasy-panel rounded-2xl p-3.5 space-y-3">

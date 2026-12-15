@@ -13,6 +13,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import { CheckCircle2, Circle, MapPin } from 'lucide-react';
 import type { ModuleScene, SceneStatus } from '@dnd-vtt/shared';
+import { RichTooltip } from '../common/RichTooltip';
 
 interface SceneNodeData extends Record<string, unknown> {
   scene: ModuleScene;
@@ -44,9 +45,11 @@ const SceneFlowNode: React.FC<NodeProps> = ({ data }) => {
           <div className="truncate text-[10px] font-semibold uppercase tracking-wider text-gold-400/90">
             {scene.chapter || '场景'}
           </div>
-          <div className="mt-0.5 line-clamp-2 text-xs font-bold text-slate-100">
-            {scene.title}
-          </div>
+          <RichTooltip title={scene.title} meta={scene.chapter || '场景'} content={scene.readAloud || scene.title}>
+            <div className="mt-0.5 line-clamp-2 text-xs font-bold text-slate-100">
+              {scene.title}
+            </div>
+          </RichTooltip>
         </div>
 
         <button

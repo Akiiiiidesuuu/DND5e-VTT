@@ -149,6 +149,55 @@ export interface CharacterAttack {
   longRangeFt?: number;
 }
 
+export type EquipmentSlot =
+  | 'armor'
+  | 'shield'
+  | 'mainhand'
+  | 'offhand'
+  | 'ring'
+  | 'cloak'
+  | 'amulet'
+  | 'boots'
+  | 'other';
+
+export type ItemKind = 'weapon' | 'armor' | 'shield' | 'wondrous' | 'consumable' | 'gear';
+
+export interface ConsumableItemEffect {
+  effectType: 'heal' | 'cure_poison' | 'damage_throw' | 'stabilize' | 'temp_hp' | 'save_condition';
+  diceExpr?: string;
+  damageType?: string;
+  rangeFt?: number;
+  saveAbility?: AbilityKey;
+  saveDc?: number;
+  applyConditionOnFail?: string;
+  targetDisposition?: 'self' | 'ally' | 'enemy' | 'any';
+  /** True for potions that can be drunk as Bonus Action under BG3/2024 house rule */
+  isPotion?: boolean;
+  /** If set (e.g. ['不死', '邪魔']), damage only applies to matching creature types (e.g. Holy Water) */
+  effectiveVsTypes?: string[];
+}
+
+export interface InventoryItem {
+  id: string;
+  name: string;
+  kind: ItemKind;
+  slot?: EquipmentSlot;
+  equipped?: boolean;
+  requiresAttunement?: boolean;
+  attuned?: boolean;
+  quantity: number;
+  summary: string;
+  armorBaseAc?: number;
+  armorCategory?: 'light' | 'medium' | 'heavy' | 'shield';
+  stealthDisadvantage?: boolean;
+  acBonus?: number;
+  saveBonus?: number;
+  speedBonus?: number;
+  resistances?: string[];
+  linkedAttack?: Omit<CharacterAttack, 'id'>;
+  consumableEffect?: ConsumableItemEffect;
+}
+
 export interface DeathSavesState {
   successes: number;
   failures: number;
@@ -206,6 +255,10 @@ export interface CharacterSheet {
   concentrating: boolean;
   concentrationSpell: string;
   conditions: string[];
+  /** 5e Exhaustion level 0..6 */
+  exhaustion?: number;
+  /** Structured equipment & battle consumables backpack */
+  inventory?: InventoryItem[];
   proficienciesText: string;
   equipment: string;
   featuresAndNotes: string;

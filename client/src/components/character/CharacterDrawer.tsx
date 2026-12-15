@@ -21,7 +21,7 @@ export const CharacterDrawer: React.FC = () => {
           <div className="flex items-center gap-2">
             <UserCheck className="h-4 w-4 text-gold-400" />
             <span className="font-fantasy text-sm font-bold text-gold-300">
-              人物卡快速抽屉 · {character.name}（点击属性/技能直出日志，不离开地图）
+              人物卡 · {character.name}
             </span>
           </div>
           <button

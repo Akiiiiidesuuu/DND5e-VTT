@@ -1,6 +1,7 @@
 import type { MonsterStatBlock, TurnEconomy } from './monster.js';
 
 export type HealthTier = 'healthy' | 'injured' | 'bloodied' | 'critical' | 'dead';
+export type CoverLevel = 'none' | 'half' | 'three_quarters';
 
 export type ConditionTag =
   | '专注'
@@ -52,6 +53,14 @@ export interface Combatant {
   conditionImmunities?: string[];
   magicResistance?: boolean;
   legendaryResistances?: { current: number; max: number };
+  /** 5e Boss Legendary Action points (typically 3/3, resets at start of boss turn) */
+  legendaryActions?: { current: number; max: number };
+  /** 5e Cover level: half (+2 AC & DEX save), three_quarters (+5 AC & DEX save) */
+  cover?: CoverLevel;
+  /** 5e Exhaustion level 0..6 (auto applies check/speed/attack/save/maxHp penalties) */
+  exhaustion?: number;
+  /** Active concentration spell name (for auto-replace warning PHB p.203) */
+  concentrationSpell?: string;
   healthTier: HealthTier;
   conditions: ConditionTag[];
   isHidden?: boolean;
@@ -63,6 +72,14 @@ export interface Combatant {
   monsterSpellSlots?: Record<number, { max: number; used: number }>;
   /** True when combatant took regeneration-suppressing damage (e.g. fire/acid for Troll) since last turn */
   regenSuppressed?: boolean;
+  /** Active grapple source & escape DC when combatant has the '被擒抱' / '束缚' condition */
+  grappledBy?: { combatantId?: string; name: string; escapeDc: number };
+  /** Active Help action distraction on this target: grants Advantage to the next allied attack from `bySide` */
+  helpedBy?: { combatantId: string; byName: string; bySide: 'party' | 'monster' };
+  /** Stealth roll total while actively hidden (grants Unseen Attacker Advantage on next attack, cleared on attack) */
+  hiddenStealth?: number;
+  /** True when combatant took the Ready action this round (unlocks off-turn Reaction trigger) */
+  readiedAction?: boolean;
 }
 
 export interface OpportunityAttackWindow {

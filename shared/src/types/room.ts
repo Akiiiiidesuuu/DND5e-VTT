@@ -5,6 +5,18 @@ import type { ModulePackage } from './module.js';
 
 export type MemberRole = 'DM' | 'PL';
 
+export interface RoomHouseRules {
+  /** Whether vivid creature-type combat narrative flavor lines appear in adventure log */
+  narrativeLogEnabled: boolean;
+  /** True = BG3 / 5e 2024 Bonus Action self-potion; False = 2014 PHB Standard Action */
+  potionBonusAction: boolean;
+}
+
+export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
+  narrativeLogEnabled: true,
+  potionBonusAction: true,
+};
+
 export interface CharacterSummary {
   name: string;
   className: string;
@@ -16,7 +28,11 @@ export interface CharacterSummary {
   tempAcBonus?: number;
   speed?: number;
   initBonus: number;
+  passivePerception?: number;
+  exhaustion?: number;
+  cover?: 'none' | 'half' | 'three_quarters';
   concentrating?: boolean;
+  concentrationSpell?: string;
   conditions?: string[];
   hasEvasion?: boolean;
   meleeReachFt?: number;
@@ -50,6 +66,7 @@ export interface ServerRoomState {
   combat: CombatState;
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
+  houseRules: RoomHouseRules;
   // Protected DM-only data
   module: ModulePackage | null;
   activeSceneId: string | null;
@@ -63,6 +80,7 @@ export interface ClientRoomState {
   combat: CombatState;
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
+  houseRules: RoomHouseRules;
   // Present ONLY for DM clients; undefined for PL clients
   module?: ModulePackage | null;
   activeSceneId?: string | null;
