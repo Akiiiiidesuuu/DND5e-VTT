@@ -19,6 +19,7 @@ import { CharacterDrawer } from '../components/character/CharacterDrawer';
 import { DmConsole } from '../components/dm/DmConsole';
 import { BestiaryPickerModal } from '../components/dm/BestiaryPickerModal';
 import { DmOverrideModal } from '../components/dm/DmOverrideModal';
+import { DmPlayerSheetModal } from '../components/dm/DmPlayerSheetModal';
 import { RoomSettingsModal } from '../components/dm/RoomSettingsModal';
 import { CombatTurnDock } from '../components/combat/CombatTurnDock';
 import { HandoutAndOverlays } from '../components/handout/HandoutModal';
@@ -215,6 +216,7 @@ export const TablePage: React.FC = () => {
       <HandoutAndOverlays />
       <BestiaryPickerModal />
       <DmOverrideModal />
+      <DmPlayerSheetModal />
       <RoomSettingsModal />
     </div>
   );

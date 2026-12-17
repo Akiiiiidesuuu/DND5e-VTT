@@ -3,6 +3,7 @@ import {
   buildAttackFlavorNarrative,
   getRacialPassives5e,
   INCAPACITATING_CONDITIONS,
+  isAttackMagicalOrSilvered5e,
   parseSlashRollCommand,
   rollDiceExpression,
   type AbilityKey,
@@ -199,6 +200,38 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
+        // 5e Reaction Trigger: Enemy MELEE attack MISSED a living PC -> offer Battle Master Riposte!
+        if (
+          !isSecret &&
+          meta?.isAttack &&
+          meta.attackHit === false &&
+          !meta.attackIsRanged &&
+          targetCombatant &&
+          targetCombatant.type === 'pc' &&
+          targetCombatant.ownerClientId &&
+          (targetCombatant.hp ?? 0) > 0 &&
+          !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
+          (targetCombatant.turnEconomy?.reactions ?? 1) > 0
+        ) {
+          const pcMember = room.members[targetCombatant.ownerClientId];
+          if (pcMember?.socketId) {
+            const attackerCmb = room.combat.combatants.find((c) => c.name === entry.senderName);
+            const rWin: ReactionSpellWindow = {
+              id: `rx-miss-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              triggerKind: 'attack_miss',
+              targetClientId: targetCombatant.ownerClientId,
+              targetCombatantId: targetCombatant.id,
+              attackerCombatantId: attackerCmb?.id,
+              attackerName: entry.senderName,
+              attackRollTotal: result.total,
+              attackIsMelee: true,
+              eligibleSpells: ['bm_riposte'],
+              createdAt: Date.now(),
+            };
+            io.to(pcMember.socketId).emit('combat:reaction-window', { window: rWin });
+          }
+        }
+
         // Vivid attack flavor narrative for Critical Hits, Critical Misses & Normal Misses
         if (
           room.houseRules?.narrativeLogEnabled !== false &&
@@ -253,6 +286,10 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                   isCrit: meta.isCritDamage,
                   lifestealActorId: meta.lifestealActorId,
                   reduceMaxHp: meta.reduceMaxHp,
+                  isMagicalOrSilvered:
+                    meta.isMagicalOrSilvered ??
+                    isAttackMagicalOrSilvered5e(payload.label || '', meta.damageType),
+                  attackIsRanged: meta.attackIsRanged,
                 }
               );
               // Optional forced push (>0) or pull (<0)

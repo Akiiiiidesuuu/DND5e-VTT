@@ -1,14 +1,17 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  ArrowUpCircle,
   Check,
   Copy,
   Crosshair,
   Crown,
+  Eye,
   Link2,
   LogOut,
   Settings,
   Shield,
   Users,
+  UserX,
 } from 'lucide-react';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -23,10 +26,13 @@ export const LeftSidebar: React.FC = () => {
     selectedTargetIds,
     toggleSelectedTarget,
     setRoomSettingsOpen,
+    setInspectedPlayerClientId,
     leaveRoom,
     pushToast,
   } = useVttStore();
-  const [copiedKey, setCopiedKey] = React.useState<'code' | 'url' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'code' | 'url' | null>(null);
+  const [kickConfirmClientId, setKickConfirmClientId] = useState<string | null>(null);
+  const [kickRemoveAssets, setKickRemoveAssets] = useState(true);
 
   const copyText = async (text: string, key: 'code' | 'url') => {
     try {
@@ -164,48 +170,152 @@ export const LeftSidebar: React.FC = () => {
                         </span>
                       )}
                       {role === 'DM' && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            if (pcCombatant) {
-                              toggleSelectedTarget(pcCombatant.id, e.shiftKey);
-                            } else {
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setInspectedPlayerClientId(m.clientId)}
+                            title="查阅该 PL 完整实时角色卡"
+                            className="rounded p-1 text-sky-300 transition hover:bg-obsidian-800 hover:text-sky-200"
+                          >
+                            <Eye className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
                               getSocket().emit(
-                                'combat:add-all-online-pcs',
-                                { clientId: m.clientId },
-                                (res: { ok: boolean; combatantId?: string }) => {
-                                  if (res?.ok && res.combatantId) {
-                                    toggleSelectedTarget(res.combatantId, e.shiftKey);
+                                'dm:grant-level-up',
+                                { targetClientId: m.clientId, delta: 1 },
+                                (res: { ok: boolean; error?: string }) => {
+                                  if (res?.ok) {
                                     pushToast(
-                                      `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
+                                      `⬆️ 已向【${m.characterSummary?.name || m.nickname}】授予 +1 次升级！`,
                                       'gold'
                                     );
+                                  } else {
+                                    pushToast(res?.error || '发放失败', 'error');
                                   }
                                 }
-                              );
+                              )
                             }
-                          }}
-                          title={
-                            pcCombatant
-                              ? '点击锁定此 PL 为目标（Shift+点击可多选 AoE）'
-                              : '一键将该 PL 拉入先攻并锁定为目标'
-                          }
-                          className={`rounded p-1 transition ${
-                            isTargeted
-                              ? 'bg-crimson-600 text-white'
-                              : 'text-slate-400 hover:bg-obsidian-800 hover:text-rose-300'
-                          }`}
-                        >
-                          <Crosshair className="h-3 w-3" />
-                        </button>
+                            title={`授予 +1 次升级机会（当前可升 ${m.levelUpQuota || 0} 次）`}
+                            className="inline-flex items-center gap-0.5 rounded p-1 text-emerald-300 transition hover:bg-obsidian-800 hover:text-emerald-200"
+                          >
+                            <ArrowUpCircle className="h-3 w-3" />
+                            {(m.levelUpQuota || 0) > 0 && (
+                              <span className="font-mono text-[9px] font-bold">
+                                {m.levelUpQuota}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              if (pcCombatant) {
+                                toggleSelectedTarget(pcCombatant.id, e.shiftKey);
+                              } else {
+                                getSocket().emit(
+                                  'combat:add-all-online-pcs',
+                                  { clientId: m.clientId },
+                                  (res: { ok: boolean; combatantId?: string }) => {
+                                    if (res?.ok && res.combatantId) {
+                                      toggleSelectedTarget(res.combatantId, e.shiftKey);
+                                      pushToast(
+                                        `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
+                                        'gold'
+                                      );
+                                    }
+                                  }
+                                );
+                              }
+                            }}
+                            title={
+                              pcCombatant
+                                ? '点击锁定此 PL 为目标（Shift+点击可多选 AoE）'
+                                : '一键将该 PL 拉入先攻并锁定为目标'
+                            }
+                            className={`rounded p-1 transition ${
+                              isTargeted
+                                ? 'bg-crimson-600 text-white'
+                                : 'text-slate-400 hover:bg-obsidian-800 hover:text-rose-300'
+                            }`}
+                          >
+                            <Crosshair className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setKickConfirmClientId(
+                                kickConfirmClientId === m.clientId ? null : m.clientId
+                              )
+                            }
+                            title="将该 PL 移出房间"
+                            className="rounded p-1 text-slate-500 transition hover:bg-crimson-900/50 hover:text-rose-300"
+                          >
+                            <UserX className="h-3 w-3" />
+                          </button>
+                        </>
                       )}
                     </>
                   )}
                 </div>
               </div>
-            );
+              );
           })}
         </div>
+
+        {/* Inline DM Kick Confirmation Strip */}
+        {role === 'DM' && kickConfirmClientId && (() => {
+          const target = members.find((m) => m.clientId === kickConfirmClientId);
+          if (!target) return null;
+          return (
+            <div className="animate-fade-in mt-1.5 rounded-lg border border-rose-500/50 bg-crimson-950/70 p-2 text-[11px] space-y-1.5">
+              <div className="font-bold text-rose-200">
+                确认将【{target.characterSummary?.name || target.nickname}】移出房间？
+              </div>
+              <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={kickRemoveAssets}
+                  onChange={(e) => setKickRemoveAssets(e.target.checked)}
+                  className="accent-rose-500"
+                />
+                同时清除其地图棋子与先攻条目
+              </label>
+              <div className="flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setKickConfirmClientId(null)}
+                  className="rounded bg-obsidian-900 px-2 py-0.5 text-slate-300 hover:text-white"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    getSocket().emit(
+                      'dm:kick-member',
+                      {
+                        targetClientId: target.clientId,
+                        removeTokenAndCombatant: kickRemoveAssets,
+                      },
+                      (res: { ok: boolean; error?: string }) => {
+                        if (res?.ok) {
+                          pushToast(`🚫 已将【${target.nickname}】移出房间`, 'info');
+                        } else {
+                          pushToast(res?.error || '移出失败', 'error');
+                        }
+                        setKickConfirmClientId(null);
+                      }
+                    );
+                  }}
+                  className="rounded bg-crimson-600 px-2 py-0.5 font-bold text-white hover:bg-crimson-500"
+                >
+                  确认移出
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Initiative & Combat Tracker */}

@@ -627,6 +627,7 @@ export const LevelUpModal: React.FC<{
       title: '角色升级',
       content: `${character.name} 升至 Lv.${nextLevel}！通过【${methodLabel}】增加 ${hpGain} 最大 HP（熟练加值 +${nextPb}）${logNotes.length ? `；${logNotes.join('，')}` : ''}。`,
     });
+    getSocket().emit('character:consume-level-up');
     pushToast(`🎉 已升级至 Lv.${nextLevel}，最大 HP +${hpGain}！`, 'gold');
     onClose();
   };

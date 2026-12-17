@@ -5,8 +5,17 @@ import {
   type Combatant,
   type CombatState,
   type MemberRole,
+  type RoomMember,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
+
+export function sanitizeMembersForRole(members: RoomMember[], role: MemberRole): RoomMember[] {
+  if (role === 'DM') return members;
+  return members.map((m) => ({
+    ...m,
+    characterSheet: undefined,
+  }));
+}
 
 export function sanitizeMapForRole(map: BattleMapState, role: MemberRole): BattleMapState {
   if (role === 'DM') {
@@ -82,7 +91,7 @@ export function sanitizeRoomForRole(room: ServerRoomState, role: MemberRole): Cl
   const base: ClientRoomState = {
     roomCode: room.roomCode,
     createdAt: room.createdAt,
-    members: Object.values(room.members),
+    members: sanitizeMembersForRole(Object.values(room.members), role),
     battleMap: sanitizeMapForRole(room.battleMap, role),
     combat: sanitizeCombatForRole(room.combat, role),
     logs: role === 'DM' ? room.logs : room.logs.filter((l) => l.visibility === 'public'),

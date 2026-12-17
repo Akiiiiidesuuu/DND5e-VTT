@@ -21,6 +21,7 @@ import {
   formatSigned,
   getChampionCritThreshold5e,
   getSuperiorityDie,
+  isAttackMagicalOrSilvered5e,
   isCombatantDead,
   type AbilityKey,
   type Combatant,
@@ -496,6 +497,12 @@ export const PendingActionStrip: React.FC = () => {
         targetCombatantId: pendingHitAttack.targetId,
         applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
         damageType: pendingHitAttack.damageType,
+        attackIsRanged: Boolean(pendingHitAttack.isWeaponAttack && !pendingHitAttack.isMelee),
+        attackIsMelee: Boolean(pendingHitAttack.isMelee),
+        isMagicalOrSilvered: isAttackMagicalOrSilvered5e(
+          pendingHitAttack.attackName,
+          pendingHitAttack.damageType
+        ),
         lifestealActorId:
           pendingHitAttack.lifesteal === 'all' ? pendingHitAttack.actorId : undefined,
         saveAbility: hasBatchFollowupSave ? undefined : saveAbility,

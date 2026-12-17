@@ -3,6 +3,7 @@ import type { LogEntry, MemberRole, ServerRoomState } from '@dnd-vtt/shared';
 import {
   sanitizeCombatForRole,
   sanitizeMapForRole,
+  sanitizeMembersForRole,
   sanitizeRoomForRole,
 } from '../utils/sanitizer.js';
 import { roomManager } from '../store/roomManager.js';
@@ -95,8 +96,12 @@ export function broadcastCombat(io: Server, room: ServerRoomState): void {
 }
 
 export function broadcastMembers(io: Server, room: ServerRoomState): void {
-  io.to(allChannel(room.roomCode)).emit('room:members-updated', {
-    members: Object.values(room.members),
+  const allMembers = Object.values(room.members);
+  io.to(dmChannel(room.roomCode)).emit('room:members-updated', {
+    members: sanitizeMembersForRole(allMembers, 'DM'),
+  });
+  io.to(plChannel(room.roomCode)).emit('room:members-updated', {
+    members: sanitizeMembersForRole(allMembers, 'PL'),
   });
 }
 

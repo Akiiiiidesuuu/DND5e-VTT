@@ -13,6 +13,7 @@ import {
   getRacialPassives5e,
   HEALTH_TIER_META,
   INCAPACITATING_CONDITIONS,
+  isAttackMagicalOrSilvered5e,
   resolveMonsterStatBlock,
   rollDiceExpression,
   type AbilityKey,
@@ -284,6 +285,8 @@ export function applyHpDeltaToCombatant(
     ignoreModifiers?: boolean;
     lifestealActorId?: string;
     reduceMaxHp?: boolean;
+    isMagicalOrSilvered?: boolean;
+    attackIsRanged?: boolean;
   }
 ): { appliedDelta: number; undoToken?: string } {
   if (delta === 0) return { appliedDelta: 0 };
@@ -298,7 +301,11 @@ export function applyHpDeltaToCombatant(
   let modNote: string | undefined;
 
   if (delta < 0 && !opts?.ignoreModifiers) {
-    const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, target);
+    const isMagOrSilv =
+      opts?.isMagicalOrSilvered ?? isAttackMagicalOrSilvered5e(reasonLabel, opts?.damageType);
+    const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, target, {
+      isMagicalOrSilvered: isMagOrSilv,
+    });
     if (mod.absorbedHeal && mod.absorbedHeal > 0) {
       effectiveDelta = mod.absorbedHeal;
       modTag = 'absorb';
@@ -588,9 +595,12 @@ export function applyHpDeltaToCombatant(
         const isElemental = Boolean(
           opts?.damageType && /强酸|寒冷|火焰|闪电|雷鸣/.test(opts.damageType)
         );
-        const eligible: ReactionSpellKind[] = isElemental
-          ? ['absorb_elements', 'hellish_rebuke']
-          : ['hellish_rebuke'];
+        const eligible: ReactionSpellKind[] = [];
+        if (isElemental) eligible.push('absorb_elements');
+        eligible.push('hellish_rebuke', 'uncanny_dodge', 'bm_parry');
+        if (opts?.attackIsRanged || /箭|弓|弩|远程|投掷/.test(reasonLabel)) {
+          eligible.push('deflect_missiles');
+        }
         const activeAttacker =
           room.combat.activeTurnIndex >= 0
             ? room.combat.combatants[room.combat.activeTurnIndex]
@@ -604,6 +614,7 @@ export function applyHpDeltaToCombatant(
             activeAttacker && activeAttacker.id !== target.id ? activeAttacker.id : undefined,
           attackerName:
             activeAttacker && activeAttacker.id !== target.id ? activeAttacker.name : '敌方攻击者',
+          attackIsRanged: Boolean(opts?.attackIsRanged || /箭|弓|弩|远程|投掷/.test(reasonLabel)),
           damageAmount: dmgDisplay,
           damageType: opts?.damageType,
           eligibleSpells: eligible,

@@ -82,6 +82,7 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
   c.bonusLeveledSpellCast = false;
   c.disengaged = false;
   c.readiedAction = false;
+  c.recklessUntilNextTurn = false;
 
   // 5e Help lasts until the start of the helper's next turn
   for (const other of room.combat.combatants) {
@@ -779,6 +780,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       bonusLeveledSpellCast?: boolean;
       tempAcBonus?: number;
       disengaged?: boolean;
+      recklessUntilNextTurn?: boolean;
     }) => {
       const ctx = getAuthorizedRoom(socket);
       if (!ctx || !payload?.combatantId) return;
@@ -798,6 +800,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
       if (payload.disengaged !== undefined) {
         c.disengaged = payload.disengaged;
+      }
+      if (payload.recklessUntilNextTurn !== undefined) {
+        c.recklessUntilNextTurn = payload.recklessUntilNextTurn;
       }
       broadcastCombat(io, room);
     }
@@ -2240,8 +2245,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         damageAmount?: number;
         damageType?: string;
         enemySpellLevel?: number;
+        dexMod?: number;
+        characterLevel?: number;
+        superiorityDie?: number;
       },
-      ack?: (res: { ok: boolean; deflected?: boolean; countered?: boolean; refundedHp?: number; error?: string }) => void
+      ack?: (res: { ok: boolean; deflected?: boolean; countered?: boolean; refundedHp?: number; reducedBy?: number; error?: string }) => void
     ) => {
       const ctx = getAuthorizedRoom(socket);
       if (!ctx || !payload?.spellKind) {
@@ -2383,6 +2391,101 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             : `❌【${payload.casterName}】的【法术反制】未能压制【${payload.attackerName || '敌人'}】的 ${enemyLvl} 环法术，敌方法术照常生效！`,
         });
         ack?.({ ok: true, countered });
+        return;
+      }
+
+      if (payload.spellKind === 'uncanny_dodge') {
+        const refund = Math.floor((payload.damageAmount || 0) / 2);
+        if (caster && refund > 0) {
+          applyHpDeltaToCombatant(io, room, caster, refund, '直觉闪避减半退血');
+        } else if (caster) {
+          broadcastCombat(io, room);
+        }
+        appendLog(io, room, {
+          id: `rx-ud-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '职业反应 · 直觉闪避',
+          senderRole: session.role,
+          content: `💨【${payload.casterName}】消耗 1 反应发动游荡者【直觉闪避】，将本次攻击伤害减半（立即回复 +${refund} HP）！`,
+        });
+        ack?.({ ok: true, refundedHp: refund });
+        return;
+      }
+
+      if (payload.spellKind === 'deflect_missiles') {
+        const bonus =
+          (payload.dexMod ?? (payload as { abilityMod?: number }).abilityMod ?? 0) +
+          (payload.characterLevel ?? (payload as { monkLevel?: number }).monkLevel ?? 1);
+        const roll = rollDiceExpression(`1d10${bonus >= 0 ? `+${bonus}` : bonus}`, 'normal');
+        const refund = Math.min(payload.damageAmount || 0, Math.max(0, roll.total));
+        appendLog(io, room, {
+          id: `rx-dm-roll-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: payload.casterName,
+          senderRole: session.role,
+          title: '职业反应 · 拨挡飞箭减伤',
+          roll,
+        });
+        if (caster && refund > 0) {
+          applyHpDeltaToCombatant(io, room, caster, refund, '拨挡飞箭减伤退血');
+        } else if (caster) {
+          broadcastCombat(io, room);
+        }
+        appendLog(io, room, {
+          id: `rx-dm-res-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '职业反应 · 拨挡飞箭',
+          senderRole: session.role,
+          content: `🥋【${payload.casterName}】徒手格挡远程箭矢，减伤 ${roll.total} 点（回复 +${refund} HP）${
+            roll.total >= (payload.damageAmount || 0) ? '，并将箭矢稳稳接在手中！' : '！'
+          }`,
+        });
+        ack?.({ ok: true, refundedHp: refund, reducedBy: roll.total });
+        return;
+      }
+
+      if (payload.spellKind === 'bm_parry') {
+        const die = payload.superiorityDie || 8;
+        const dexMod = payload.dexMod ?? (payload as { abilityMod?: number }).abilityMod ?? 0;
+        const roll = rollDiceExpression(`1d${die}${dexMod >= 0 ? `+${dexMod}` : dexMod}`, 'normal');
+        const refund = Math.min(payload.damageAmount || 0, Math.max(0, roll.total));
+        appendLog(io, room, {
+          id: `rx-parry-roll-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: payload.casterName,
+          senderRole: session.role,
+          title: '战技反应 · 招架减伤',
+          roll,
+        });
+        if (caster && refund > 0) {
+          applyHpDeltaToCombatant(io, room, caster, refund, '战技招架减伤退血');
+        } else if (caster) {
+          broadcastCombat(io, room);
+        }
+        ack?.({ ok: true, refundedHp: refund, reducedBy: roll.total });
+        return;
+      }
+
+      if (payload.spellKind === 'bm_riposte') {
+        if (caster) broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `rx-rip-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '战技反应 · 反击',
+          senderRole: session.role,
+          content: `⚔️【${payload.casterName}】抓住【${payload.attackerName || '敌人'}】近战落空的破绽，消耗 1 反应与 1 枚卓越骰发动【反击 (Riposte)】！`,
+        });
+        ack?.({ ok: true });
         return;
       }
 

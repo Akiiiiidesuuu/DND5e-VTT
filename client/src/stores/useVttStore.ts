@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import {
   ABILITY_LIST,
   buildClassFeatureKit,
+  buildRacialFeatureKit,
   calcAbilityMod,
   calcProficiencyBonus,
   computeEquipmentDerivedStats5e,
@@ -16,6 +17,7 @@ import {
   getCharacterInitBonus5e,
   getCharacterMeleeReachFt,
   getCharacterSkillBonus5e,
+  getDragonbornBreathDice5e,
   getExtraAttackCountForClassLevel,
   getMonkUnarmedDamageExpr,
   getSuperiorityDie,
@@ -291,6 +293,7 @@ interface VttStore {
   absorbElementsCharge: { damageType: string; extraDice: string } | null;
   deathSaveRolledThisTurn: boolean;
   inspectedMonsterId: string | null;
+  inspectedPlayerClientId: string | null;
   selectedTargetId: string | null;
   selectedTargetIds: string[];
   activeSaveBatch: ActiveSaveBatch | null;
@@ -338,6 +341,7 @@ interface VttStore {
   consumeInventoryItem: (itemId: string) => void;
   setCharacterExhaustion: (level: number) => void;
   setInspectedMonsterId: (id: string | null) => void;
+  setInspectedPlayerClientId: (clientId: string | null) => void;
   setSelectedTargetId: (id: string | null) => void;
   toggleSelectedTarget: (id: string, multi?: boolean) => void;
   clearSelectedTargets: () => void;
@@ -423,6 +427,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   absorbElementsCharge: null,
   deathSaveRolledThisTurn: false,
   inspectedMonsterId: null,
+  inspectedPlayerClientId: null,
   selectedTargetId: null,
   selectedTargetIds: [],
   activeSaveBatch: null,
@@ -644,16 +649,38 @@ export const useVttStore = create<VttStore>((set, get) => ({
         const st = get();
         if (st.role !== 'PL') return;
         const known = st.character.knownSpells || [];
-        const hasEligibleSpell = rxWin.eligibleSpells.some((kind) => {
+        const acts = st.character.featureActions || [];
+        const hasSupDice = (st.character.resources || []).some(
+          (r) => r.name.includes('卓越骰') && r.current > 0
+        );
+        const hasEligibleReaction = rxWin.eligibleSpells.some((kind) => {
           if (kind === 'shield') return known.some((s) => s.id === 'sp-shield' || s.name.includes('护盾术'));
           if (kind === 'absorb_elements') return known.some((s) => s.id === 'sp-absorb-elements' || s.name.includes('吸收元素'));
           if (kind === 'hellish_rebuke') return known.some((s) => s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝'));
           if (kind === 'counterspell') return known.some((s) => s.id === 'sp-counterspell' || s.name.includes('法术反制'));
+          if (kind === 'uncanny_dodge') {
+            return (
+              (st.character.className.includes('游荡者') && st.character.level >= 5) ||
+              acts.some((a) => a.id === 'rogue-uncanny-dodge')
+            );
+          }
+          if (kind === 'deflect_missiles') {
+            return (
+              (st.character.className.includes('武僧') && st.character.level >= 3) ||
+              acts.some((a) => a.id === 'monk-deflect-missiles')
+            );
+          }
+          if (kind === 'bm_parry') {
+            return hasSupDice && acts.some((a) => a.id === 'bm-parry');
+          }
+          if (kind === 'bm_riposte') {
+            return hasSupDice && acts.some((a) => a.id === 'bm-riposte');
+          }
           return false;
         });
-        if (hasEligibleSpell) {
+        if (hasEligibleReaction) {
           set({ reactionWindow: rxWin });
-          st.pushToast('⚡ 触发反应法术时机！可在底部快捷栏一键施放！', 'gold');
+          st.pushToast('⚡ 触发反应时机！可在底部快捷栏一键释放反应法术/职业反应！', 'gold');
         }
       }
     );
@@ -1060,6 +1087,21 @@ export const useVttStore = create<VttStore>((set, get) => ({
     socket.on('error:toast', ({ message }: { message: string }) => {
       get().pushToast(message, 'error');
     });
+
+    socket.on('room:kicked', ({ reason }: { reason?: string }) => {
+      get().leaveRoom();
+      get().pushToast(`🚫 ${reason || '你已被 DM 请出房间'}`, 'error');
+    });
+
+    socket.on(
+      'character:level-up-quota',
+      ({ quota, delta }: { quota: number; delta?: number }) => {
+        get().pushToast(
+          `⬆️ DM 授予了你 ${delta ? `+${delta} 次` : ''}升级机会！当前可升级 ${quota} 次`,
+          'gold'
+        );
+      }
+    );
   },
 
   setActiveTab: (activeTab) => set({ activeTab }),
@@ -1078,6 +1120,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   setReactionWindow: (reactionWindow) => set({ reactionWindow }),
   setAbsorbElementsCharge: (absorbElementsCharge) => set({ absorbElementsCharge }),
   setDeathSaveRolledThisTurn: (deathSaveRolledThisTurn) => set({ deathSaveRolledThisTurn }),
+  setInspectedPlayerClientId: (inspectedPlayerClientId) => set({ inspectedPlayerClientId }),
   canPlFreeEdit: () => {
     const s = get();
     if (s.role === 'DM') return true;
@@ -1589,6 +1632,21 @@ export const useVttStore = create<VttStore>((set, get) => ({
       }
     }
 
+    // Pre-validate Arcane Recovery (Wizard): ensure at least 1 expended slot <= 5th level exists!
+    if (inferredKind === 'arcaneRecovery') {
+      const budget = Math.ceil(character.level / 2);
+      const hasExpendedEligible = ([5, 4, 3, 2, 1] as SpellLevel[]).some(
+        (lvl) => lvl <= budget && character.spellSlots[lvl] && character.spellSlots[lvl].used > 0
+      );
+      if (!hasExpendedEligible) {
+        state.pushToast(
+          `✨ 当前没有可恢复的已消耗法术位（上限 ${budget} 环总和且单环 ≤ 5 环），无需消耗奥术回想`,
+          'warn'
+        );
+        return;
+      }
+    }
+
     // Strictly enforce action economy lock in combat!
     if (!state.tryConsumeMyAction(inferredCost)) {
       return;
@@ -1748,6 +1806,46 @@ export const useVttStore = create<VttStore>((set, get) => ({
       return;
     }
 
+    if (inferredKind === 'arcaneRecovery') {
+      let remainingBudget = Math.ceil(character.level / 2);
+      const recoveredDesc: string[] = [];
+      state.updateCharacter((prev) => {
+        const nextSlots = { ...prev.spellSlots };
+        ([5, 4, 3, 2, 1] as SpellLevel[]).forEach((lvl) => {
+          let used = nextSlots[lvl]?.used || 0;
+          let count = 0;
+          while (used > 0 && remainingBudget >= lvl) {
+            used -= 1;
+            remainingBudget -= lvl;
+            count += 1;
+          }
+          if (count > 0) {
+            nextSlots[lvl] = { ...nextSlots[lvl], used };
+            recoveredDesc.push(`${lvl}环×${count}`);
+          }
+        });
+        return { ...prev, spellSlots: nextSlots };
+      });
+      socket.emit('log:system-note', {
+        title: '奥术回想',
+        content: `${character.name} 发动【奥术回想】，自动恢复了法术位：${recoveredDesc.join('、') || '无'}！`,
+      });
+      state.pushToast(`✨ 奥术回想生效：已恢复 ${recoveredDesc.join('、')}！`, 'gold');
+      return;
+    }
+
+    if (res.name.includes('不屈')) {
+      await state.rollDice({
+        expression: '1d20',
+        label: '战士不屈 · 豁免重掷（须使用新结果）',
+        advantage: 'normal',
+        senderOverride: character.name,
+        consumeInspiration: false,
+      });
+      state.pushToast('🔥 已发动【不屈】重掷豁免！', 'gold');
+      return;
+    }
+
     // Custom resource: auto-detect any dice expression in name/description (e.g. "1d8+2" or "2d6")
     const combinedText = `${res.name} ${res.description || ''}`;
     const diceMatch = /(\d+d\d+(?:[+-](?:\d+|等级))?)/i.exec(combinedText);
@@ -1843,7 +1941,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
               ? 'self_buff'
               : act.id === 'pal-vow-enmity'
                 ? 'target_debuff'
-                : act.id === 'clr-turn-undead'
+                : act.id === 'clr-turn-undead' || act.id === 'race-dragonborn-breath'
                   ? 'aoe_save'
                   : 'utility');
 
@@ -2022,6 +2120,72 @@ export const useVttStore = create<VttStore>((set, get) => ({
       return;
     }
 
+    // Dragonborn Breath Weapon (15ft Cone AoE · DEX Save · scaling 2d6 -> 5d6)
+    if (inferredMode === 'aoe_save' && act.id === 'race-dragonborn-breath') {
+      const conMod = calcAbilityMod(character.abilities.con);
+      const saveDc = 8 + pb + conMod;
+      const dmgExpr = getDragonbornBreathDice5e(character.level);
+      const executeBreath = (targetIds: string[]) => {
+        if (!get().tryConsumeMyAction(act.actionCost)) return;
+        if (act.resourceNameMatch) {
+          const need = act.resourceCost ?? 1;
+          get().updateCharacter((prev) => ({
+            ...prev,
+            resources: prev.resources.map((r) =>
+              r.name.includes(act.resourceNameMatch!)
+                ? { ...r, current: Math.max(0, r.current - need) }
+                : r
+            ),
+          }));
+        }
+        if (targetIds.length > 0) {
+          socket.emit('combat:initiate-save', {
+            sourceName: character.name,
+            effectName: '龙裔吐息（15尺锥形）',
+            targetCombatantIds: targetIds,
+            saveAbility: 'dex',
+            saveDc,
+            damageExpr: dmgExpr,
+            damageType: '火焰',
+            saveHalfOnSuccess: true,
+          });
+          get().pushToast(
+            `🐉 龙息喷吐！已对 15 尺锥形内 ${targetIds.length} 个目标发起敏捷豁免 (DC ${saveDc}，${dmgExpr} 火焰，过半伤)！`,
+            'gold'
+          );
+        } else {
+          socket.emit('log:system-note', {
+            title: '龙裔吐息',
+            content: `${character.name} 喷吐 15 尺锥形龙息（敏捷豁免 DC ${saveDc}，${dmgExpr} 火焰伤害，成功减半）。`,
+          });
+        }
+      };
+
+      const hasMapTok = Boolean(battleMap && battleMap.tokens.length > 0);
+      if (hasMapTok) {
+        set({
+          activeTab: 'map',
+          aoePlacement: {
+            id: `aoe-breath-${Date.now()}`,
+            label: `龙裔吐息 (15尺锥形 · ${dmgExpr})`,
+            shape: 'cone',
+            sizeFt: 15,
+            castRangeFt: 0,
+            originMode: 'self',
+            actorCombatantId: myId,
+            actorName: character.name,
+            excludeCaster: true,
+            dispositionFilter: 'any',
+            onConfirm: executeBreath,
+          },
+        });
+        state.pushToast('🐉 请在战棋地图旋转瞄准 15 尺龙息锥形范围（左键确认 / Esc 取消）', 'gold');
+        return;
+      }
+      executeBreath(state.selectedTargetIds);
+      return;
+    }
+
     // Consume action economy & resources
     if (!state.tryConsumeMyAction(act.actionCost)) return;
 
@@ -2159,6 +2323,12 @@ export const useVttStore = create<VttStore>((set, get) => ({
         set((s) => ({
           activeCombatBuffs: { ...s.activeCombatBuffs, recklessAttackTurn: true },
         }));
+        if (myId) {
+          socket.emit('combat:set-turn-flags', {
+            combatantId: myId,
+            recklessUntilNextTurn: true,
+          });
+        }
         socket.emit('log:system-note', {
           title: '鲁莽攻击 (Reckless Attack)',
           content: `${character.name} 宣告【鲁莽攻击】：本回合所有近战力量攻击自动获得优势（直到下回合开始，敌人对你攻击优势）！`,
@@ -2199,11 +2369,25 @@ export const useVttStore = create<VttStore>((set, get) => ({
     // ---- UTILITY / ROLL FEATURES (Cunning Action Hide, Deflect Missiles, Cutting Words, Lucky, etc.) ----
     if (act.rollExpr === 'STEALTH') {
       const bonus = calcAbilityMod(character.abilities.dex) + (character.skills.stealth || 0) * pb;
-      await state.rollDice({
-        expression: `1d20${formatSigned(bonus)}`,
-        label: act.rollLabel || `${act.name}（隐匿检定）`,
-        senderOverride: character.name,
-      });
+      if (myId) {
+        socket.emit(
+          'combat:hide-action',
+          { combatantId: myId, stealthBonus: bonus },
+          (ack?: { ok?: boolean; stealthTotal?: number; error?: string }) => {
+            if (ack?.ok) {
+              state.pushToast(`🥷 ${act.name}成功！隐匿值 ${ack.stealthTotal}（下次攻击优势）`, 'gold');
+            } else if (ack?.error) {
+              state.pushToast(`🚫 ${ack.error}`, 'error');
+            }
+          }
+        );
+      } else {
+        await state.rollDice({
+          expression: `1d20${formatSigned(bonus)}`,
+          label: act.rollLabel || `${act.name}（隐匿检定）`,
+          senderOverride: character.name,
+        });
+      }
       return;
     }
 
@@ -2248,14 +2432,17 @@ export const useVttStore = create<VttStore>((set, get) => ({
       character.subclass,
       character.abilities
     );
+    const raceKit = buildRacialFeatureKit(character.race, character.level);
+    const combinedRes = [...kit.resources, ...raceKit.resources];
+    const combinedActs = [...kit.featureActions, ...raceKit.featureActions];
     updateCharacter((prev) => {
       const existingResPrefixes = new Set(prev.resources.map((r) => r.name.split(' ')[0]));
-      const addedRes = kit.resources
+      const addedRes = combinedRes
         .filter((r) => !existingResPrefixes.has(r.name.split(' ')[0]))
         .map((r, i) => ({ ...r, id: `res-sync-${Date.now()}-${i}` }));
 
       const existingActIds = new Set((prev.featureActions || []).map((a) => a.id));
-      const addedActs = kit.featureActions.filter((a) => !existingActIds.has(a.id));
+      const addedActs = combinedActs.filter((a) => !existingActIds.has(a.id));
 
       return {
         ...prev,
@@ -2264,7 +2451,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       };
     });
     pushToast(
-      `✨ 已按【Lv.${character.level} ${character.className}${character.subclass ? ` · ${character.subclass}` : ''}】同步全部 5e 职业特技与资源！`,
+      `✨ 已按【Lv.${character.level} ${character.race} ${character.className}${character.subclass ? ` · ${character.subclass}` : ''}】同步全部 5e 职业与种族特技！`,
       'gold'
     );
   },
@@ -2352,6 +2539,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       pendingCheckRequests: [],
       requestCheckModalOpen: false,
       bestiaryModalOpen: false,
+      inspectedPlayerClientId: null,
       mapPings: [],
     });
   },
@@ -2419,6 +2607,9 @@ export const useVttStore = create<VttStore>((set, get) => ({
       immunities: traits.immunities,
       vulnerabilities: traits.vulnerabilities,
     });
+    if (get().role === 'PL') {
+      getSocket().emit('character:sync-sheet', { sheet: character });
+    }
   },
 
   rollDice: (opts) => {

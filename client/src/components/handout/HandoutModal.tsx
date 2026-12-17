@@ -3,6 +3,7 @@ import { AlertTriangle, BellRing, Dices, ScrollText, X } from 'lucide-react';
 import {
   calcAbilityMod,
   calcProficiencyBonus,
+  evaluateRacialSaveAdvantage5e,
   formatSigned,
   getCharacterSaveBonus5e,
   getCharacterSkillBonus5e,
@@ -32,6 +33,7 @@ export const HandoutAndOverlays: React.FC = () => {
     character,
     clientId,
     rollDice,
+    triggerClassResource,
     toasts,
     dismissToast,
   } = useVttStore();
@@ -63,6 +65,7 @@ export const HandoutAndOverlays: React.FC = () => {
     bonus: number;
     detail: string;
     autoAdv?: AdvantageMode;
+    racialAdvReason?: string;
     autoFailReason?: string;
     reliableMinRoll?: number;
   } => {
@@ -106,9 +109,15 @@ export const HandoutAndOverlays: React.FC = () => {
       ) {
         autoFailReason = '当前陷入麻痹/昏迷/眩晕，力量与敏捷豁免自动失败！';
       }
+      const racialAdv = evaluateRacialSaveAdvantage5e(
+        character.race,
+        abKey,
+        `${req.label} ${req.reason || ''}`
+      );
       const hasAdv =
         (abKey === 'dex' && conds.has('回避')) ||
-        (abKey === 'str' && conds.has('狂暴'));
+        (abKey === 'str' && conds.has('狂暴')) ||
+        racialAdv.advantage;
       const hasDis = abKey === 'dex' && conds.has('束缚');
       const autoAdv: AdvantageMode | undefined =
         hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : undefined;
@@ -116,6 +125,7 @@ export const HandoutAndOverlays: React.FC = () => {
         bonus,
         detail: `属性 ${formatSigned(abMod)} · ${profText} ${formatSigned(prof * pb)}${aura > 0 ? ` · 守护灵光 +${aura}` : ''}`,
         autoAdv,
+        racialAdvReason: racialAdv.advantage ? racialAdv.reason : undefined,
         autoFailReason,
       };
     }
@@ -164,7 +174,7 @@ export const HandoutAndOverlays: React.FC = () => {
       {turnBannerText && (
         <div
           onClick={() => setTurnBannerText(null)}
-          className="fixed left-1/2 top-4 z-40 -translate-x-1/2 cursor-pointer rounded-2xl border-2 border-gold-400 bg-obsidian-950/95 px-6 py-2.5 font-fantasy text-base font-extrabold text-gold-300 shadow-gold backdrop-blur-sm animate-bounce"
+          className="animate-turn-banner fixed left-1/2 top-4 z-40 cursor-pointer rounded-2xl border-2 border-gold-400 bg-obsidian-950/95 px-6 py-2.5 font-fantasy text-base font-extrabold text-gold-300 shadow-gold backdrop-blur-sm"
         >
           {turnBannerText}
         </div>
@@ -175,14 +185,20 @@ export const HandoutAndOverlays: React.FC = () => {
         <div className="fixed left-1/2 top-4 z-50 flex w-full max-w-md -translate-x-1/2 flex-col gap-2.5 px-4">
           {pendingCheckRequests.map((req) => {
             const calc = computeCheckRequestBonus(req);
-            const { bonus, detail, autoAdv, autoFailReason } = calc;
+            const { bonus, detail, autoAdv, racialAdvReason, autoFailReason } = calc;
             const expr = `1d20${formatSigned(bonus)}`;
             const isContested = Boolean(req.contestedSkillOptions && req.contestedSkillOptions.length > 0);
             const acrCalc = isContested ? computeCheckRequestBonus(req, 'acrobatics') : null;
+            const indomitableRes =
+              req.checkKind === 'save'
+                ? (character.resources || []).find(
+                    (r) => r.name.includes('不屈') && r.current > 0
+                  )
+                : undefined;
             return (
               <div
                 key={req.id}
-                className="rounded-2xl border-2 border-gold-400 bg-obsidian-900/95 p-4 shadow-2xl"
+                className="animate-banner-drop rounded-2xl border-2 border-gold-400 bg-obsidian-900/95 p-4 shadow-2xl"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2 text-gold-300">
@@ -211,7 +227,13 @@ export const HandoutAndOverlays: React.FC = () => {
                   </div>
                 )}
 
-                {autoAdv && (
+                {racialAdvReason && (
+                  <div className="mt-2 rounded-lg border border-gold-500/45 bg-gold-500/15 px-2.5 py-1 text-[11px] font-semibold text-gold-200">
+                    🧬 种族特质自动生效：{racialAdvReason}
+                  </div>
+                )}
+
+                {autoAdv && !racialAdvReason && (
                   <div className="mt-2 rounded-lg border border-sky-500/40 bg-sky-950/40 px-2.5 py-1 text-[11px] font-semibold text-sky-200">
                     ✨ 状态影响：本次豁免具有【{autoAdv === 'advantage' ? '优势' : '劣势'}】
                   </div>
@@ -271,6 +293,16 @@ export const HandoutAndOverlays: React.FC = () => {
                     </>
                   ) : (
                     <>
+                      {indomitableRes && (
+                        <button
+                          type="button"
+                          onClick={() => triggerClassResource(indomitableRes)}
+                          className="rounded-lg border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/25"
+                          title="消耗 1 次战士【不屈】重掷豁免"
+                        >
+                          🔥 不屈重掷 ({indomitableRes.current})
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleAcceptCheckRequest(req, 'disadvantage')}
@@ -309,7 +341,7 @@ export const HandoutAndOverlays: React.FC = () => {
       {/* Concentration Check Floating Alert */}
       {concentrationPrompt && (
         <div className="fixed left-1/2 top-4 z-50 w-full max-w-md -translate-x-1/2 px-4">
-          <div className="rounded-2xl border-2 border-amber-400 bg-obsidian-900/95 p-4 shadow-2xl">
+          <div className="animate-banner-drop rounded-2xl border-2 border-amber-400 bg-obsidian-900/95 p-4 shadow-2xl">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2 text-amber-300">
                 <AlertTriangle className="h-5 w-5 shrink-0" />

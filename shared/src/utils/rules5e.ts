@@ -491,7 +491,8 @@ export function applyDamageModifiers5e(
   target: Pick<
     Combatant,
     'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock'
-  >
+  >,
+  opts?: { isMagicalOrSilvered?: boolean }
 ): {
   finalDamage: number;
   absorbedHeal?: number;
@@ -502,6 +503,21 @@ export function applyDamageModifiers5e(
   const dtype = (damageType || '').trim();
   if (!dtype || cleanDmg === 0) {
     return { finalDamage: cleanDmg };
+  }
+
+  // 5e Lycanthrope / Monster Non-Magical Non-Silvered Physical Immunity (e.g. Wererat, Werewolf)
+  const isPhysical = /钝击|穿刺|挥砍/.test(dtype);
+  if (isPhysical && !opts?.isMagicalOrSilvered) {
+    const hasSilverImmunity = (target.statBlock?.traits || []).some((t) =>
+      /银器弱点|非魔法且非镀银/.test(`${t.name} ${t.description}`)
+    );
+    if (hasSilverImmunity) {
+      return {
+        finalDamage: 0,
+        tag: 'immune',
+        note: `免疫非魔法非镀银${dtype}伤害 → 0（须使用魔法或镀银武器）`,
+      };
+    }
   }
 
   const absorptions = new Set<string>([
@@ -527,8 +543,13 @@ export function applyDamageModifiers5e(
     resistances.add('挥砍');
   }
 
-  const matches = (set: Set<string>) =>
-    Array.from(set).some((t) => dtype.includes(t) || t.includes(dtype));
+  const matches = (set: Set<string>, checkMagicBypass = false) =>
+    Array.from(set).some((t) => {
+      if (checkMagicBypass && opts?.isMagicalOrSilvered && /非魔法|非银|非镀银/.test(t)) {
+        return false;
+      }
+      return dtype.includes(t) || t.includes(dtype);
+    });
 
   if (matches(absorptions)) {
     return {
@@ -538,10 +559,10 @@ export function applyDamageModifiers5e(
       note: `⚡吸收${dtype}伤害 → 恢复 +${cleanDmg} HP`,
     };
   }
-  if (matches(immunities)) {
+  if (matches(immunities, true)) {
     return { finalDamage: 0, tag: 'immune', note: `免疫${dtype}伤害 → 0` };
   }
-  if (matches(resistances)) {
+  if (matches(resistances, true)) {
     const half = Math.floor(cleanDmg / 2);
     return { finalDamage: half, tag: 'resistant', note: `${dtype}抗性减半：${cleanDmg} → ${half}` };
   }
@@ -1981,4 +2002,50 @@ export function evaluateTokenPathOccupancy5e(params: {
     extraDifficultFt: extraDifficultCells * 5,
     passedAllyNames: Array.from(passedAllySet),
   };
+}
+
+/**
+ * Evaluates 5e Racial Saving Throw Advantage (Elf Fey Ancestry, Halfling Brave,
+ * Dwarf Dwarven Resilience, Gnome Cunning).
+ */
+export function evaluateRacialSaveAdvantage5e(
+  race: string | undefined,
+  saveAbility: AbilityKey | undefined,
+  contextText: string
+): { advantage: boolean; reason?: string } {
+  if (!race || !saveAbility) return { advantage: false };
+  const p = getRacialPassives5e(race);
+  const text = contextText || '';
+  if (p.feyAncestry && /魅惑|charm/i.test(text)) {
+    return { advantage: true, reason: '🌿 精灵/半精灵【精类血统】：对抗魅惑豁免优势' };
+  }
+  if (p.braveAdvVsFrightened && /恐慌|恐惧|fright/i.test(text)) {
+    return { advantage: true, reason: '🍀 半身人【勇敢】：对抗恐慌豁免优势' };
+  }
+  if (p.dwarvenResilience && /毒|poison/i.test(text)) {
+    return { advantage: true, reason: '🍺 矮人【矮人韧性】：对抗毒素豁免优势' };
+  }
+  if (
+    p.gnomeCunning &&
+    (saveAbility === 'int' || saveAbility === 'wis' || saveAbility === 'cha') &&
+    /法术|魔法|火球|定身|魅惑|恐慌|心灵|暗蚀|光耀|冰|雷|毒|诅咒|催眠|幻术|预言/.test(text)
+  ) {
+    return { advantage: true, reason: '🧠 侏儒【侏儒狡黠】：对抗魔法的智/感/魅豁免优势' };
+  }
+  return { advantage: false };
+}
+
+/** Detects whether an attack/spell is magical or silvered (for bypassing non-magical physical immunity). */
+export function isAttackMagicalOrSilvered5e(attackName: string, damageType?: string): boolean {
+  const raw = `${attackName || ''} ${damageType || ''}`;
+  if (/火焰|寒冷|闪电|雷鸣|光耀|暗蚀|力场|心灵|强酸|毒素/.test(damageType || '')) return true;
+  return /\+[123]|魔法|镀银|银质|白银|圣|魔能|法术|戏法|至圣斩/.test(raw);
+}
+
+/** Computes Dragonborn Breath Weapon damage dice by character level (PHB p.34: 2d6/3d6/4d6/5d6). */
+export function getDragonbornBreathDice5e(level: number): string {
+  if (level >= 16) return '5d6';
+  if (level >= 11) return '4d6';
+  if (level >= 6) return '3d6';
+  return '2d6';
 }

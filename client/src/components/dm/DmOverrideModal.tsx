@@ -150,11 +150,11 @@ export const DmOverrideModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
       onClick={() => setDmOverrideTargetId(null)}
     >
       <div
-        className="fantasy-panel flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-gold-500/50 bg-obsidian-950 shadow-2xl"
+        className="fantasy-panel animate-modal-pop flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-gold-500/50 bg-obsidian-950 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

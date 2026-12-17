@@ -242,7 +242,7 @@ export const InitiativeTracker: React.FC = () => {
           return (
             <div
               key={c.id}
-              className={`rounded-xl border p-2.5 transition ${
+              className={`rounded-xl border p-2.5 transition-all duration-200 ${
                 isActive
                   ? 'border-gold-400 bg-gold-500/15 shadow-gold'
                   : 'border-obsidian-700/80 bg-obsidian-850/90'
@@ -397,7 +397,7 @@ export const InitiativeTracker: React.FC = () => {
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-950">
                       <div
-                        className={`h-full transition-all ${tierMeta.barClass}`}
+                        className={`h-full transition-[width] duration-300 ease-out ${tierMeta.barClass}`}
                         style={{ width: `${tierMeta.barPercent}%` }}
                       />
                     </div>

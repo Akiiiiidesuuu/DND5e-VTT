@@ -34,6 +34,9 @@ export interface LogEntry {
   roll?: RollResult;
   meta?: {
     isAttack?: boolean;
+    attackIsRanged?: boolean;
+    attackIsMelee?: boolean;
+    isMagicalOrSilvered?: boolean;
     attackId?: string;
     isCritDamage?: boolean;
     concentrationDc?: number;

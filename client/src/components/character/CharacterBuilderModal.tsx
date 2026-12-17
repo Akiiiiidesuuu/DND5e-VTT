@@ -4,11 +4,14 @@ import { RichTooltip } from '../common/RichTooltip';
 import {
   ABILITY_LIST,
   buildClassFeatureKit,
+  buildRacialFeatureKit,
   buildSpellSlotsForClassLevel,
+  buildStarterInventoryForClass,
   calcAbilityMod,
   calcPointBuySpent,
   CLASS_SKILL_RULES,
   CLASS_SUBCLASSES,
+  computeEquipmentDerivedStats5e,
   createEmptySkills,
   createEmptySpellSlots,
   FIGHTING_STYLES,
@@ -269,6 +272,41 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       subclassName || undefined,
       finalAbilities
     );
+    const racialKit = buildRacialFeatureKit(selectedRace.name, 1);
+
+    // Auto-populate and pre-equip authentic 5e PHB starting Armor, Shield, Weapons + Backpack supplies!
+    const starterInventory = buildStarterInventoryForClass(selectedClass.name);
+    const draftForDerived = {
+      className: selectedClass.name,
+      race: selectedRace.name,
+      abilities: finalAbilities,
+      proficienciesText: `护甲与武器：${selectedClass.armorAndWeaponProficiencies}\n语言：${selectedRace.languages}`,
+      inventory: starterInventory,
+    } as CharacterSheet;
+    const eqDerived = computeEquipmentDerivedStats5e(draftForDerived);
+    const finalStartingAc =
+      (eqDerived.computedAc ?? computedStartingAc) + (stylePreset?.acBonus || 0);
+
+    // Combine equipped weapon attacks with any class default spell/unarmed attacks (deduped by name)
+    const equippedAtks = eqDerived.equippedWeaponAttacks.map((a) => ({
+      ...a,
+      actionCost: a.actionCost || ('action' as const),
+      extraAtkBonus:
+        stylePreset?.id === 'archery' && a.attackType === 'ranged'
+          ? (a.extraAtkBonus || 0) + 2
+          : a.extraAtkBonus,
+    }));
+    const extraDefaults = selectedClass.defaultAttacks
+      .filter((def) => !equippedAtks.some((eq) => eq.name === def.name))
+      .map((a, i) => ({
+        ...a,
+        actionCost: a.actionCost || ('action' as const),
+        extraAtkBonus:
+          stylePreset?.id === 'archery' && a.attackType === 'ranged'
+            ? (a.extraAtkBonus || 0) + 2
+            : a.extraAtkBonus,
+        id: `atk-${Date.now()}-${i}`,
+      }));
 
     const sheet: CharacterSheet = {
       id: `char-${Date.now()}`,
@@ -282,8 +320,8 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       hitDie: selectedClass.hitDie,
       hitDice: { current: 1, max: 1 },
       hp: { current: level1Hp, max: level1Hp, temp: 0 },
-      ac: computedStartingAc + (stylePreset?.acBonus || 0),
-      speed: selectedRace.speed,
+      ac: finalStartingAc,
+      speed: selectedRace.speed + eqDerived.speedBonus,
       initBonusOverride: null,
       proficiencyBonusOverride: null,
       spellcastingAbility: selectedClass.spellcastingAbility,
@@ -292,26 +330,24 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       skills,
       spellSlots,
       pactSlots,
-      resources: kit.resources.map((r, i) => ({ ...r, id: `res-${Date.now()}-${i}` })),
-      attacks: selectedClass.defaultAttacks.map((a, i) => ({
-        ...a,
-        actionCost: a.actionCost || 'action',
-        extraAtkBonus:
-          stylePreset?.id === 'archery' && a.attackType === 'ranged'
-            ? (a.extraAtkBonus || 0) + 2
-            : a.extraAtkBonus,
-        id: `atk-${Date.now()}-${i}`,
-      })),
+      resources: [
+        ...kit.resources.map((r, i) => ({ ...r, id: `res-${Date.now()}-${i}` })),
+        ...racialKit.resources.map((r, i) => ({ ...r, id: `rres-${Date.now()}-${i}` })),
+      ],
+      attacks: [...equippedAtks, ...extraDefaults],
       knownSpells: chosenSpells,
-      featureActions: kit.featureActions,
+      featureActions: [...kit.featureActions, ...racialKit.featureActions],
       currency: { cp: 0, sp: 0, ep: 0, gp: 15, pp: 0 },
       deathSaves: { successes: 0, failures: 0, stable: false },
       inspiration: false,
       concentrating: false,
       concentrationSpell: '',
       conditions: [],
+      exhaustion: 0,
+      relentlessEnduranceUsed: false,
+      inventory: starterInventory,
       proficienciesText: `护甲与武器：${selectedClass.armorAndWeaponProficiencies}\n语言：${selectedRace.languages}`,
-      equipment: '基础职业起始装备、探索者套组、口粮 x5、水袋、火把 x5',
+      equipment: '探索者套组、口粮 x5、水袋、火把 x5（护甲与武器已自动穿戴至上方装备栏）',
       featuresAndNotes: `【种族特质 · ${selectedRace.name}】\n${selectedRace.traits}\n\n【背景特性 · ${selectedBackground.name}】\n${selectedBackground.summary}\n\n【职业特性 · ${selectedClass.name}${subclassName ? ` (${subclassName})` : ''}】\n生命骰：d${selectedClass.hitDie}，初始熟练加值 +2${stylePreset ? `\n战斗风格：${stylePreset.name} — ${stylePreset.summary}` : ''}`,
       updatedAt: Date.now(),
     };

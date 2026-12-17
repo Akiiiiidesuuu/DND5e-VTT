@@ -307,7 +307,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '魔法武器：命中与伤害 +1（1d8+1 挥砍）。装备后自动加入攻击栏。',
+    summary: '魔法武器：命中与伤害 +1（1d8+1 挥砍），可击穿非魔法物理免疫。',
     linkedAttack: {
       name: '+1 魔法长剑',
       attackType: 'melee',
@@ -315,6 +315,188 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 1,
       damageExpr: '1d8+1',
+      addAbilityToDamage: true,
+      damageType: '挥砍',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '镀银长剑',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '镀银武器：1d8 挥砍，可击穿狼人/鼠人等兽化人的非魔法非银器免疫。',
+    linkedAttack: {
+      name: '镀银长剑',
+      attackType: 'melee',
+      ability: 'str',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d8',
+      addAbilityToDamage: true,
+      damageType: '挥砍',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '巨斧',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '双手重型近战 5 尺，1d12 挥砍（力量）。',
+    linkedAttack: {
+      name: '巨斧',
+      attackType: 'melee',
+      ability: 'str',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d12',
+      addAbilityToDamage: true,
+      damageType: '挥砍',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '短剑',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '轻型灵巧近战 5 尺，1d6 穿刺（敏捷）。',
+    linkedAttack: {
+      name: '短剑',
+      attackType: 'melee',
+      ability: 'dex',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d6',
+      addAbilityToDamage: true,
+      damageType: '穿刺',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '匕首',
+    kind: 'weapon',
+    slot: 'offhand',
+    quantity: 1,
+    summary: '轻型灵巧近战 5 尺 / 投掷 20/60 尺，1d4 穿刺（敏捷）。',
+    linkedAttack: {
+      name: '匕首',
+      attackType: 'melee',
+      ability: 'dex',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d4',
+      addAbilityToDamage: true,
+      damageType: '穿刺',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '硬头锤',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '简易近战 5 尺，1d6 钝击（力量）。',
+    linkedAttack: {
+      name: '硬头锤',
+      attackType: 'melee',
+      ability: 'str',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d6',
+      addAbilityToDamage: true,
+      damageType: '钝击',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '弯刀',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '轻型灵巧近战 5 尺，1d6 挥砍（敏捷）。',
+    linkedAttack: {
+      name: '弯刀',
+      attackType: 'melee',
+      ability: 'dex',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d6',
+      addAbilityToDamage: true,
+      damageType: '挥砍',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '长棍',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '简易近战 5 尺，1d6 钝击（力量）。',
+    linkedAttack: {
+      name: '长棍',
+      attackType: 'melee',
+      ability: 'str',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d6',
+      addAbilityToDamage: true,
+      damageType: '钝击',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '短弓',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '远程 80/320 尺，1d6 穿刺（敏捷）。',
+    linkedAttack: {
+      name: '短弓',
+      attackType: 'ranged',
+      ability: 'dex',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d6',
+      addAbilityToDamage: true,
+      damageType: '穿刺',
+      rangeFt: 80,
+      longRangeFt: 320,
+    },
+  },
+  {
+    name: '轻弩',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '简易远程 80/320 尺，1d8 穿刺（敏捷）。',
+    linkedAttack: {
+      name: '轻弩',
+      attackType: 'ranged',
+      ability: 'dex',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d8',
+      addAbilityToDamage: true,
+      damageType: '穿刺',
+      rangeFt: 80,
+      longRangeFt: 320,
+    },
+  },
+  {
+    name: '手斧',
+    kind: 'weapon',
+    slot: 'offhand',
+    quantity: 2,
+    summary: '轻型近战 5 尺 / 投掷 20/60 尺，1d6 挥砍（力量）。',
+    linkedAttack: {
+      name: '手斧',
+      attackType: 'melee',
+      ability: 'str',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d6',
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -382,4 +564,57 @@ export function createStarterInventory(): InventoryItem[] {
     };
   };
   return [mk('治疗药水', 2), mk('治疗包', 3), mk('炽火胶', 1)];
+}
+
+/**
+ * Generates authentic 5e PHB starting Equipment (pre-equipped armor, shield & weapons)
+ * plus starter Backpack consumables for all 12 core classes!
+ */
+export function buildStarterInventoryForClass(className: string): InventoryItem[] {
+  const mkEquip = (name: string, qty = 1, equipped = true): InventoryItem | null => {
+    const preset = SRD_EQUIPMENT_CATALOG.find((x) => x.name === name);
+    if (!preset) return null;
+    return {
+      ...preset,
+      id: `init-${Math.random().toString(36).slice(2, 9)}`,
+      quantity: qty,
+      equipped,
+      attuned: false,
+    };
+  };
+
+  const cls = (className || '').trim();
+  const gearNames: Array<[string, number?, boolean?]> = [];
+
+  if (cls.includes('战士')) {
+    gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true], ['轻弩', 1, true]);
+  } else if (cls.includes('圣武士')) {
+    gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true]);
+  } else if (cls.includes('野蛮人')) {
+    gearNames.push(['巨斧', 1, true], ['手斧', 2, true]);
+  } else if (cls.includes('牧师')) {
+    gearNames.push(['鳞甲', 1, true], ['盾牌', 1, true], ['硬头锤', 1, true]);
+  } else if (cls.includes('游侠')) {
+    gearNames.push(['鳞甲', 1, true], ['长弓', 1, true], ['短剑', 1, true]);
+  } else if (cls.includes('游荡者')) {
+    gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['短弓', 1, true], ['匕首', 2, false]);
+  } else if (cls.includes('吟游诗人')) {
+    gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['匕首', 1, false]);
+  } else if (cls.includes('德鲁伊')) {
+    gearNames.push(['皮甲', 1, true], ['盾牌', 1, true], ['弯刀', 1, true]);
+  } else if (cls.includes('武僧')) {
+    gearNames.push(['短剑', 1, true], ['匕首', 2, false]);
+  } else if (cls.includes('邪术师')) {
+    gearNames.push(['皮甲', 1, true], ['轻弩', 1, true], ['匕首', 1, true]);
+  } else if (cls.includes('法师') || cls.includes('术士')) {
+    gearNames.push(['长棍', 1, true], ['匕首', 1, true]);
+  } else {
+    gearNames.push(['皮甲', 1, true], ['长剑', 1, true]);
+  }
+
+  const equippedItems = gearNames
+    .map(([name, qty, eq]) => mkEquip(name, qty ?? 1, eq ?? true))
+    .filter((x): x is InventoryItem => Boolean(x));
+
+  return [...equippedItems, ...createStarterInventory()];
 }

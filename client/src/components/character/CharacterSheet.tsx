@@ -85,6 +85,8 @@ function profBadge(level: ProficiencyLevel): { text: string; cls: string } {
 export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const {
     character,
+    members,
+    clientId,
     houseRules,
     canPlFreeEdit,
     updateCharacter,
@@ -112,7 +114,6 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     pendingHitAttack,
     setPendingHitAttack,
     pushToast,
-    clientId,
   } = useVttStore();
 
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -381,6 +382,9 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
   // Attack Hit & Crit-Double-Damage Helpers
   const freeEditAllowed = canPlFreeEdit();
+  const myMember = members.find((m) => m.clientId === clientId);
+  const myLevelUpQuota = myMember?.levelUpQuota || 0;
+  const canLevelUp = freeEditAllowed || myLevelUpQuota > 0;
   const racialPassives = getRacialPassives5e(character.race);
 
   const getAttackBonus = (atk: CharacterAttack): number => {
@@ -1043,12 +1047,18 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   <button
                     type="button"
                     onClick={() => setLevelUpOpen(true)}
-                    disabled={character.level >= 20}
-                    title="角色升级（生命值、职业特性、法术与专长）"
-                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 py-1.5 font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
+                    disabled={character.level >= 20 || !canLevelUp}
+                    title={
+                      character.level >= 20
+                        ? '已达到 20 级上限'
+                        : canLevelUp
+                          ? '角色升级（生命值、职业特性、法术与专长）'
+                          : '须由 DM 在左侧「在线成员」或「⚙️ 房间设置」授予可升级次数'
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 py-1.5 font-bold text-emerald-300 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <ArrowUpCircle className="h-3.5 w-3.5" />
-                    升级
+                    {myLevelUpQuota > 0 ? `升级 (${myLevelUpQuota})` : '升级'}
                   </button>
                 </div>
               </div>

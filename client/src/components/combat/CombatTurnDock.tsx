@@ -36,10 +36,12 @@ import {
   getExhaustionEffects5e,
   getMonkUnarmedDamageExpr,
   getRacialPassives5e,
+  getSuperiorityDie,
   hasPackTacticsAdvantage5e,
   hasReliableTalent5e,
   inferAttackRangeFt,
   inferMultiattackCount,
+  isAttackMagicalOrSilvered5e,
   isCharacterProficientWithWeapon5e,
   isCombatantDead,
   isCombatantIncapacitated,
@@ -963,10 +965,14 @@ export const CombatTurnDock: React.FC = () => {
         const monsterSide: 'party' | 'monster' = targetMonster.type === 'monster' ? 'monster' : 'party';
         const helpAdv = Boolean(primaryTarget?.helpedBy && primaryTarget.helpedBy.bySide === monsterSide);
         const hiddenAdv = targetMonster.hiddenStealth !== undefined;
+        const targetRecklessAdv = Boolean(primaryTarget?.recklessUntilNextTurn);
+        const selfRecklessAdv = Boolean(targetMonster.recklessUntilNextTurn && isMeleeStrike);
         const monAdvReasons = [
           packAdv ? '集群战术优势' : '',
           helpAdv ? '协助干扰优势' : '',
           hiddenAdv ? '隐匿未察觉优势' : '',
+          targetRecklessAdv ? '目标鲁莽攻击优势' : '',
+          selfRecklessAdv ? '鲁莽攻击优势' : '',
         ].filter(Boolean);
         const condEval = computeAttackAdvantage5e({
           attackerConditions: targetMonster.conditions,
@@ -978,7 +984,7 @@ export const CombatTurnDock: React.FC = () => {
           userOverride:
             defaultAdvantage !== 'normal'
               ? defaultAdvantage
-              : packAdv || helpAdv || hiddenAdv
+              : packAdv || helpAdv || hiddenAdv || targetRecklessAdv || selfRecklessAdv
                 ? 'advantage'
                 : undefined,
         });
@@ -993,6 +999,9 @@ export const CombatTurnDock: React.FC = () => {
             isAttack: true,
             targetCombatantId: selectedTargetId || undefined,
             attackAutoCrit: condEval.autoCritOnHit,
+            attackIsMelee: isMeleeStrike,
+            attackIsRanged: !isMeleeStrike,
+            isMagicalOrSilvered: isAttackMagicalOrSilvered5e(act.name, act.damageType),
             rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
             conditionAdvNote:
               [condEval.summary, ...monAdvReasons].filter(Boolean).join(' | ') ||
@@ -1171,6 +1180,16 @@ export const CombatTurnDock: React.FC = () => {
           stealthBonus: stealth,
           label: `${act.name}（隐匿检定）`,
         });
+      } else if (/鲁莽/.test(act.name)) {
+        socket.emit('combat:set-turn-flags', {
+          combatantId: targetMonster.id,
+          recklessUntilNextTurn: true,
+        });
+        socket.emit('log:system-note', {
+          title: `${targetMonster.name} · ${act.name}`,
+          content: `🔥【${targetMonster.name}】发动【${act.name}】：本回合近战攻击优势，直到其下回合开始所有针对它的攻击均具优势！`,
+        });
+        pushToast(`🔥 ${targetMonster.name} 已进入鲁莽状态！`, 'gold');
       } else {
         socket.emit('log:system-note', {
           title: `${targetMonster.name} 执行动作`,
@@ -1254,7 +1273,7 @@ export const CombatTurnDock: React.FC = () => {
       sb.skills?.find((s) => s.key === 'stealth')?.bonus ?? calcAbilityMod(sb.abilities.dex);
 
     return (
-      <div className="shrink-0 border-t-2 border-crimson-500/80 bg-gradient-to-b from-obsidian-900 via-obsidian-950 to-black text-xs shadow-2xl">
+      <div className="animate-dock-slide-up shrink-0 border-t-2 border-crimson-500/80 bg-gradient-to-b from-obsidian-900 via-obsidian-950 to-black text-xs shadow-2xl">
         {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 px-3 py-2">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -2246,11 +2265,13 @@ export const CombatTurnDock: React.FC = () => {
     );
     const helpAdv = Boolean(primaryTarget?.helpedBy && primaryTarget.helpedBy.bySide === 'party');
     const hiddenAdv = myPcCombatant?.hiddenStealth !== undefined;
+    const targetRecklessAdv = Boolean(primaryTarget?.recklessUntilNextTurn);
     const buffAdvReasons: string[] = [];
     if (recklessAdv) buffAdvReasons.push('鲁莽攻击优势');
     if (vowAdv) buffAdvReasons.push('仇敌誓言优势');
     if (helpAdv) buffAdvReasons.push('协助干扰优势');
     if (hiddenAdv) buffAdvReasons.push('隐匿未察觉优势');
+    if (targetRecklessAdv) buffAdvReasons.push('目标鲁莽攻击优势');
 
     const exhDis = (character.exhaustion || 0) >= 3;
     const condEval = computeAttackAdvantage5e({
@@ -2268,7 +2289,7 @@ export const CombatTurnDock: React.FC = () => {
       userOverride:
         defaultAdvantage !== 'normal'
           ? defaultAdvantage
-          : recklessAdv || vowAdv || helpAdv || hiddenAdv
+          : recklessAdv || vowAdv || helpAdv || hiddenAdv || targetRecklessAdv
             ? 'advantage'
             : undefined,
     });
@@ -2285,6 +2306,9 @@ export const CombatTurnDock: React.FC = () => {
         targetCombatantId: selectedTargetId || undefined,
         critThreshold: isWeapon ? champCritThreshold : undefined,
         attackAutoCrit: condEval.autoCritOnHit,
+        attackIsMelee: atk.attackType === 'melee',
+        attackIsRanged: atk.attackType === 'ranged',
+        isMagicalOrSilvered: isAttackMagicalOrSilvered5e(atk.name, atk.damageType),
         rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
         conditionAdvNote: [condEval.summary, ...buffAdvReasons].filter(Boolean).join(' | ') || undefined,
       },
@@ -3209,13 +3233,105 @@ export const CombatTurnDock: React.FC = () => {
     setReactionWindow(null);
   };
 
+  // V19 Automated 5e Class Reaction Trigger (Uncanny Dodge / Deflect Missiles / Battle Master Parry & Riposte)
+  const handleTriggerClassReaction = (
+    kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'
+  ) => {
+    if (!reactionWindow) return;
+    if (!canAffordMyAction('reaction')) {
+      pushToast('🚫 本轮反应已耗尽！', 'error');
+      return;
+    }
+    const dexMod = calcAbilityMod(character.abilities.dex);
+    const supDie = getSuperiorityDie(character.level);
+    if (kind === 'bm_parry' || kind === 'bm_riposte') {
+      const supRes = (character.resources || []).find((r) => r.name.includes('卓越骰'));
+      if (!supRes || supRes.current <= 0) {
+        pushToast('🚫 卓越骰已耗尽，无法发动战技反应！', 'error');
+        return;
+      }
+      updateCharacter((prev) => ({
+        ...prev,
+        resources: prev.resources.map((r) =>
+          r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
+        ),
+      }));
+    }
+
+    socket.emit(
+      'combat:resolve-reaction-spell',
+      {
+        spellKind: kind,
+        casterCombatantId: myPcCombatant?.id,
+        casterName: character.name,
+        attackerCombatantId: reactionWindow.attackerCombatantId,
+        attackerName: reactionWindow.attackerName,
+        damageAmount: reactionWindow.damageAmount,
+        damageType: reactionWindow.damageType,
+        dexMod,
+        characterLevel: character.level,
+        superiorityDie: supDie,
+      },
+      (res: { ok: boolean; refundedHp?: number; reducedBy?: number }) => {
+        if (res?.ok) {
+          if (kind === 'uncanny_dodge') {
+            pushToast(`💨 直觉闪避生效！已自动退回 +${res.refundedHp || 0} HP（伤害减半）`, 'gold');
+          } else if (kind === 'deflect_missiles') {
+            pushToast(
+              `🥋 拨挡飞箭减伤 ${res.reducedBy || 0}！已退回 +${res.refundedHp || 0} HP`,
+              'gold'
+            );
+          } else if (kind === 'bm_parry') {
+            pushToast(
+              `⚔️ 战技招架减伤 ${res.reducedBy || 0}！已退回 +${res.refundedHp || 0} HP`,
+              'gold'
+            );
+          } else if (kind === 'bm_riposte') {
+            // Queue immediate riposte strike against the attacker!
+            const melee =
+              character.attacks.find((a) => a.attackType === 'melee') || character.attacks[0];
+            if (melee) {
+              const baseAbMod =
+                melee.ability !== 'spell'
+                  ? calcAbilityMod(character.abilities[melee.ability])
+                  : calcAbilityMod(character.abilities.str);
+              const atkBonus =
+                baseAbMod + (melee.proficient !== false ? pb : 0) + (melee.extraAtkBonus || 0);
+              const dmgMod = melee.addAbilityToDamage !== false ? baseAbMod : 0;
+              const dmgExpr = `${melee.damageExpr || '1d8'}${dmgMod !== 0 ? formatSigned(dmgMod) : ''}`;
+              if (reactionWindow.attackerCombatantId) {
+                useVttStore.getState().toggleSelectedTarget(reactionWindow.attackerCombatantId, false);
+              }
+              useVttStore.getState().setActiveStrikeQueue({
+                id: `sq-riposte-${Date.now()}`,
+                kind: 'riposte',
+                label: `反击 · ${melee.name}`,
+                remaining: 1,
+                total: 1,
+                attackBonus: atkBonus,
+                damageExpr: dmgExpr,
+                damageType: melee.damageType || '挥砍',
+                range: inferAttackRangeFt(melee),
+                isMelee: true,
+                isWeaponAttack: true,
+                autoAttachRider: { label: '反击卓越骰', extraDice: `1d${supDie}` },
+              });
+            }
+            pushToast(`⚔️ 战技反击已触发！已锁定【${reactionWindow.attackerName}】，点击上方「掷命中」立即反攻！`, 'gold');
+          }
+        }
+      }
+    );
+    setReactionWindow(null);
+  };
+
   const handleUseClassResource = async (res: ClassResource) => {
     await triggerClassResource(res);
   };
 
   return (
     <div
-      className={`shrink-0 border-t-2 bg-gradient-to-b from-obsidian-900 via-obsidian-950 to-black text-xs shadow-2xl transition-colors ${
+      className={`animate-dock-slide-up shrink-0 border-t-2 bg-gradient-to-b from-obsidian-900 via-obsidian-950 to-black text-xs shadow-2xl transition-colors ${
         isMyPcTurn ? 'border-gold-400 shadow-gold' : 'border-obsidian-700'
       }`}
     >
@@ -3508,43 +3624,76 @@ export const CombatTurnDock: React.FC = () => {
         </div>
       )}
 
-      {/* Live Server-Triggered Reaction Spell Window Banner (Shield / Absorb Elements / Hellish Rebuke / Counterspell) */}
+      {/* Live Server-Triggered Reaction Window Banner (Spells + Class Reactions!) */}
       {role === 'PL' &&
         reactionWindow &&
         canAffordMyAction('reaction') &&
-        !incapState.incapacitated &&
-        !activeConditions.includes('狂暴') && (() => {
+        !incapState.incapacitated && (() => {
           const known = character.knownSpells || [];
-          const matches: Array<{ kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell'; spell: CharacterSpell }> = [];
+          const acts = character.featureActions || [];
+          const isRaging = activeConditions.includes('狂暴');
+          const hasSupDice = (character.resources || []).some(
+            (r) => r.name.includes('卓越骰') && r.current > 0
+          );
+          const spellMatches: Array<{ kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell'; spell: CharacterSpell }> = [];
+          const classMatches: Array<'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'> = [];
+
           for (const kind of reactionWindow.eligibleSpells) {
-            const sp = known.find((s) =>
-              kind === 'shield'
-                ? s.id === 'sp-shield' || s.name.includes('护盾术')
-                : kind === 'absorb_elements'
-                  ? s.id === 'sp-absorb-elements' || s.name.includes('吸收元素')
-                  : kind === 'hellish_rebuke'
-                    ? s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝')
-                    : s.id === 'sp-counterspell' || s.name.includes('法术反制')
-            );
-            if (sp && canAffordSpellSlot(sp)) {
-              matches.push({ kind, spell: sp });
+            if (kind === 'shield' || kind === 'absorb_elements' || kind === 'hellish_rebuke' || kind === 'counterspell') {
+              if (isRaging) continue;
+              const sp = known.find((s) =>
+                kind === 'shield'
+                  ? s.id === 'sp-shield' || s.name.includes('护盾术')
+                  : kind === 'absorb_elements'
+                    ? s.id === 'sp-absorb-elements' || s.name.includes('吸收元素')
+                    : kind === 'hellish_rebuke'
+                      ? s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝')
+                      : s.id === 'sp-counterspell' || s.name.includes('法术反制')
+              );
+              if (sp && canAffordSpellSlot(sp)) {
+                spellMatches.push({ kind, spell: sp });
+              }
+            } else if (kind === 'uncanny_dodge') {
+              if (
+                (character.className.includes('游荡者') && character.level >= 5) ||
+                acts.some((a) => a.id === 'rogue-uncanny-dodge')
+              ) {
+                classMatches.push(kind);
+              }
+            } else if (kind === 'deflect_missiles') {
+              if (
+                (character.className.includes('武僧') && character.level >= 3) ||
+                acts.some((a) => a.id === 'monk-deflect-missiles')
+              ) {
+                classMatches.push(kind);
+              }
+            } else if (kind === 'bm_parry') {
+              if (hasSupDice && acts.some((a) => a.id === 'bm-parry')) {
+                classMatches.push(kind);
+              }
+            } else if (kind === 'bm_riposte') {
+              if (hasSupDice && acts.some((a) => a.id === 'bm-riposte')) {
+                classMatches.push(kind);
+              }
             }
           }
-          if (matches.length === 0) return null;
+          if (spellMatches.length === 0 && classMatches.length === 0) return null;
           const desc =
             reactionWindow.triggerKind === 'attack_hit'
               ? `【${reactionWindow.attackerName}】攻击命中了你（命中 ${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
-              : reactionWindow.triggerKind === 'enemy_spell'
-                ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
-                : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
+              : reactionWindow.triggerKind === 'attack_miss'
+                ? `【${reactionWindow.attackerName}】近战攻击落空（${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
+                : reactionWindow.triggerKind === 'enemy_spell'
+                  ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
+                  : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
           return (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/55 bg-sky-950/75 px-4 py-2">
+            <div className="animate-banner-drop flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/55 bg-sky-950/75 px-4 py-2">
               <div className="flex items-center gap-2 text-sky-100">
                 <Sparkles className="h-4 w-4 text-gold-300 animate-pulse" />
-                <span className="font-bold">⚡ 反应法术触发！{desc}</span>
+                <span className="font-bold">⚡ 反应时机触发！{desc}</span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {matches.map(({ kind, spell }) => {
+                {spellMatches.map(({ kind, spell }) => {
                   const willDeflect =
                     kind === 'shield' &&
                     reactionWindow.attackRollTotal !== undefined &&
@@ -3562,6 +3711,26 @@ export const CombatTurnDock: React.FC = () => {
                       {kind === 'absorb_elements' && reactionWindow.damageAmount
                         ? ` · 退血+${Math.floor(reactionWindow.damageAmount / 2)}`
                         : ''}
+                    </button>
+                  );
+                })}
+                {classMatches.map((kind) => {
+                  const lbl =
+                    kind === 'uncanny_dodge'
+                      ? `💨 直觉闪避 [反应] · 退血+${Math.floor((reactionWindow.damageAmount || 0) / 2)}`
+                      : kind === 'deflect_missiles'
+                        ? `🥋 拨挡飞箭 [反应] · 1d10+${calcAbilityMod(character.abilities.dex) + character.level} 减伤`
+                        : kind === 'bm_parry'
+                          ? `⚔️ 战技招架 [反应] · 1d${getSuperiorityDie(character.level)}+${calcAbilityMod(character.abilities.dex)} 减伤`
+                          : `⚔️ 战技反击 [反应] · 耗卓越骰立即反攻`;
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => handleTriggerClassReaction(kind)}
+                      className="rounded-lg bg-gradient-to-r from-amber-400 to-gold-400 px-3 py-1 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+                    >
+                      {lbl}
                     </button>
                   );
                 })}

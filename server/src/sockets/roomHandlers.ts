@@ -2,6 +2,7 @@ import type { Server, Socket } from 'socket.io';
 import {
   computeConcentrationDc,
   computeHealthTier,
+  type CharacterSheet,
   type CharacterSummary,
   type ConditionTag,
   type MemberRole,
@@ -9,12 +10,13 @@ import {
   type RoomSnapshotExport,
 } from '@dnd-vtt/shared';
 import { roomManager } from '../store/roomManager.js';
-import { sanitizeRoomForRole } from '../utils/sanitizer.js';
+import { sanitizeMembersForRole, sanitizeRoomForRole } from '../utils/sanitizer.js';
 import {
   allChannel,
   appendLog,
   broadcastCombat,
   broadcastFullState,
+  broadcastMap,
   broadcastMembers,
   dmChannel,
   getAuthorizedRoom,
@@ -224,6 +226,205 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
     }
   });
+
+  socket.on('character:sync-sheet', (payload: { sheet: CharacterSheet }) => {
+    const ctx = getAuthorizedRoom(socket);
+    if (!ctx || !payload?.sheet || typeof payload.sheet !== 'object') return;
+    const { room, session } = ctx;
+    const member = room.members[session.clientId];
+    if (!member) return;
+    member.characterSheet = payload.sheet;
+    // Only notify DM channel so DM's PL-sheet inspector updates live without leaking full sheets to other PLs
+    io.to(dmChannel(room.roomCode)).emit('room:members-updated', {
+      members: sanitizeMembersForRole(Object.values(room.members), 'DM'),
+    });
+  });
+
+  // DM grants or adjusts Level-Up Quota for one PL or all PLs
+  socket.on(
+    'dm:grant-level-up',
+    (
+      payload: { targetClientId: string | 'all'; delta?: number },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.targetClientId) {
+        ack?.({ ok: false, error: '仅 DM 可发放升级次数' });
+        return;
+      }
+      const { room } = ctx;
+      const delta = payload.delta ?? 1;
+      const targets =
+        payload.targetClientId === 'all'
+          ? Object.values(room.members).filter((m) => m.role === 'PL')
+          : room.members[payload.targetClientId]
+            ? [room.members[payload.targetClientId]]
+            : [];
+
+      if (targets.length === 0) {
+        ack?.({ ok: false, error: '未找到目标玩家' });
+        return;
+      }
+
+      const names: string[] = [];
+      for (const m of targets) {
+        if (m.role !== 'PL') continue;
+        const nextQuota = Math.max(0, (m.levelUpQuota || 0) + delta);
+        m.levelUpQuota = nextQuota;
+        names.push(m.characterSummary?.name || m.nickname);
+        if (m.socketId) {
+          io.to(m.socketId).emit('character:level-up-quota', {
+            quota: nextQuota,
+            delta,
+          });
+        }
+      }
+      broadcastMembers(io, room);
+      if (names.length > 0) {
+        appendLog(io, room, {
+          id: `lvlq-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: 'DM 升级授权',
+          senderRole: 'DM',
+          content:
+            delta > 0
+              ? `⬆️ DM 向 ${names.map((n) => `【${n}】`).join('、')} 授予了 +${delta} 次升级机会！`
+              : `⬇️ DM 调整了 ${names.map((n) => `【${n}】`).join('、')} 的可升级次数（${delta}）。`,
+        });
+      }
+      ack?.({ ok: true });
+    }
+  );
+
+  // PL consumes 1 DM-granted level-up quota upon completing LevelUpModal
+  socket.on(
+    'character:consume-level-up',
+    (arg1?: unknown, arg2?: unknown) => {
+      const ack = (
+        typeof arg1 === 'function' ? arg1 : typeof arg2 === 'function' ? arg2 : undefined
+      ) as ((res: { ok: boolean; remaining?: number; quota?: number; error?: string }) => void) | undefined;
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx) {
+        ack?.({ ok: false, error: '未加入房间' });
+        return;
+      }
+      const { room, session } = ctx;
+      if (session.role === 'DM') {
+        ack?.({ ok: true, remaining: 99, quota: 99 });
+        return;
+      }
+      const diyAllowed =
+        room.houseRules.allowAllPlDiy ||
+        (room.houseRules.plDiyAllowedClientIds || []).includes(session.clientId);
+      const member = room.members[session.clientId];
+      if (!member) {
+        ack?.({ ok: false, error: '成员信息不存在' });
+        return;
+      }
+      const cur = member.levelUpQuota || 0;
+      if (cur <= 0 && !diyAllowed) {
+        ack?.({ ok: false, error: '当前没有 DM 授予的可升级次数！' });
+        return;
+      }
+      if (cur > 0) {
+        member.levelUpQuota = cur - 1;
+        broadcastMembers(io, room);
+      }
+      const nextRemaining = member.levelUpQuota || 0;
+      ack?.({ ok: true, remaining: nextRemaining, quota: nextRemaining });
+    }
+  );
+
+  // DM Kick PL from Room (with optional token & combatant cleanup)
+  socket.on(
+    'dm:kick-member',
+    (
+      payload: { targetClientId: string; removeTokenAndCombatant?: boolean },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.targetClientId) {
+        ack?.({ ok: false, error: '仅 DM 可移出成员' });
+        return;
+      }
+      const { room, session } = ctx;
+      if (payload.targetClientId === session.clientId) {
+        ack?.({ ok: false, error: '无法将自己移出房间' });
+        return;
+      }
+      const target = room.members[payload.targetClientId];
+      if (!target) {
+        ack?.({ ok: false, error: '该成员已不在房间内' });
+        return;
+      }
+      if (target.role === 'DM') {
+        ack?.({ ok: false, error: '无法移出其他 DM' });
+        return;
+      }
+
+      const kickedName = target.characterSummary?.name || target.nickname;
+
+      // Notify and forcefully detach the kicked socket from room channels
+      if (target.socketId) {
+        const targetSock = io.sockets.sockets.get(target.socketId);
+        if (targetSock) {
+          targetSock.emit('room:kicked', {
+            reason: '你已被地下城主（DM）移出当前房间。',
+          });
+          targetSock.leave(allChannel(room.roomCode));
+          targetSock.leave(plChannel(room.roomCode));
+          targetSock.leave(dmChannel(room.roomCode));
+          const td = targetSock.data as SocketSessionData;
+          td.roomCode = undefined;
+        }
+      }
+
+      delete room.members[payload.targetClientId];
+
+      if (payload.removeTokenAndCombatant !== false) {
+        const prevTokLen = room.battleMap.tokens.length;
+        room.battleMap.tokens = room.battleMap.tokens.filter(
+          (t) => t.ownerClientId !== payload.targetClientId
+        );
+        if (room.battleMap.tokens.length !== prevTokLen) {
+          broadcastMap(io, room);
+        }
+
+        const prevCmbLen = room.combat.combatants.length;
+        const activeId =
+          room.combat.activeTurnIndex >= 0
+            ? room.combat.combatants[room.combat.activeTurnIndex]?.id
+            : undefined;
+        room.combat.combatants = room.combat.combatants.filter(
+          (c) => c.ownerClientId !== payload.targetClientId
+        );
+        if (room.combat.combatants.length !== prevCmbLen) {
+          if (room.combat.combatants.length === 0) {
+            room.combat.activeTurnIndex = -1;
+          } else if (activeId) {
+            const nextIdx = room.combat.combatants.findIndex((c) => c.id === activeId);
+            room.combat.activeTurnIndex =
+              nextIdx >= 0 ? nextIdx : Math.min(room.combat.activeTurnIndex, room.combat.combatants.length - 1);
+          }
+          broadcastCombat(io, room);
+        }
+      }
+
+      broadcastMembers(io, room);
+      appendLog(io, room, {
+        id: `kick-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '房间管理',
+        senderRole: 'DM',
+        content: `🚫 DM 已将【${kickedName}】移出房间。`,
+      });
+      ack?.({ ok: true });
+    }
+  );
 
   socket.on(
     'room:update-house-rules',

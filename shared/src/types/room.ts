@@ -1,4 +1,5 @@
 import type { BattleMapState } from './map.js';
+import type { CharacterSheet } from './character.js';
 import type { CombatState } from './combat.js';
 import type { LogEntry } from './dice.js';
 import type { ModulePackage } from './module.js';
@@ -58,7 +59,11 @@ export interface RoomMember {
   nickname: string;
   role: MemberRole;
   online: boolean;
+  /** Number of level-ups granted by DM to this PL (default 0; PL consumes 1 per level-up) */
+  levelUpQuota?: number;
   characterSummary?: CharacterSummary;
+  /** Full CharacterSheet synced for DM inspection ONLY (strictly stripped from PL views!) */
+  characterSheet?: CharacterSheet;
 }
 
 export interface PublishedHandout {

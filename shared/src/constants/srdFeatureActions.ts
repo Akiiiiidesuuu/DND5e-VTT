@@ -758,3 +758,48 @@ export const LUCKY_FEAT_ACTION: CharacterFeatureAction = {
   rollLabel: '幸运专长 · 额外 d20 重掷',
   summary: '消耗 1 点幸运点：额外投掷一颗 d20 并自选使用哪一个结果！',
 };
+
+/**
+ * Builds active Racial Resources & Feature Actions (e.g. Dragonborn Breath Weapon 1/short rest).
+ */
+export function buildRacialFeatureKit(
+  race: string,
+  level: number
+): {
+  resources: Array<Omit<ClassResource, 'id'>>;
+  featureActions: CharacterFeatureAction[];
+} {
+  const resources: Array<Omit<ClassResource, 'id'>> = [];
+  const featureActions: CharacterFeatureAction[] = [];
+  if (/龙裔|dragonborn/i.test(race || '')) {
+    const dice = level >= 16 ? '5d6' : level >= 11 ? '4d6' : level >= 6 ? '3d6' : '2d6';
+    resources.push({
+      name: '龙息 (Breath Weapon)',
+      current: 1,
+      max: 1,
+      resetOn: 'short',
+      actionCost: 'action',
+      effectKind: 'custom',
+      description: `龙裔种族能力（短休恢复）：15尺锥形吐息，敏捷豁免 DC = 8+熟练+体质调整值，失败受 ${dice} 火焰伤害（成功减半）。`,
+    });
+    featureActions.push({
+      id: 'race-dragonborn-breath',
+      name: `龙息吐息 (${dice} 火焰)`,
+      actionCost: 'action',
+      triggerMode: 'aoe_save',
+      targetDisposition: 'enemy',
+      rangeFt: 15,
+      aoeRadiusFt: 15,
+      resourceNameMatch: '龙息',
+      resourceCost: 1,
+      rollExpr: dice,
+      rollLabel: '龙裔 · 龙息吐息伤害',
+      damageType: '火焰',
+      saveAbility: 'dex',
+      saveDcBasis: 'con',
+      saveEffect: '失败承受全额火焰伤害，成功减半',
+      summary: `消耗 1 次龙息（短休恢复）：15尺锥形吐息，DC = 8+PB+体质修正，失败受 ${dice} 火焰伤害（成功减半）。`,
+    });
+  }
+  return { resources, featureActions };
+}

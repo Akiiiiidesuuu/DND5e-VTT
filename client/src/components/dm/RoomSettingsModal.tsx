@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { Download, Lock, Settings, ShieldCheck, Unlock, Upload, Users, X } from 'lucide-react';
+import { ArrowUpCircle, Download, Lock, Settings, ShieldCheck, Unlock, Upload, Users, X } from 'lucide-react';
 import type { RoomSnapshotExport } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -70,11 +70,11 @@ export const RoomSettingsModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
       onClick={() => setRoomSettingsOpen(false)}
     >
       <div
-        className="fantasy-panel flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-gold-500/45 bg-obsidian-950 shadow-2xl"
+        className="fantasy-panel animate-modal-pop flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-gold-500/45 bg-obsidian-950 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -182,31 +182,50 @@ export const RoomSettingsModal: React.FC = () => {
 
           {/* Section 2: PL Character Sheet DIY Permission Control */}
           <div className="space-y-2.5 rounded-xl border border-obsidian-800 bg-obsidian-900/70 p-3.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 font-bold text-gold-300">
                 <Users className="h-4 w-4" />
-                PL 人物卡自由 DIY 权限
+                PL 升级配额与 DIY 权限
               </div>
-              <button
-                type="button"
-                disabled={!isDm}
-                onClick={() => updateHouseRules({ allowAllPlDiy: !houseRules.allowAllPlDiy })}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
-                  houseRules.allowAllPlDiy
-                    ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
-                    : 'border-obsidian-700 bg-obsidian-950 text-slate-300'
-                }`}
-              >
-                {houseRules.allowAllPlDiy ? (
-                  <>
-                    <Unlock className="h-3 w-3" /> 全体 PL 已解锁
-                  </>
-                ) : (
-                  <>
-                    <Lock className="h-3 w-3" /> 仅允许规则内操作
-                  </>
+              <div className="flex items-center gap-1.5">
+                {isDm && plMembers.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      getSocket().emit(
+                        'dm:grant-level-up',
+                        { targetClientId: 'all', delta: 1 },
+                        (res: { ok: boolean }) => {
+                          if (res?.ok) pushToast('⬆️ 已向全体 PL 授予 +1 次升级机会！', 'gold');
+                        }
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/35"
+                  >
+                    <ArrowUpCircle className="h-3 w-3" /> 全员 +1 升级
+                  </button>
                 )}
-              </button>
+                <button
+                  type="button"
+                  disabled={!isDm}
+                  onClick={() => updateHouseRules({ allowAllPlDiy: !houseRules.allowAllPlDiy })}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                    houseRules.allowAllPlDiy
+                      ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                      : 'border-obsidian-700 bg-obsidian-950 text-slate-300'
+                  }`}
+                >
+                  {houseRules.allowAllPlDiy ? (
+                    <>
+                      <Unlock className="h-3 w-3" /> 全体 PL 已解锁
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="h-3 w-3" /> 仅允许规则内操作
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
             <p className="text-[11px] text-slate-400">
               未授权时，PL 仍可正常车卡、升级、穿脱装备、使用药水、短/长休与扣血，但不可直接手改六维、最大 HP、AC、等级或自授激励点。
@@ -236,18 +255,40 @@ export const RoomSettingsModal: React.FC = () => {
                         </span>
                         <span className="text-[10px] text-slate-400">({m.nickname})</span>
                       </div>
-                      <button
-                        type="button"
-                        disabled={!isDm || houseRules.allowAllPlDiy}
-                        onClick={() => togglePlDiy(m.clientId)}
-                        className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
-                          allowed
-                            ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
-                            : 'border-obsidian-700 bg-obsidian-900 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {allowed ? '🔓 允许 DIY' : '🔒 规则锁定'}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <div className="inline-flex items-center gap-1 rounded-md border border-obsidian-700 bg-obsidian-900 px-1.5 py-0.5 text-[10px]">
+                          <span className="text-slate-400">可升级</span>
+                          <span className="font-mono font-bold text-emerald-300">
+                            {m.levelUpQuota || 0}
+                          </span>
+                          {isDm && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                getSocket().emit('dm:grant-level-up', {
+                                  targetClientId: m.clientId,
+                                  delta: 1,
+                                })
+                              }
+                              className="rounded bg-emerald-500/25 px-1 font-bold text-emerald-200 hover:bg-emerald-500/40"
+                            >
+                              +1
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!isDm || houseRules.allowAllPlDiy}
+                          onClick={() => togglePlDiy(m.clientId)}
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                            allowed
+                              ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                              : 'border-obsidian-700 bg-obsidian-900 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {allowed ? '🔓 允许 DIY' : '🔒 规则锁定'}
+                        </button>
+                      </div>
                     </div>
                   );
                 })}

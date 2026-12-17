@@ -80,19 +80,31 @@ export interface Combatant {
   hiddenStealth?: number;
   /** True when combatant took the Ready action this round (unlocks off-turn Reaction trigger) */
   readiedAction?: boolean;
+  /** True when Barbarian/Berserker used Reckless Attack (attacks against them have Advantage until next turn) */
+  recklessUntilNextTurn?: boolean;
 }
 
-export type ReactionSpellKind = 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell';
+export type ReactionSpellKind =
+  | 'shield'
+  | 'absorb_elements'
+  | 'hellish_rebuke'
+  | 'counterspell'
+  | 'uncanny_dodge'
+  | 'deflect_missiles'
+  | 'bm_parry'
+  | 'bm_riposte';
 
 export interface ReactionSpellWindow {
   id: string;
-  triggerKind: 'attack_hit' | 'elemental_damage' | 'damage_taken' | 'enemy_spell';
+  triggerKind: 'attack_hit' | 'attack_miss' | 'elemental_damage' | 'damage_taken' | 'enemy_spell';
   targetClientId?: string;
   targetCombatantId?: string;
   attackerCombatantId?: string;
   attackerName: string;
   attackRollTotal?: number;
   targetAcBefore?: number;
+  attackIsRanged?: boolean;
+  attackIsMelee?: boolean;
   damageAmount?: number;
   damageType?: string;
   spellName?: string;

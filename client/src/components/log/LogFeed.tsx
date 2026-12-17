@@ -90,7 +90,7 @@ const LogCard: React.FC<{
     const canUndo = Boolean(isDm && entry.meta?.undoToken && !entry.meta?.undone);
     return (
       <div
-        className={`rounded-lg border px-3 py-1.5 text-center text-xs ${
+        className={`animate-log-slide rounded-lg border px-3 py-1.5 text-center text-xs ${
           entry.meta?.undone
             ? 'border-obsidian-800 bg-obsidian-950/50 text-slate-500 line-through'
             : 'border-obsidian-700/70 bg-obsidian-900/70 text-slate-400'
@@ -158,7 +158,7 @@ const LogCard: React.FC<{
       ? entry.meta.targetClientId === clientId
       : isDm;
     return (
-      <div className="rounded-xl border border-amber-500/60 bg-amber-950/40 p-3 shadow-md">
+      <div className="animate-log-slide rounded-xl border border-amber-500/60 bg-amber-950/40 p-3 shadow-md">
         <div className="mb-1 flex items-center justify-between text-xs font-bold text-amber-300">
           <span className="flex items-center gap-1.5">
             <AlertTriangle className="h-4 w-4 text-amber-400" />
@@ -185,7 +185,7 @@ const LogCard: React.FC<{
 
   if (entry.kind === 'chat') {
     return (
-      <div className="rounded-xl border border-obsidian-700/70 bg-obsidian-850/90 px-3 py-2">
+      <div className="animate-log-slide rounded-xl border border-obsidian-700/70 bg-obsidian-850/90 px-3 py-2">
         <div className="mb-0.5 flex items-center justify-between text-xs">
           <span className="flex items-center gap-1 font-semibold text-slate-200">
             {entry.senderRole === 'DM' && <Crown className="h-3 w-3 text-gold-400" />}
@@ -220,7 +220,11 @@ const LogCard: React.FC<{
   }
 
   return (
-    <div className={`rounded-xl border p-3 transition ${containerClass}`}>
+    <div
+      className={`animate-log-slide rounded-xl border p-3 transition ${containerClass} ${
+        isCrit ? 'animate-crit-glow' : ''
+      }`}
+    >
       <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-1.5 min-w-0">
           {isSecret ? (
