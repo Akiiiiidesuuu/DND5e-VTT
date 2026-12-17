@@ -1,12 +1,19 @@
 import React, { useState } from 'react';
-import { EyeOff, Send } from 'lucide-react';
+import { EyeOff, ScrollText, Send } from 'lucide-react';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 
 const QUICK_DICE = [4, 6, 8, 10, 12, 20, 100] as const;
 
 export const DiceComposer: React.FC = () => {
-  const { role, defaultAdvantage, setDefaultAdvantage, rollDice } = useVttStore();
+  const {
+    role,
+    defaultAdvantage,
+    setDefaultAdvantage,
+    rollDice,
+    publishedHandouts,
+    setHandoutHistoryOpen,
+  } = useVttStore();
   const [input, setInput] = useState('');
   const [modifier, setModifier] = useState(0);
   const [secretMode, setSecretMode] = useState(false);
@@ -123,14 +130,27 @@ export const DiceComposer: React.FC = () => {
         ))}
       </div>
 
-      {/* Slash Command / Chat Input */}
+      {/* Slash Command / Chat Input + Handout Bag */}
       <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setHandoutHistoryOpen(true)}
+          title="查看本局已获得的线索卡片（线索袋）"
+          className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition ${
+            publishedHandouts.length > 0
+              ? 'border-gold-500/50 bg-gold-500/15 text-gold-200 hover:bg-gold-500/25'
+              : 'border-obsidian-700 bg-obsidian-850 text-slate-300 hover:border-gold-500/40 hover:text-gold-300'
+          }`}
+        >
+          <ScrollText className="h-3.5 w-3.5 text-gold-400" />
+          <span>线索 {publishedHandouts.length}</span>
+        </button>
         <input
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder={role === 'DM' ? '/r 2d6+3 挥砍 或 /gm 1d20 暗骰' : '/r 2d6+3 挥砍伤害 或聊天...'}
-          className="flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-gold-500 focus:outline-none"
+          className="min-w-0 flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-gold-500 focus:outline-none"
         />
         <button
           type="submit"

@@ -2,6 +2,7 @@ import type { Server, Socket } from 'socket.io';
 import {
   calcTokenMoveCostFt,
   createDefaultTurnEconomy,
+  evaluateTokenPathOccupancy5e,
   findCombatantForToken,
   findOpportunityAttackThreateners,
   type BattleMapState,
@@ -99,11 +100,13 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       }
       if (token.isHidden) return;
 
+      const movedCmbForOcc = findCombatantForToken(token, room.combat.combatants);
       const combatActive =
         room.combat.combatants.length > 0 && room.combat.activeTurnIndex >= 0;
+
       if (combatActive) {
         const active = room.combat.combatants[room.combat.activeTurnIndex];
-        const movedCmb = findCombatantForToken(token, room.combat.combatants);
+        const movedCmb = movedCmbForOcc;
         const isMyTurn =
           Boolean(active) &&
           (active.ownerClientId === session.clientId || (movedCmb && movedCmb.id === active.id));
@@ -143,10 +146,39 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
           return;
         }
 
-        if (moveEval.costFt > 0) {
+        const occupancy = evaluateTokenPathOccupancy5e({
+          moverToken: token,
+          moverCombatant: movedCmbForOcc,
+          fromX: prevX,
+          fromY: prevY,
+          toX: targetX,
+          toY: targetY,
+          battleMap: room.battleMap,
+          combatants: room.combat.combatants,
+        });
+        if (!occupancy.ok) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', { message: `🚫 ${occupancy.reason}` });
+          return;
+        }
+
+        const totalMoveCostFt = moveEval.costFt + occupancy.extraDifficultFt;
+        if (totalMoveCostFt > active.turnEconomy.movementRemaining) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', {
+            message: `移动消耗 ${totalMoveCostFt} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}${
+              occupancy.extraDifficultFt > 0
+                ? `（穿越友军格困难地形 +${occupancy.extraDifficultFt} 尺）`
+                : ''
+            }，超出剩余移动力（${active.turnEconomy.movementRemaining} 尺）`,
+          });
+          return;
+        }
+
+        if (totalMoveCostFt > 0) {
           active.turnEconomy.movementRemaining = Math.max(
             0,
-            active.turnEconomy.movementRemaining - moveEval.costFt
+            active.turnEconomy.movementRemaining - totalMoveCostFt
           );
           broadcastCombat(io, room);
 
@@ -181,6 +213,23 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
               content: `⚔️【${active.name}】未撤离便离开了 ${names} 的近战触及范围，对方可消耗本轮反应发动借机攻击！`,
             });
           }
+        }
+      } else {
+        // Out of combat: still enforce token space occupancy so tokens cannot stack on top of each other!
+        const oocOcc = evaluateTokenPathOccupancy5e({
+          moverToken: token,
+          moverCombatant: movedCmbForOcc,
+          fromX: prevX,
+          fromY: prevY,
+          toX: targetX,
+          toY: targetY,
+          battleMap: room.battleMap,
+          combatants: room.combat.combatants,
+        });
+        if (!oocOcc.ok) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', { message: `🚫 ${oocOcc.reason}` });
+          return;
         }
       }
     } else if (!payload.dmFreeMode) {
@@ -234,10 +283,37 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
               });
               return;
             }
-            if (moveEval.costFt > 0) {
+            const dmOcc = evaluateTokenPathOccupancy5e({
+              moverToken: token,
+              moverCombatant: movedCmb,
+              fromX: prevX,
+              fromY: prevY,
+              toX: targetX,
+              toY: targetY,
+              battleMap: room.battleMap,
+              combatants: room.combat.combatants,
+            });
+            if (!dmOcc.ok) {
+              socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+              socket.emit('error:toast', {
+                message: `🚫 ${dmOcc.reason}（按住 Ctrl 或切至「自由场控」可强制叠放）`,
+              });
+              return;
+            }
+            const dmTotalCost = moveEval.costFt + dmOcc.extraDifficultFt;
+            if (dmTotalCost > active.turnEconomy.movementRemaining) {
+              socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+              socket.emit('error:toast', {
+                message: `移动消耗 ${dmTotalCost} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}${
+                  dmOcc.extraDifficultFt > 0 ? `（穿越友军格 +${dmOcc.extraDifficultFt} 尺）` : ''
+                }，超出【${active.name}】剩余移动力（${active.turnEconomy.movementRemaining} 尺）（按住 Ctrl 可自由调整）`,
+              });
+              return;
+            }
+            if (dmTotalCost > 0) {
               active.turnEconomy.movementRemaining = Math.max(
                 0,
-                active.turnEconomy.movementRemaining - moveEval.costFt
+                active.turnEconomy.movementRemaining - dmTotalCost
               );
               broadcastCombat(io, room);
             }

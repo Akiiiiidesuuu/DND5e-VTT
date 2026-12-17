@@ -27,6 +27,7 @@ import {
   doubleDamageDiceExpression,
   evaluateActionRange5e,
   evaluateOpportunityAttack5e,
+  extractSingleWeaponDie5e,
   formatSigned,
   getBarbarianRageDamageBonus,
   getChampionCritThreshold5e,
@@ -34,10 +35,12 @@ import {
   getCharacterSkillBonus5e,
   getExhaustionEffects5e,
   getMonkUnarmedDamageExpr,
+  getRacialPassives5e,
   hasPackTacticsAdvantage5e,
   hasReliableTalent5e,
   inferAttackRangeFt,
   inferMultiattackCount,
+  isCharacterProficientWithWeapon5e,
   isCombatantDead,
   isCombatantIncapacitated,
   parseRangeStringFt,
@@ -100,6 +103,12 @@ export const CombatTurnDock: React.FC = () => {
     setAoePlacement,
     oaWindow,
     setOaWindow,
+    reactionWindow,
+    setReactionWindow,
+    absorbElementsCharge,
+    setAbsorbElementsCharge,
+    deathSaveRolledThisTurn,
+    setDeathSaveRolledThisTurn,
     bardicInspirationDie,
     bardicInspirationArmed,
     setBardicInspirationArmed,
@@ -2088,15 +2097,26 @@ export const CombatTurnDock: React.FC = () => {
     const abMod =
       atk.ability === 'spell' ? spellMod : calcAbilityMod(character.abilities[atk.ability]);
     const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+    const weaponProf = isWeapon
+      ? atk.proficient && isCharacterProficientWithWeapon5e(character, atk.name).proficient
+      : atk.proficient;
     const sacredBonus =
       isWeapon && activeCombatBuffs.sacredWeaponActive
         ? Math.max(1, calcAbilityMod(character.abilities.cha))
         : 0;
-    return abMod + (atk.proficient ? pb : 0) + (atk.extraAtkBonus || 0) + sacredBonus;
+    return abMod + (weaponProf ? pb : 0) + (atk.extraAtkBonus || 0) + sacredBonus;
   };
 
   const getAttackDamage = (atk: CharacterAttack, isCrit: boolean): string => {
-    const base = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    let base = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    // 5e Half-Orc Savage Attacks: melee weapon crit adds +1 extra weapon damage die!
+    if (isCrit && atk.attackType === 'melee' && getRacialPassives5e(character.race).savageAttacks) {
+      const extraDie = extractSingleWeaponDie5e(atk.damageExpr);
+      if (extraDie) base = `${base}+${extraDie}`;
+    }
+    if (atk.attackType === 'melee' && absorbElementsCharge) {
+      base = `${base}+${absorbElementsCharge.extraDice}`;
+    }
     let totalMod = 0;
     if (atk.addAbilityToDamage) {
       totalMod +=
@@ -3019,6 +3039,15 @@ export const CombatTurnDock: React.FC = () => {
   };
 
   const handleDockDeathSave = async () => {
+    if (combat.activeTurnIndex >= 0 && !isMyPcTurn) {
+      pushToast('⏳ 死亡豁免仅能在你的回合开始时投掷！', 'warn');
+      return;
+    }
+    if (combat.activeTurnIndex >= 0 && deathSaveRolledThisTurn) {
+      pushToast('本回合已投掷过死亡豁免，请点击「结束回合」', 'warn');
+      return;
+    }
+    setDeathSaveRolledThisTurn(true);
     const entry = await rollDice({
       expression: '1d20',
       label: '死亡豁免检定 (0 HP)',
@@ -3029,13 +3058,21 @@ export const CombatTurnDock: React.FC = () => {
     if (!entry?.roll) return;
     const raw = entry.roll.total;
     if (raw === 20) {
-      updateCharacter((prev) => ({
-        ...prev,
-        hp: { ...prev.hp, current: 1 },
-        conditions: (prev.conditions || []).filter((c) => c !== '昏迷'),
-        deathSaves: { successes: 0, failures: 0, stable: false },
-      }));
-      pushToast('🌟 NAT 20 奇迹生还！恢复 1 点 HP 并恢复意识！', 'gold');
+      updateCharacter((prev) => {
+        const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
+        if (!nextConds.includes('倒地')) nextConds.push('倒地');
+        return {
+          ...prev,
+          hp: { ...prev.hp, current: 1 },
+          conditions: nextConds,
+          deathSaves: { successes: 0, failures: 0, stable: false },
+        };
+      });
+      socket.emit('combat:death-save-wake', {
+        combatantId: myPcCombatant?.id,
+        reason: '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒',
+      });
+      pushToast('🌟 NAT 20 奇迹生还！恢复 1 HP 并苏醒（可消耗半速起身并正常行动）！', 'gold');
     } else if (raw === 1) {
       updateCharacter((prev) => ({
         ...prev,
@@ -3046,14 +3083,35 @@ export const CombatTurnDock: React.FC = () => {
       }));
       pushToast('💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
     } else if (raw >= 10) {
-      updateCharacter((prev) => {
-        const nextSucc = Math.min(3, prev.deathSaves.successes + 1);
-        return {
+      const nextSucc = Math.min(3, character.deathSaves.successes + 1);
+      if (nextSucc >= 3 && houseRules.deathSaveThreeSuccessHeal) {
+        updateCharacter((prev) => {
+          const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
+          if (!nextConds.includes('倒地')) nextConds.push('倒地');
+          return {
+            ...prev,
+            hp: { ...prev.hp, current: 1 },
+            conditions: nextConds,
+            deathSaves: { successes: 0, failures: 0, stable: false },
+          };
+        });
+        socket.emit('combat:death-save-wake', {
+          combatantId: myPcCombatant?.id,
+          reason: '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
+        });
+        pushToast('✨ 累计 3 次成功（房规生效）！恢复 1 HP 并苏醒（可消耗半速起身）！', 'gold');
+      } else {
+        updateCharacter((prev) => ({
           ...prev,
           deathSaves: { ...prev.deathSaves, successes: nextSucc, stable: nextSucc >= 3 },
-        };
-      });
-      pushToast(`✅ 死亡豁免成功 (${raw} ≥ 10)！`, 'gold');
+        }));
+        pushToast(
+          nextSucc >= 3
+            ? '🩹 累计 3 次成功，伤势已稳定（5e 标准规则保持 0 HP 昏迷，等待治疗或休整苏醒）！'
+            : `✅ 死亡豁免成功 (${raw} ≥ 10 · ${nextSucc}/3)！`,
+          'gold'
+        );
+      }
     } else {
       updateCharacter((prev) => ({
         ...prev,
@@ -3064,6 +3122,91 @@ export const CombatTurnDock: React.FC = () => {
       }));
       pushToast(`❌ 死亡豁免失败 (${raw} < 10)`, 'error');
     }
+  };
+
+  // Automated 5e Reaction Spell Banner Trigger (Shield / Absorb Elements / Hellish Rebuke / Counterspell)
+  const handleTriggerReactionSpell = (
+    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell',
+    spell: CharacterSpell
+  ) => {
+    if (!reactionWindow) return;
+    if (!canAffordMyAction('reaction')) {
+      pushToast('🚫 本轮反应已耗尽！', 'error');
+      return;
+    }
+    const availLevels = getAvailableCastLevels(spell);
+    if (availLevels.length === 0) {
+      pushToast(`🚫 施放【${spell.name}】所需的法术位已耗尽！`, 'error');
+      return;
+    }
+    const castLvl = availLevels[0];
+    // Spend slot locally
+    const regularSlot = character.spellSlots[castLvl];
+    if (regularSlot && regularSlot.used < regularSlot.max) {
+      updateCharacter((prev) => ({
+        ...prev,
+        ...(kind === 'shield' ? { tempAcBonus: Math.max(prev.tempAcBonus || 0, 5) } : {}),
+        spellSlots: {
+          ...prev.spellSlots,
+          [castLvl]: { ...prev.spellSlots[castLvl], used: prev.spellSlots[castLvl].used + 1 },
+        },
+      }));
+    } else {
+      updateCharacter((prev) => ({
+        ...prev,
+        ...(kind === 'shield' ? { tempAcBonus: Math.max(prev.tempAcBonus || 0, 5) } : {}),
+        pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
+      }));
+    }
+
+    if (kind === 'absorb_elements') {
+      setAbsorbElementsCharge({
+        damageType: reactionWindow.damageType || '元素',
+        extraDice: `${castLvl}d6`,
+      });
+    }
+
+    socket.emit(
+      'combat:resolve-reaction-spell',
+      {
+        spellKind: kind,
+        casterCombatantId: myPcCombatant?.id,
+        casterName: character.name,
+        castLevel: castLvl,
+        spellSaveDc,
+        spellAbilityMod: spellMod,
+        attackerCombatantId: reactionWindow.attackerCombatantId,
+        attackerName: reactionWindow.attackerName,
+        attackRollTotal: reactionWindow.attackRollTotal,
+        targetAcBefore: reactionWindow.targetAcBefore,
+        damageAmount: reactionWindow.damageAmount,
+        damageType: reactionWindow.damageType,
+        enemySpellLevel: reactionWindow.spellLevel,
+      },
+      (res: { ok: boolean; deflected?: boolean; countered?: boolean; refundedHp?: number }) => {
+        if (res?.ok) {
+          if (kind === 'shield') {
+            pushToast(
+              res.deflected ? '🛡️ 护盾术 (+5 AC) 成功弹开了这次攻击！' : '🛡️ 已施放护盾术 (+5 AC)！',
+              'gold'
+            );
+          } else if (kind === 'absorb_elements') {
+            pushToast(
+              `🌊 吸收元素生效：退回 +${res.refundedHp || 0} HP，下回合首次近战 +${castLvl}d6！`,
+              'gold'
+            );
+          } else if (kind === 'hellish_rebuke') {
+            pushToast('🔥 炼狱叱喝火焰反击已发出！', 'gold');
+          } else if (kind === 'counterspell') {
+            pushToast(
+              res.countered ? '🚫 法术反制成功，彻底打断敌方法术！' : '❌ 法术反制检定未通过',
+              res.countered ? 'gold' : 'info'
+            );
+          }
+        }
+      }
+    );
+    setReactionWindow(null);
   };
 
   const handleUseClassResource = async (res: ClassResource) => {
@@ -3365,6 +3508,75 @@ export const CombatTurnDock: React.FC = () => {
         </div>
       )}
 
+      {/* Live Server-Triggered Reaction Spell Window Banner (Shield / Absorb Elements / Hellish Rebuke / Counterspell) */}
+      {role === 'PL' &&
+        reactionWindow &&
+        canAffordMyAction('reaction') &&
+        !incapState.incapacitated &&
+        !activeConditions.includes('狂暴') && (() => {
+          const known = character.knownSpells || [];
+          const matches: Array<{ kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell'; spell: CharacterSpell }> = [];
+          for (const kind of reactionWindow.eligibleSpells) {
+            const sp = known.find((s) =>
+              kind === 'shield'
+                ? s.id === 'sp-shield' || s.name.includes('护盾术')
+                : kind === 'absorb_elements'
+                  ? s.id === 'sp-absorb-elements' || s.name.includes('吸收元素')
+                  : kind === 'hellish_rebuke'
+                    ? s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝')
+                    : s.id === 'sp-counterspell' || s.name.includes('法术反制')
+            );
+            if (sp && canAffordSpellSlot(sp)) {
+              matches.push({ kind, spell: sp });
+            }
+          }
+          if (matches.length === 0) return null;
+          const desc =
+            reactionWindow.triggerKind === 'attack_hit'
+              ? `【${reactionWindow.attackerName}】攻击命中了你（命中 ${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
+              : reactionWindow.triggerKind === 'enemy_spell'
+                ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
+                : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/55 bg-sky-950/75 px-4 py-2">
+              <div className="flex items-center gap-2 text-sky-100">
+                <Sparkles className="h-4 w-4 text-gold-300 animate-pulse" />
+                <span className="font-bold">⚡ 反应法术触发！{desc}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {matches.map(({ kind, spell }) => {
+                  const willDeflect =
+                    kind === 'shield' &&
+                    reactionWindow.attackRollTotal !== undefined &&
+                    reactionWindow.targetAcBefore !== undefined &&
+                    reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 5;
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => handleTriggerReactionSpell(kind, spell)}
+                      className="rounded-lg bg-gradient-to-r from-sky-400 to-gold-400 px-3 py-1 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+                    >
+                      ✨ 施放{spell.name} [反应]
+                      {willDeflect ? ' · 可挡下本次命中！' : ''}
+                      {kind === 'absorb_elements' && reactionWindow.damageAmount
+                        ? ` · 退血+${Math.floor(reactionWindow.damageAmount / 2)}`
+                        : ''}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setReactionWindow(null)}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+                >
+                  放弃
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
       {/* 5e Rule: Incapacitated (Paralyzed / Unconscious / Stunned while HP > 0) locks Actions, Bonus & Reactions! */}
       {role === 'PL' && !collapsed && character.hp.current > 0 && incapState.incapacitated && (
         <div className="flex flex-wrap items-center justify-between gap-2 bg-crimson-950/50 px-4 py-2.5">
@@ -3387,7 +3599,9 @@ export const CombatTurnDock: React.FC = () => {
                 💀 生命值归 0 · 陷入昏迷与濒死（无法攻击或施法）
               </div>
               <div className="text-[11px] text-slate-300">
-                每回合开始投掷死亡豁免（≥10 成功，&lt;10 失败，出 20 立即回 1 HP 苏醒，出 1 记 2 次失败；0 HP 再次受伤害自动记失败）
+                {character.deathSaves.stable
+                  ? '伤势已稳定（5e 标准规则保持 0 HP 昏迷，等待队友治疗或休整恢复；DM 可在⚙️设置开启「3次成功回1HP」房规）'
+                  : '己方回合开始投掷死亡豁免（≥10 成功，出 20 立即回 1 HP 苏醒并可半速起身，出 1 记 2 次失败）'}
               </div>
             </div>
             <div className="flex items-center gap-3 rounded-xl border border-obsidian-700 bg-obsidian-950 px-3 py-1.5 font-mono text-xs">
@@ -3406,12 +3620,20 @@ export const CombatTurnDock: React.FC = () => {
           </div>
           <button
             type="button"
-            disabled={character.deathSaves.stable || character.deathSaves.failures >= 3}
+            disabled={
+              character.deathSaves.stable ||
+              character.deathSaves.failures >= 3 ||
+              (combat.activeTurnIndex >= 0 && (!isMyPcTurn || deathSaveRolledThisTurn))
+            }
             onClick={handleDockDeathSave}
             className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-600 to-crimson-500 px-4 py-2 font-extrabold text-white shadow hover:brightness-110 disabled:opacity-40"
           >
             <Dices className="h-4 w-4" />
-            投掷死亡豁免 (1d20)
+            {combat.activeTurnIndex >= 0 && !isMyPcTurn
+              ? '等待己方回合'
+              : deathSaveRolledThisTurn
+                ? '本回合已投掷'
+                : '投掷死亡豁免 (1d20)'}
           </button>
         </div>
       )}
@@ -3592,7 +3814,17 @@ export const CombatTurnDock: React.FC = () => {
                     >
                       <div>
                         <div className="flex items-center justify-between gap-1">
-                          <span className="font-bold text-slate-100">{atk.name}</span>
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="truncate font-bold text-slate-100">{atk.name}</span>
+                            {isWeapon && !isCharacterProficientWithWeapon5e(character, atk.name).proficient && (
+                              <span
+                                title={isCharacterProficientWithWeapon5e(character, atk.name).reason}
+                                className="shrink-0 rounded bg-crimson-900/70 px-1 py-0.5 text-[9px] font-bold text-rose-300"
+                              >
+                                未熟练
+                              </span>
+                            )}
+                          </div>
                           <span className={`rounded border px-1 py-0.5 text-[9px] font-bold ${badge.cls}`}>
                             {badge.label}
                           </span>

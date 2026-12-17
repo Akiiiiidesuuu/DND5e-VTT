@@ -150,6 +150,15 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         }
         c.healthTier = computeHealthTier(summary.hp, summary.maxHp);
 
+        // 5e Waking Up Rule: if PC wakes up from 0 HP during their own active turn, restore turn movement so they can stand up from Prone & act!
+        const activeCmb =
+          room.combat.activeTurnIndex >= 0
+            ? room.combat.combatants[room.combat.activeTurnIndex]
+            : undefined;
+        if (oldHp === 0 && summary.hp > 0 && activeCmb?.id === c.id && c.turnEconomy && c.turnEconomy.movementRemaining === 0) {
+          c.turnEconomy.movementRemaining = c.turnEconomy.maxMovement;
+        }
+
         const condSet = new Set<ConditionTag>(
           Array.isArray(summary.conditions)
             ? (summary.conditions as ConditionTag[])
@@ -172,13 +181,16 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         ) {
           const damage = oldHp - summary.hp;
           const dc = computeConcentrationDc(damage);
-          io.to(allChannel(room.roomCode)).emit('concentration:prompt', {
-            targetClientId: session.clientId,
-            combatantId: c.id,
-            characterName: c.name,
-            damage,
-            dc,
-          });
+          // Item 9 Fix: ONLY prompt the owning PL client, NOT the DM!
+          if (member.socketId) {
+            io.to(member.socketId).emit('concentration:prompt', {
+              targetClientId: session.clientId,
+              combatantId: c.id,
+              characterName: c.name,
+              damage,
+              dc,
+            });
+          }
           appendLog(io, room, {
             id: `conc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             timestamp: Date.now(),
@@ -241,6 +253,16 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       if (payload.patch.potionBonusAction !== undefined) {
         summaryParts.push(
           `喝药动作经济：${room.houseRules.potionBonusAction ? '附赠动作 (BG3/2024)' : '标准动作 (2014 PHB)'}`
+        );
+      }
+      if (payload.patch.deathSaveThreeSuccessHeal !== undefined) {
+        summaryParts.push(
+          `死亡豁免 3 次成功：${room.houseRules.deathSaveThreeSuccessHeal ? '房规·立即回 1 HP 苏醒' : '标准 5e·伤势稳定(0 HP)'}`
+        );
+      }
+      if (payload.patch.allowAllPlDiy !== undefined) {
+        summaryParts.push(
+          `全体 PL 自由 DIY 数值：${room.houseRules.allowAllPlDiy ? '已开放' : '仅规则内操作'}`
         );
       }
       if (summaryParts.length > 0) {

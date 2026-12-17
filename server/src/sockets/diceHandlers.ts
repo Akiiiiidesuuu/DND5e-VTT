@@ -1,6 +1,7 @@
 import type { Server, Socket } from 'socket.io';
 import {
   buildAttackFlavorNarrative,
+  getRacialPassives5e,
   INCAPACITATING_CONDITIONS,
   parseSlashRollCommand,
   rollDiceExpression,
@@ -8,6 +9,7 @@ import {
   type AdvantageMode,
   type ConditionTag,
   type LogEntry,
+  type ReactionSpellWindow,
 } from '@dnd-vtt/shared';
 import { appendLog, broadcastCombat, getAuthorizedRoom, requireDm } from './helpers.js';
 import {
@@ -50,6 +52,25 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         const isSecret = Boolean(payload.isSecret && session.role === 'DM');
 
         const meta = payload.meta ? { ...payload.meta } : undefined;
+        let halflingLuckyNote: string | null = null;
+
+        // 5e Racial Passive: Halfling Lucky — automatically reroll Natural 1 on ANY d20 roll!
+        if (session.role === 'PL') {
+          const memberSummary = room.members[session.clientId]?.characterSummary;
+          if (getRacialPassives5e(memberSummary?.race).luckyReroll1) {
+            const d20Term = result.terms.find((t) => t.sides === 20 && t.kept.length === 1);
+            if (d20Term && d20Term.kept[0] === 1) {
+              const reroll = Math.floor(Math.random() * 20) + 1;
+              d20Term.dropped.push(1);
+              d20Term.rolls.push(reroll);
+              d20Term.kept[0] = reroll;
+              result.total += reroll - 1;
+              result.isCritFail = reroll === 1;
+              result.isCritSuccess = reroll === 20;
+              halflingLuckyNote = `🍀【${payload.senderOverride || session.nickname}】触发半身人【幸运】被动：d20 掷出自然 1 自动重骰 → ${reroll}！`;
+            }
+          }
+        }
 
         // Champion Fighter Improved/Superior Critical (19-20 or 18-20)
         if (meta?.isAttack && meta.critThreshold && meta.critThreshold < 20) {
@@ -131,6 +152,52 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         };
 
         appendLog(io, room, entry);
+
+        if (halflingLuckyNote) {
+          appendLog(io, room, {
+            id: `lucky-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: isSecret ? 'dm' : 'public',
+            senderName: '种族被动',
+            senderRole: session.role,
+            content: halflingLuckyNote,
+          });
+        }
+
+        // 5e Reaction Spell Window: Enemy attack HIT a living PC -> offer Shield (+5 AC) to deflect!
+        if (
+          !isSecret &&
+          meta?.isAttack &&
+          meta.attackHit &&
+          targetCombatant &&
+          targetCombatant.type === 'pc' &&
+          targetCombatant.ownerClientId &&
+          (targetCombatant.hp ?? 0) > 0 &&
+          !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
+          (targetCombatant.turnEconomy?.reactions ?? 1) > 0 &&
+          !result.isCritSuccess
+        ) {
+          const pcMember = room.members[targetCombatant.ownerClientId];
+          if (pcMember?.socketId) {
+            const attackerCmb = room.combat.combatants.find(
+              (c) => c.name === entry.senderName
+            );
+            const rWin: ReactionSpellWindow = {
+              id: `rx-hit-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              triggerKind: 'attack_hit',
+              targetClientId: targetCombatant.ownerClientId,
+              targetCombatantId: targetCombatant.id,
+              attackerCombatantId: attackerCmb?.id,
+              attackerName: entry.senderName,
+              attackRollTotal: result.total,
+              targetAcBefore: getEffectiveAc(targetCombatant),
+              eligibleSpells: ['shield'],
+              createdAt: Date.now(),
+            };
+            io.to(pcMember.socketId).emit('combat:reaction-window', { window: rWin });
+          }
+        }
 
         // Vivid attack flavor narrative for Critical Hits, Critical Misses & Normal Misses
         if (

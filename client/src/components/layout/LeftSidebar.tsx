@@ -1,21 +1,17 @@
-import React, { useRef } from 'react';
+import React from 'react';
 import {
   Check,
   Copy,
   Crosshair,
   Crown,
-  Download,
   Link2,
   LogOut,
-  ScrollText,
+  Settings,
   Shield,
-  Upload,
   Users,
 } from 'lucide-react';
-import type { RoomSnapshotExport } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
-import { downloadJsonFile } from '../../utils/imageCompress';
 import { InitiativeTracker } from '../combat/InitiativeTracker';
 
 export const LeftSidebar: React.FC = () => {
@@ -26,13 +22,11 @@ export const LeftSidebar: React.FC = () => {
     combat,
     selectedTargetIds,
     toggleSelectedTarget,
-    publishedHandouts,
-    setHandoutHistoryOpen,
+    setRoomSettingsOpen,
     leaveRoom,
     pushToast,
   } = useVttStore();
   const [copiedKey, setCopiedKey] = React.useState<'code' | 'url' | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const copyText = async (text: string, key: 'code' | 'url') => {
     try {
@@ -59,43 +53,6 @@ export const LeftSidebar: React.FC = () => {
   };
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode || ''}`;
-
-  const handleExportRoom = () => {
-    getSocket().emit(
-      'room:export-snapshot',
-      (res: { ok: boolean; snapshot?: RoomSnapshotExport; error?: string }) => {
-        if (res?.ok && res.snapshot) {
-          downloadJsonFile(res.snapshot, `dnd5e-room-${roomCode}-${Date.now()}.json`);
-          pushToast('整房状态（地图/先攻/日志/模组）已导出为 JSON', 'gold');
-        } else {
-          pushToast(res?.error || '导出失败', 'error');
-        }
-      }
-    );
-  };
-
-  const handleImportRoom = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const snapshot = JSON.parse(text) as Partial<RoomSnapshotExport>;
-      getSocket().emit(
-        'room:import-snapshot',
-        { snapshot },
-        (res: { ok: boolean; error?: string }) => {
-          if (res?.ok) {
-            pushToast('整房状态存档导入成功！', 'gold');
-          } else {
-            pushToast(res?.error || '导入失败', 'error');
-          }
-        }
-      );
-    } catch {
-      pushToast('JSON 文件格式解析失败', 'error');
-    }
-  };
 
   return (
     <div className="flex h-full flex-col bg-obsidian-900/95">
@@ -129,6 +86,14 @@ export const LeftSidebar: React.FC = () => {
             </button>
             <button
               type="button"
+              onClick={() => setRoomSettingsOpen(true)}
+              title="房间设置（5e 房规、PL 权限与存/读档）"
+              className="rounded-lg border border-obsidian-700 bg-obsidian-850 p-1.5 text-slate-300 hover:border-gold-500/50 hover:text-gold-300"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
               onClick={leaveRoom}
               title="退出房间"
               className="rounded-lg border border-obsidian-700 bg-obsidian-850 p-1.5 text-slate-400 hover:text-rose-400"
@@ -136,48 +101,6 @@ export const LeftSidebar: React.FC = () => {
               <LogOut className="h-3.5 w-3.5" />
             </button>
           </div>
-        </div>
-
-        {/* Handouts & DM Room Snapshot Save/Load */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setHandoutHistoryOpen(true)}
-            className="inline-flex items-center gap-1 rounded-md border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:border-gold-500/40 hover:text-gold-300"
-          >
-            <ScrollText className="h-3 w-3 text-gold-400" />
-            线索袋 ({publishedHandouts.length})
-          </button>
-
-          {role === 'DM' && (
-            <>
-              <button
-                type="button"
-                onClick={handleExportRoom}
-                title="导出当前整房状态 JSON"
-                className="inline-flex items-center gap-1 rounded-md border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:border-gold-500/40 hover:text-gold-300"
-              >
-                <Upload className="h-3 w-3" />
-                存房
-              </button>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                title="导入整房状态 JSON"
-                className="inline-flex items-center gap-1 rounded-md border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:border-gold-500/40 hover:text-gold-300"
-              >
-                <Download className="h-3 w-3" />
-                读房
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={handleImportRoom}
-                className="hidden"
-              />
-            </>
-          )}
         </div>
       </div>
 

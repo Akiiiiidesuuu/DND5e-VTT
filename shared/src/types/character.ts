@@ -257,6 +257,8 @@ export interface CharacterSheet {
   conditions: string[];
   /** 5e Exhaustion level 0..6 */
   exhaustion?: number;
+  /** Half-Orc Relentless Endurance (1/long rest): true if already triggered since last long rest */
+  relentlessEnduranceUsed?: boolean;
   /** Structured equipment & battle consumables backpack */
   inventory?: InventoryItem[];
   proficienciesText: string;

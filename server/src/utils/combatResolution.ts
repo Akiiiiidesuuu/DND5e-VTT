@@ -9,6 +9,8 @@ import {
   computeCoverBonus5e,
   computeHealthTier,
   findTokenForCombatant,
+  getExhaustionEffects5e,
+  getRacialPassives5e,
   HEALTH_TIER_META,
   INCAPACITATING_CONDITIONS,
   resolveMonsterStatBlock,
@@ -18,6 +20,8 @@ import {
   type CheckRequestPayload,
   type Combatant,
   type ConditionTag,
+  type ReactionSpellKind,
+  type ReactionSpellWindow,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
 import { allChannel, appendLog, broadcastCombat, dmChannel } from '../sockets/helpers.js';
@@ -319,6 +323,7 @@ export function applyHpDeltaToCombatant(
   let maxHpReducedNote = '';
 
   let massiveDamageKill = false;
+  let relentlessEnduranceTriggered = false;
   const prevTier = target.healthTier;
 
   if (effectiveDelta < 0) {
@@ -348,6 +353,21 @@ export function applyHpDeltaToCombatant(
       massiveDamageKill = true;
     }
     nextHp = Math.max(0, oldHp - remaining);
+
+    // 5e Racial Passive: Half-Orc Relentless Endurance (1/long rest: drop to 1 HP instead of 0 HP, if not massive damage!)
+    if (target.type === 'pc' && oldHp > 0 && nextHp === 0 && !massiveDamageKill && target.ownerClientId) {
+      const pcMember = room.members[target.ownerClientId];
+      const pcSummary = pcMember?.characterSummary;
+      if (
+        pcSummary &&
+        getRacialPassives5e(pcSummary.race).relentlessEndurance &&
+        !pcSummary.relentlessEnduranceUsed
+      ) {
+        nextHp = 1;
+        pcSummary.relentlessEnduranceUsed = true;
+        relentlessEnduranceTriggered = true;
+      }
+    }
 
     if (opts?.reduceMaxHp && dmgAmt > 0) {
       nextMaxHp = Math.max(0, maxHp - dmgAmt);
@@ -384,6 +404,19 @@ export function applyHpDeltaToCombatant(
     nextHp = Math.min(maxHp, oldHp + effectiveDelta);
     if (oldHp === 0 && nextHp > 0) {
       condSet.delete('昏迷');
+      // 5e Waking Up Turn Economy: if woken on own active turn while movement was 0 due to 昏迷, restore speed!
+      const activeCmb =
+        room.combat.activeTurnIndex >= 0
+          ? room.combat.combatants[room.combat.activeTurnIndex]
+          : undefined;
+      if (activeCmb?.id === target.id && target.turnEconomy && target.turnEconomy.movementRemaining === 0) {
+        const exh = getExhaustionEffects5e(target.exhaustion);
+        target.turnEconomy.movementRemaining = exh.speedZero
+          ? 0
+          : exh.speedHalved
+            ? Math.max(5, Math.floor(target.turnEconomy.maxMovement / 2))
+            : target.turnEconomy.maxMovement;
+      }
     }
   }
 
@@ -427,6 +460,11 @@ export function applyHpDeltaToCombatant(
         if (massiveDamageKill) {
           io.to(member.socketId).emit('character:instant-death', {
             reason: `巨额伤害即死（PHB p.197）：溢出伤害达到或超过最大生命值 ${maxHp}！`,
+          });
+        }
+        if (relentlessEnduranceTriggered) {
+          io.to(member.socketId).emit('character:relentless-endurance', {
+            reason: '半兽人【坚韧不屈】触发！强撑保留 1 HP 未倒下（长休恢复）！',
           });
         }
       }
@@ -521,6 +559,57 @@ export function applyHpDeltaToCombatant(
             content: `🩸【${attacker.name}】汲取了 ${healed} 点生命力回复自身！`,
           });
         }
+      }
+    }
+
+    if (relentlessEnduranceTriggered) {
+      appendLog(io, room, {
+        id: `relentless-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '种族被动',
+        senderRole: 'DM',
+        content: `💪【${target.name}】触发半兽人【坚韧不屈】！本应倒地却咬牙强撑保留 1 HP（长休恢复）！`,
+      });
+    }
+
+    // 5e Reaction Spell Window: Living PC took damage -> offer Absorb Elements (if elemental) & Hellish Rebuke!
+    if (
+      target.type === 'pc' &&
+      target.ownerClientId &&
+      nextHp > 0 &&
+      dmgDisplay > 0 &&
+      !target.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
+      (target.turnEconomy?.reactions ?? 1) > 0
+    ) {
+      const pcMember = room.members[target.ownerClientId];
+      if (pcMember?.socketId) {
+        const isElemental = Boolean(
+          opts?.damageType && /强酸|寒冷|火焰|闪电|雷鸣/.test(opts.damageType)
+        );
+        const eligible: ReactionSpellKind[] = isElemental
+          ? ['absorb_elements', 'hellish_rebuke']
+          : ['hellish_rebuke'];
+        const activeAttacker =
+          room.combat.activeTurnIndex >= 0
+            ? room.combat.combatants[room.combat.activeTurnIndex]
+            : undefined;
+        const rxWin: ReactionSpellWindow = {
+          id: `rx-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          triggerKind: isElemental ? 'elemental_damage' : 'damage_taken',
+          targetClientId: target.ownerClientId,
+          targetCombatantId: target.id,
+          attackerCombatantId:
+            activeAttacker && activeAttacker.id !== target.id ? activeAttacker.id : undefined,
+          attackerName:
+            activeAttacker && activeAttacker.id !== target.id ? activeAttacker.name : '敌方攻击者',
+          damageAmount: dmgDisplay,
+          damageType: opts?.damageType,
+          eligibleSpells: eligible,
+          createdAt: Date.now(),
+        };
+        io.to(pcMember.socketId).emit('combat:reaction-window', { window: rxWin });
       }
     }
 
@@ -635,13 +724,22 @@ export function applyHpDeltaToCombatant(
     } else if (nextHp > 0) {
       const dmg = Math.abs(effectiveDelta);
       const dc = computeConcentrationDc(dmg);
-      io.to(allChannel(room.roomCode)).emit('concentration:prompt', {
+      // Item 9 Fix: ONLY send concentration prompt to the owning PL socket (or DM if a monster is concentrating!)
+      const promptPayload = {
         targetClientId: target.ownerClientId,
         combatantId: target.id,
         characterName: target.name,
         damage: dmg,
         dc,
-      });
+      };
+      if (target.type === 'pc' && target.ownerClientId) {
+        const ownerSocketId = room.members[target.ownerClientId]?.socketId;
+        if (ownerSocketId) {
+          io.to(ownerSocketId).emit('concentration:prompt', promptPayload);
+        }
+      } else {
+        io.to(dmChannel(room.roomCode)).emit('concentration:prompt', promptPayload);
+      }
       appendLog(io, room, {
         id: `conc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         timestamp: Date.now(),

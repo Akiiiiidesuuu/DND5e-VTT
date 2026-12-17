@@ -167,7 +167,7 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
       visibility: 'public',
       senderName: '地下城主',
       senderRole: 'DM',
-      title: payload.title || '剧情朗读',
+      title: payload.title?.trim() || '地下城主旁白',
       content: payload.content.trim(),
     });
   });

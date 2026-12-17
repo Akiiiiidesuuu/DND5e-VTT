@@ -29,6 +29,7 @@ import {
   CONDITION_TAGS,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  extractSingleWeaponDie5e,
   formatSigned,
   getBarbarianRageDamageBonus,
   getChampionCritThreshold5e,
@@ -37,11 +38,13 @@ import {
   getCharacterSkillBonus5e,
   getExhaustionEffects5e,
   getPaladinAuraBonus5e,
+  getRacialPassives5e,
   hasEvasion5e,
   hasJackOfAllTrades5e,
   hasReliableTalent5e,
   INCAPACITATING_CONDITIONS,
   inferAttackRangeFt,
+  isCharacterProficientWithWeapon5e,
   isCombatantDead,
   isCombatantIncapacitated,
   resolveClassIdByName,
@@ -82,6 +85,8 @@ function profBadge(level: ProficiencyLevel): { text: string; cls: string } {
 export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const {
     character,
+    houseRules,
+    canPlFreeEdit,
     updateCharacter,
     replaceCharacter,
     rollDice,
@@ -281,12 +286,20 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     const val = entry.roll.total;
 
     if (val === 20) {
-      updateCharacter((prev) => ({
-        ...prev,
-        hp: { ...prev.hp, current: 1 },
-        deathSaves: { successes: 0, failures: 0, stable: false },
-      }));
-      pushToast('大成功 NAT 20！立即恢复 1 点生命值并恢复意识！', 'gold');
+      updateCharacter((prev) => {
+        const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
+        if (!nextConds.includes('倒地')) nextConds.push('倒地');
+        return {
+          ...prev,
+          hp: { ...prev.hp, current: 1 },
+          conditions: nextConds,
+          deathSaves: { successes: 0, failures: 0, stable: false },
+        };
+      });
+      getSocket().emit('combat:death-save-wake', {
+        reason: '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒',
+      });
+      pushToast('大成功 NAT 20！立即恢复 1 点生命值并恢复意识（可消耗半速起身）！', 'gold');
     } else if (val === 1) {
       const nextFails = Math.min(3, character.deathSaves.failures + 2);
       updateCharacter((prev) => ({
@@ -296,15 +309,34 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       pushToast(nextFails >= 3 ? '大失败！累计 3 次失败，角色阵亡...' : '大失败 NAT 1！记 2 次死亡豁免失败！', 'error');
     } else if (val >= 10) {
       const nextSucc = Math.min(3, character.deathSaves.successes + 1);
-      updateCharacter((prev) => ({
-        ...prev,
-        deathSaves: {
-          ...prev.deathSaves,
-          successes: nextSucc,
-          stable: nextSucc >= 3,
-        },
-      }));
-      if (nextSucc >= 3) pushToast('累计 3 次成功，伤势已稳定！', 'gold');
+      if (nextSucc >= 3 && houseRules.deathSaveThreeSuccessHeal) {
+        updateCharacter((prev) => {
+          const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
+          if (!nextConds.includes('倒地')) nextConds.push('倒地');
+          return {
+            ...prev,
+            hp: { ...prev.hp, current: 1 },
+            conditions: nextConds,
+            deathSaves: { successes: 0, failures: 0, stable: false },
+          };
+        });
+        getSocket().emit('combat:death-save-wake', {
+          reason: '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
+        });
+        pushToast('累计 3 次成功（房规生效）！恢复 1 HP 并恢复意识！', 'gold');
+      } else {
+        updateCharacter((prev) => ({
+          ...prev,
+          deathSaves: {
+            ...prev.deathSaves,
+            successes: nextSucc,
+            stable: nextSucc >= 3,
+          },
+        }));
+        if (nextSucc >= 3) {
+          pushToast('累计 3 次成功，伤势已稳定（5e 标准规则维持 0 HP 昏迷）！', 'gold');
+        }
+      }
     } else {
       const nextFails = Math.min(3, character.deathSaves.failures + 1);
       updateCharacter((prev) => ({
@@ -333,6 +365,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         pactSlots: { ...prev.pactSlots, used: 0 },
         resources: prev.resources.map((r) => ({ ...r, current: r.max })),
         deathSaves: { successes: 0, failures: 0, stable: false },
+        relentlessEnduranceUsed: false,
+        exhaustion: Math.max(0, (prev.exhaustion || 0) - 1),
         concentrating: false,
         conditions: (prev.conditions || []).filter((c) => c !== '专注' && c !== '力竭' && c !== '昏迷'),
       };
@@ -346,16 +380,27 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   };
 
   // Attack Hit & Crit-Double-Damage Helpers
+  const freeEditAllowed = canPlFreeEdit();
+  const racialPassives = getRacialPassives5e(character.race);
+
   const getAttackBonus = (atk: CharacterAttack): number => {
     const abilityMod =
       atk.ability === 'spell'
         ? spellMod ?? 0
         : calcAbilityMod(character.abilities[atk.ability]);
-    return abilityMod + (atk.proficient ? pb : 0) + (atk.extraAtkBonus || 0);
+    const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+    const isProf = isWeapon
+      ? atk.proficient && isCharacterProficientWithWeapon5e(character, atk.name).proficient
+      : atk.proficient;
+    return abilityMod + (isProf ? pb : 0) + (atk.extraAtkBonus || 0);
   };
 
   const getDamageFormula = (atk: CharacterAttack, isCrit: boolean): string => {
-    const baseDice = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    let baseDice = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    if (isCrit && atk.attackType === 'melee' && racialPassives.savageAttacks) {
+      const extraDie = extractSingleWeaponDie5e(atk.damageExpr);
+      if (extraDie) baseDice = `${baseDice}+${extraDie}`;
+    }
     let totalMod = 0;
     if (atk.addAbilityToDamage) {
       totalMod +=
@@ -564,12 +609,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             <div className="inline-flex items-center overflow-hidden rounded-xl border border-gold-500/40 bg-obsidian-950">
               <button
                 type="button"
+                disabled={!freeEditAllowed && !character.inspiration}
+                title={
+                  freeEditAllowed
+                    ? '点击切换激励点状态'
+                    : character.inspiration
+                      ? '由 DM 授予的激励点（点击右侧按钮在下次检定中使用）'
+                      : '5e 规则模式下激励点须由 DM 在「🎛️ 裁决/改数」中授予'
+                }
                 onClick={() => {
+                  if (!freeEditAllowed) {
+                    if (character.inspiration) setInspirationArmed(!inspirationArmed);
+                    return;
+                  }
                   const next = !character.inspiration;
                   updateCharacter((p) => ({ ...p, inspiration: next }));
                   if (!next) setInspirationArmed(false);
                 }}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 font-bold transition ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 font-bold transition disabled:cursor-not-allowed disabled:opacity-65 ${
                   character.inspiration
                     ? 'bg-gold-500/25 text-gold-300'
                     : 'text-slate-400 hover:text-slate-200'
@@ -632,6 +689,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             >
               状态 ({Array.from(new Set([...(character.conditions || []), ...(character.concentrating ? ['专注'] : [])])).length})
             </button>
+
+            <RichTooltip
+              content={
+                freeEditAllowed
+                  ? '当前已解锁自由 DIY 编辑权限，可直接手改六维、HP 上限、AC、速度与等级。'
+                  : '5e 规则模式：支持车卡、升级、穿脱装备、短/长休与道具结算；如需自由手改核心数值，请让 DM 在「⚙️ 房间设置」为你授权。'
+              }
+            >
+              <span
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${
+                  freeEditAllowed
+                    ? 'border-emerald-500/45 bg-emerald-950/50 text-emerald-200'
+                    : 'border-obsidian-700 bg-obsidian-950 text-slate-400'
+                }`}
+              >
+                {freeEditAllowed ? '🔓 已授权自由 DIY' : '🔒 5e 规则模式'}
+              </span>
+            </RichTooltip>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -941,6 +1016,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     type="number"
                     min={1}
                     max={20}
+                    disabled={!freeEditAllowed}
+                    title={freeEditAllowed ? '自由修改等级' : '5e 规则模式下请点击右侧「升级」按钮按规则升级'}
                     value={character.level}
                     onChange={(e) => {
                       const nextLvl = Math.max(1, Math.min(20, Number(e.target.value) || 1));
@@ -961,7 +1038,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         };
                       });
                     }}
-                    className="w-14 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-center font-mono text-base font-bold text-white"
+                    className="w-14 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-center font-mono text-base font-bold text-white disabled:cursor-not-allowed disabled:opacity-65"
                   />
                   <button
                     type="button"
@@ -1248,6 +1325,26 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 </div>
               </div>
             </div>
+
+            {/* Active 5e Racial Passive Badges */}
+            {racialPassives.badges.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                <span className="font-semibold text-slate-400">种族被动：</span>
+                {racialPassives.badges.map((b) => (
+                  <span
+                    key={b}
+                    className="rounded-md border border-gold-500/35 bg-gold-500/10 px-2 py-0.5 font-semibold text-gold-200"
+                  >
+                    {b}
+                  </span>
+                ))}
+                {racialPassives.relentlessEndurance && character.relentlessEnduranceUsed && (
+                  <span className="rounded-md bg-obsidian-900 px-1.5 py-0.5 text-slate-500 line-through">
+                    坚韧不屈已触发(长休恢复)
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* HP / AC / Speed / Spell DC */}
@@ -1260,7 +1357,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   生命值 HP
                 </span>
                 <div className="flex items-center gap-1">
-                  {[-5, -1, 1, 5].map((d) => (
+                  {(freeEditAllowed ? [-5, -1, 1, 5] : [-5, -1]).map((d) => (
                     <button
                       key={d}
                       type="button"
@@ -1282,12 +1379,14 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   <div className="text-[10px] text-slate-400">当前</div>
                   <input
                     type="number"
+                    disabled={!freeEditAllowed}
+                    title={freeEditAllowed ? '自由修改当前 HP' : '请通过扣血、休息、药水或治疗法术变更 HP'}
                     value={character.hp.current}
                     onChange={(e) => {
                       const val = Math.max(0, Number(e.target.value) || 0);
                       adjustHp(val - character.hp.current);
                     }}
-                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1 text-center font-mono text-lg font-extrabold text-emerald-400"
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1 text-center font-mono text-lg font-extrabold text-emerald-400 disabled:cursor-not-allowed disabled:opacity-75"
                   />
                 </div>
                 <div>
@@ -1295,6 +1394,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   <input
                     type="number"
                     min={1}
+                    disabled={!freeEditAllowed}
+                    title={freeEditAllowed ? '自由修改最大 HP' : '5e 规则模式下请通过「升级」增加最大 HP'}
                     value={character.hp.max}
                     onChange={(e) =>
                       updateCharacter((p) => ({
@@ -1302,7 +1403,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         hp: { ...p.hp, max: Math.max(1, Number(e.target.value) || 1) },
                       }))
                     }
-                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1 text-center font-mono text-lg font-extrabold text-slate-200"
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1 text-center font-mono text-lg font-extrabold text-slate-200 disabled:cursor-not-allowed disabled:opacity-75"
                   />
                 </div>
                 <div>
@@ -1310,6 +1411,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   <input
                     type="number"
                     min={0}
+                    disabled={!freeEditAllowed}
+                    title={freeEditAllowed ? '自由修改临时 HP' : '临时 HP 由法术、药水或特性自动赋予'}
                     value={character.hp.temp}
                     onChange={(e) =>
                       updateCharacter((p) => ({
@@ -1317,7 +1420,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         hp: { ...p.hp, temp: Math.max(0, Number(e.target.value) || 0) },
                       }))
                     }
-                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1 text-center font-mono text-lg font-extrabold text-sky-300"
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1 text-center font-mono text-lg font-extrabold text-sky-300 disabled:cursor-not-allowed disabled:opacity-75"
                   />
                 </div>
               </div>
@@ -1359,19 +1462,21 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 >
                   减半扣
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const n = parseInt(hpInputAmt, 10);
-                    if (n > 0) {
-                      adjustHp(n);
-                      setHpInputAmt('');
-                    }
-                  }}
-                  className="rounded-md bg-emerald-800 px-2 py-1 text-[11px] font-bold text-emerald-100 hover:bg-emerald-700"
-                >
-                  回血
-                </button>
+                {freeEditAllowed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = parseInt(hpInputAmt, 10);
+                      if (n > 0) {
+                        adjustHp(n);
+                        setHpInputAmt('');
+                      }
+                    }}
+                    className="rounded-md bg-emerald-800 px-2 py-1 text-[11px] font-bold text-emerald-100 hover:bg-emerald-700"
+                  >
+                    回血
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1388,11 +1493,13 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 </div>
                 <input
                   type="number"
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改 AC' : '5e 规则模式下请通过下方「装备穿戴」穿戴护甲/盾牌自动计算 AC'}
                   value={character.ac}
                   onChange={(e) =>
                     updateCharacter((p) => ({ ...p, ac: Number(e.target.value) || 10 }))
                   }
-                  className="mt-0.5 w-full bg-transparent text-center font-mono text-base font-extrabold text-white focus:outline-none"
+                  className="mt-0.5 w-full bg-transparent text-center font-mono text-base font-extrabold text-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-75"
                 />
               </div>
 
@@ -1400,11 +1507,13 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 <div className="text-[10px] text-slate-400">速度(尺)</div>
                 <input
                   type="number"
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改基础速度' : '5e 规则模式下由种族与装备自动推导速度'}
                   value={character.speed}
                   onChange={(e) =>
                     updateCharacter((p) => ({ ...p, speed: Number(e.target.value) || 30 }))
                   }
-                  className="mt-0.5 w-full bg-transparent text-center font-mono text-base font-extrabold text-white focus:outline-none"
+                  className="mt-0.5 w-full bg-transparent text-center font-mono text-base font-extrabold text-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-75"
                 />
               </div>
 
@@ -1495,6 +1604,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   type="number"
                   min={1}
                   max={30}
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改属性值' : '5e 规则模式下请通过「车卡向导」或「升级 ASI」调整六维属性'}
                   value={score}
                   onChange={(e) =>
                     updateCharacter((p) => ({
@@ -1502,7 +1613,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                       abilities: { ...p.abilities, [ab.key]: Number(e.target.value) || 10 },
                     }))
                   }
-                  className="w-12 rounded-md border border-obsidian-700 bg-obsidian-950 py-0.5 text-center font-mono text-xs text-slate-300"
+                  className="w-12 rounded-md border border-obsidian-700 bg-obsidian-950 py-0.5 text-center font-mono text-xs text-slate-300 disabled:cursor-not-allowed disabled:opacity-70"
                 />
               </div>
             );
@@ -1780,6 +1891,15 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           <span className="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                             {costLabel}
                           </span>
+                          {(atk.attackType === 'melee' || atk.attackType === 'ranged') &&
+                            !isCharacterProficientWithWeapon5e(character, atk.name).proficient && (
+                              <span
+                                title={isCharacterProficientWithWeapon5e(character, atk.name).reason}
+                                className="rounded bg-crimson-900/70 px-1.5 py-0.5 text-[10px] font-bold text-rose-300"
+                              >
+                                未熟练 (不加PB)
+                              </span>
+                            )}
                           {isCrit && (
                             <span className="rounded bg-gold-400 px-1.5 py-0.5 text-[10px] font-extrabold text-obsidian-950 animate-pulse">
                               🔥 重击就绪（骰数×2）

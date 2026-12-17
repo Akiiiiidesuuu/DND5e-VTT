@@ -23,6 +23,8 @@ import {
   type MapToken,
   type MonsterAction,
   type MonsterStatBlock,
+  type ReactionSpellKind,
+  type ReactionSpellWindow,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
 import {
@@ -30,11 +32,13 @@ import {
   appendLog,
   broadcastCombat,
   broadcastMap,
+  dmChannel,
   getAuthorizedRoom,
   requireDm,
 } from './helpers.js';
 import {
   applyHpDeltaToCombatant,
+  getEffectiveAc,
   resolveTargetSavingThrow,
 } from '../utils/combatResolution.js';
 
@@ -407,13 +411,19 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       ) {
         const damage = oldHp - combatant.hp;
         const dc = computeConcentrationDc(damage);
-        io.to(allChannel(room.roomCode)).emit('concentration:prompt', {
+        const promptPayload = {
           targetClientId: combatant.ownerClientId,
           combatantId: combatant.id,
           characterName: combatant.name,
           damage,
           dc,
-        });
+        };
+        if (combatant.type === 'pc' && combatant.ownerClientId) {
+          const ownerSid = room.members[combatant.ownerClientId]?.socketId;
+          if (ownerSid) io.to(ownerSid).emit('concentration:prompt', promptPayload);
+        } else {
+          io.to(dmChannel(room.roomCode)).emit('concentration:prompt', promptPayload);
+        }
         appendLog(io, room, {
           id: `conc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           timestamp: Date.now(),
@@ -1250,6 +1260,38 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
       slot.used = Math.max(0, Math.min(slot.max, slot.used + delta));
       broadcastCombat(io, room);
+
+      // 5e Reaction Spell Window: Enemy Monster casts leveled spell -> offer Counterspell to living PCs within 60ft!
+      if (delta > 0 && !c.isHidden) {
+        const casterTok = findTokenForCombatant(c, room.battleMap.tokens);
+        for (const pc of room.combat.combatants) {
+          if (pc.type !== 'pc' || !pc.ownerClientId || (pc.hp ?? 0) <= 0) continue;
+          if (pc.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t))) continue;
+          if ((pc.turnEconomy?.reactions ?? 1) <= 0) continue;
+          const pcTok = findTokenForCombatant(pc, room.battleMap.tokens);
+          if (casterTok && pcTok) {
+            const dist = calcTokenDistanceFt(casterTok, pcTok, room.battleMap.gridSize);
+            if (dist > 60) continue;
+          }
+          const member = room.members[pc.ownerClientId];
+          if (member?.socketId) {
+            const rxWin: ReactionSpellWindow = {
+              id: `rx-cs-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              triggerKind: 'enemy_spell',
+              targetClientId: pc.ownerClientId,
+              targetCombatantId: pc.id,
+              attackerCombatantId: c.id,
+              attackerName: c.name,
+              spellLevel: payload.level,
+              spellName: `${payload.level} 环法术`,
+              eligibleSpells: ['counterspell'],
+              createdAt: Date.now(),
+            };
+            io.to(member.socketId).emit('combat:reaction-window', { window: rxWin });
+          }
+        }
+      }
+
       ack?.({ ok: true, remaining: slot.max - slot.used });
     }
   );
@@ -2111,6 +2153,237 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           senderRole: 'DM',
           content: `🎛️ DM 对【${c.name}】执行裁决：${logDetails.join(' · ')}`,
         });
+      }
+
+      ack?.({ ok: true });
+    }
+  );
+
+  // 5e Death Save Wakeup (Nat 20 or House-Rule 3rd Success): restores 1 HP, removes 昏迷 (keeps 倒地!), restores turn movement on own turn!
+  socket.on(
+    'combat:death-save-wake',
+    (
+      payload: { combatantId?: string; reason?: string },
+      ack?: (res: { ok: boolean }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const c = payload?.combatantId
+        ? room.combat.combatants.find((x) => x.id === payload.combatantId)
+        : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+      if (!c) {
+        ack?.({ ok: false });
+        return;
+      }
+      if (session.role !== 'DM' && c.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
+      c.hp = Math.max(1, c.hp || 0);
+      c.conditions = c.conditions.filter((t) => t !== '昏迷');
+      if (!c.conditions.includes('倒地')) {
+        c.conditions = [...c.conditions, '倒地'];
+      }
+      c.healthTier = computeHealthTier(c.hp, c.maxHp);
+      const activeCmb =
+        room.combat.activeTurnIndex >= 0
+          ? room.combat.combatants[room.combat.activeTurnIndex]
+          : undefined;
+      if (activeCmb?.id === c.id) {
+        const baseMove = c.turnEconomy?.maxMovement || room.members[c.ownerClientId || '']?.characterSummary?.speed || 30;
+        const exh = getExhaustionEffects5e(c.exhaustion);
+        const effMove = exh.speedZero ? 0 : exh.speedHalved ? Math.max(5, Math.floor(baseMove / 2)) : baseMove;
+        if (!c.turnEconomy) {
+          c.turnEconomy = createDefaultTurnEconomy(baseMove);
+        }
+        if (c.turnEconomy.movementRemaining === 0) {
+          c.turnEconomy.movementRemaining = effMove;
+        }
+      }
+      if (c.ownerClientId && room.members[c.ownerClientId]?.characterSummary) {
+        room.members[c.ownerClientId].characterSummary!.hp = c.hp;
+        room.members[c.ownerClientId].characterSummary!.conditions = c.conditions;
+      }
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `dswake-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '濒死苏醒',
+        senderRole: session.role,
+        content: `✨【${c.name}】${payload.reason || '恢复 1 点生命值并苏醒'}！（仍处于【倒地】状态，本回合可消耗一半移速起身并正常行动）`,
+      });
+      ack?.({ ok: true });
+    }
+  );
+
+  // 5e Automated Reaction Spell Resolution (Shield / Absorb Elements / Hellish Rebuke / Counterspell)
+  socket.on(
+    'combat:resolve-reaction-spell',
+    (
+      payload: {
+        spellKind: ReactionSpellKind;
+        casterCombatantId?: string;
+        casterName: string;
+        castLevel: number;
+        spellSaveDc?: number;
+        spellAbilityMod?: number;
+        attackerCombatantId?: string;
+        attackerName?: string;
+        attackRollTotal?: number;
+        targetAcBefore?: number;
+        damageAmount?: number;
+        damageType?: string;
+        enemySpellLevel?: number;
+      },
+      ack?: (res: { ok: boolean; deflected?: boolean; countered?: boolean; refundedHp?: number; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.spellKind) {
+        ack?.({ ok: false, error: '无效的反应法术参数' });
+        return;
+      }
+      const { room, session } = ctx;
+      const caster = payload.casterCombatantId
+        ? room.combat.combatants.find((x) => x.id === payload.casterCombatantId)
+        : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+
+      if (caster?.turnEconomy && caster.turnEconomy.reactions > 0) {
+        caster.turnEconomy.reactions -= 1;
+      }
+
+      if (payload.spellKind === 'shield') {
+        if (caster) {
+          caster.tempAcBonus = Math.max(caster.tempAcBonus || 0, 5);
+          if (caster.ownerClientId && room.members[caster.ownerClientId]?.characterSummary) {
+            room.members[caster.ownerClientId].characterSummary!.tempAcBonus = caster.tempAcBonus;
+          }
+          broadcastCombat(io, room);
+        }
+        const newAc = caster ? getEffectiveAc(caster) : (payload.targetAcBefore || 12) + 5;
+        const deflected =
+          payload.attackRollTotal !== undefined ? payload.attackRollTotal < newAc : false;
+        if (deflected) {
+          io.to(dmChannel(room.roomCode)).emit('combat:shield-deflected', {
+            casterName: payload.casterName,
+            newAc,
+            attackRollTotal: payload.attackRollTotal,
+          });
+        }
+        appendLog(io, room, {
+          id: `rx-shield-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '反应法术 · 护盾术',
+          senderRole: session.role,
+          content: deflected
+            ? `🛡️【${payload.casterName}】以反应施放【护盾术】(+5 AC → ${newAc})，正面挡下了 ${payload.attackerName || '敌人'} 的攻击（命中 ${payload.attackRollTotal} < AC ${newAc}，攻击落空）！`
+            : `🛡️【${payload.casterName}】以反应施放【护盾术】，AC 临时提升 +5（当前 ${newAc}，持续至下回合开始）！`,
+        });
+        ack?.({ ok: true, deflected });
+        return;
+      }
+
+      if (payload.spellKind === 'absorb_elements') {
+        const refund = Math.floor((payload.damageAmount || 0) / 2);
+        if (caster && refund > 0) {
+          applyHpDeltaToCombatant(
+            io,
+            room,
+            caster,
+            refund,
+            `吸收元素减半抵消（${payload.damageType || '元素'}）`
+          );
+        } else if (caster) {
+          broadcastCombat(io, room);
+        }
+        const extraDice = `${Math.max(1, payload.castLevel || 1)}d6`;
+        appendLog(io, room, {
+          id: `rx-abs-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '反应法术 · 吸收元素',
+          senderRole: session.role,
+          content: `🌊【${payload.casterName}】以反应施放【吸收元素】，抵消一半${payload.damageType || '元素'}伤害（回复 +${refund} HP），下回合首次近战命中将额外附带 +${extraDice} ${payload.damageType || '元素'}伤害！`,
+        });
+        ack?.({ ok: true, refundedHp: refund });
+        return;
+      }
+
+      if (payload.spellKind === 'hellish_rebuke') {
+        if (caster) broadcastCombat(io, room);
+        const attacker = payload.attackerCombatantId
+          ? room.combat.combatants.find((x) => x.id === payload.attackerCombatantId)
+          : undefined;
+        const diceCount = 1 + Math.max(1, payload.castLevel || 1);
+        const dmgRoll = rollDiceExpression(`${diceCount}d10`, 'normal');
+        appendLog(io, room, {
+          id: `rx-hr-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: payload.casterName,
+          senderRole: session.role,
+          title: `反应法术 · 炼狱叱喝 (${payload.castLevel || 1}环火焰反击)`,
+          roll: dmgRoll,
+        });
+        if (attacker) {
+          resolveTargetSavingThrow(io, room, attacker, {
+            sourceName: payload.casterName,
+            effectName: '炼狱叱喝',
+            saveAbility: 'dex',
+            saveDc: payload.spellSaveDc || 13,
+            pendingDamage: dmgRoll.total,
+            damageType: '火焰',
+            saveHalfOnSuccess: true,
+          });
+        }
+        ack?.({ ok: true });
+        return;
+      }
+
+      if (payload.spellKind === 'counterspell') {
+        if (caster) broadcastCombat(io, room);
+        const enemyLvl = payload.enemySpellLevel || 3;
+        const castLvl = Math.max(3, payload.castLevel || 3);
+        let countered = castLvl >= enemyLvl;
+        if (!countered) {
+          const mod = payload.spellAbilityMod ?? 3;
+          const dc = 10 + enemyLvl;
+          const chk = rollDiceExpression(`1d20${mod >= 0 ? `+${mod}` : mod}`, 'normal');
+          countered = chk.total >= dc;
+          appendLog(io, room, {
+            id: `rx-cs-chk-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'roll',
+            visibility: 'public',
+            senderName: payload.casterName,
+            senderRole: session.role,
+            title: `法术反制检定（对抗 ${enemyLvl} 环法术）`,
+            roll: chk,
+            meta: { dcTarget: dc, dcSuccess: countered },
+          });
+        }
+        appendLog(io, room, {
+          id: `rx-cs-res-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '反应法术 · 法术反制',
+          senderRole: session.role,
+          content: countered
+            ? `🚫【${payload.casterName}】以 ${castLvl} 环施放【法术反制】，成功彻底打断了【${payload.attackerName || '敌人'}】的 ${enemyLvl} 环法术！`
+            : `❌【${payload.casterName}】的【法术反制】未能压制【${payload.attackerName || '敌人'}】的 ${enemyLvl} 环法术，敌方法术照常生效！`,
+        });
+        ack?.({ ok: true, countered });
+        return;
       }
 
       ack?.({ ok: true });

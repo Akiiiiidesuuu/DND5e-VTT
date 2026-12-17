@@ -29,8 +29,6 @@ import { useVttStore } from '../../stores/useVttStore';
 export const InitiativeTracker: React.FC = () => {
   const {
     combat,
-    houseRules,
-    updateHouseRules,
     role,
     clientId,
     character,
@@ -128,40 +126,6 @@ export const InitiativeTracker: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* DM Room House Rules Compact Bar */}
-      {role === 'DM' && (
-        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-obsidian-700/60 bg-obsidian-950/75 px-3 py-1.5 text-[10px]">
-          <button
-            type="button"
-            onClick={() =>
-              updateHouseRules({ narrativeLogEnabled: !houseRules.narrativeLogEnabled })
-            }
-            title="开启后，伤势恶化/击杀/重击/未命中将在日志附带生物特色画面描写"
-            className={`rounded-md border px-2 py-0.5 font-semibold transition ${
-              houseRules.narrativeLogEnabled
-                ? 'border-gold-500/50 bg-gold-500/15 text-gold-200'
-                : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
-            }`}
-          >
-            📖 战报描写：{houseRules.narrativeLogEnabled ? '开' : '关'}
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              updateHouseRules({ potionBonusAction: !houseRules.potionBonusAction })
-            }
-            title="切换玩家自饮药水消耗附赠动作（BG3/2024）或标准动作（2014 PHB）"
-            className={`rounded-md border px-2 py-0.5 font-semibold transition ${
-              houseRules.potionBonusAction
-                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-            }`}
-          >
-            🧪 喝药：{houseRules.potionBonusAction ? '附赠 (BG3)' : '动作 (2014)'}
-          </button>
-        </div>
-      )}
 
       {/* Action Buttons Row */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-obsidian-700/50 bg-obsidian-950/60 px-3 py-2">

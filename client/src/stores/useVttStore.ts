@@ -48,6 +48,7 @@ import {
   type OpportunityAttackWindow,
   type ParsedRange,
   type PublishedHandout,
+  type ReactionSpellWindow,
   type RoomHouseRules,
   type RoomMember,
   type SpellLevel,
@@ -285,6 +286,10 @@ interface VttStore {
   requestCheckModalOpen: boolean;
   bestiaryModalOpen: boolean;
   dmOverrideTargetId: string | null;
+  roomSettingsOpen: boolean;
+  reactionWindow: ReactionSpellWindow | null;
+  absorbElementsCharge: { damageType: string; extraDice: string } | null;
+  deathSaveRolledThisTurn: boolean;
   inspectedMonsterId: string | null;
   selectedTargetId: string | null;
   selectedTargetIds: string[];
@@ -320,6 +325,11 @@ interface VttStore {
   setRequestCheckModalOpen: (open: boolean) => void;
   setBestiaryModalOpen: (open: boolean) => void;
   setDmOverrideTargetId: (id: string | null) => void;
+  setRoomSettingsOpen: (open: boolean) => void;
+  setReactionWindow: (win: ReactionSpellWindow | null) => void;
+  setAbsorbElementsCharge: (c: { damageType: string; extraDice: string } | null) => void;
+  setDeathSaveRolledThisTurn: (rolled: boolean) => void;
+  canPlFreeEdit: () => boolean;
   updateHouseRules: (patch: Partial<RoomHouseRules>) => void;
   addInventoryItem: (item: Omit<InventoryItem, 'id'>) => void;
   removeInventoryItem: (itemId: string) => void;
@@ -408,6 +418,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
   requestCheckModalOpen: false,
   bestiaryModalOpen: false,
   dmOverrideTargetId: null,
+  roomSettingsOpen: false,
+  reactionWindow: null,
+  absorbElementsCharge: null,
+  deathSaveRolledThisTurn: false,
   inspectedMonsterId: null,
   selectedTargetId: null,
   selectedTargetIds: [],
@@ -567,6 +581,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
               activeStrikeQueue: null,
               aoePlacement: null,
               oaWindow: null,
+              reactionWindow: null,
+              deathSaveRolledThisTurn: false,
               bardicInspirationDie: syncedBardDie ?? null,
               activeCombatBuffs: {
                 ...state.activeCombatBuffs,
@@ -609,9 +625,73 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     socket.on('concentration:prompt', (payload: ConcentrationPromptPayload) => {
       const { clientId, role } = get();
-      if (!payload.targetClientId || payload.targetClientId === clientId || role === 'DM') {
+      // Item 9 Fix: PC concentration prompts ONLY show for the owning PL; Monster concentration prompts ONLY show for DM!
+      const shouldShow = payload.targetClientId
+        ? role === 'PL' && payload.targetClientId === clientId
+        : role === 'DM';
+      if (shouldShow) {
         set({ concentrationPrompt: payload });
       }
+    });
+
+    socket.on(
+      'combat:reaction-window',
+      ({ window: rxWin }: { window: ReactionSpellWindow | null }) => {
+        if (!rxWin) {
+          set({ reactionWindow: null });
+          return;
+        }
+        const st = get();
+        if (st.role !== 'PL') return;
+        const known = st.character.knownSpells || [];
+        const hasEligibleSpell = rxWin.eligibleSpells.some((kind) => {
+          if (kind === 'shield') return known.some((s) => s.id === 'sp-shield' || s.name.includes('护盾术'));
+          if (kind === 'absorb_elements') return known.some((s) => s.id === 'sp-absorb-elements' || s.name.includes('吸收元素'));
+          if (kind === 'hellish_rebuke') return known.some((s) => s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝'));
+          if (kind === 'counterspell') return known.some((s) => s.id === 'sp-counterspell' || s.name.includes('法术反制'));
+          return false;
+        });
+        if (hasEligibleSpell) {
+          set({ reactionWindow: rxWin });
+          st.pushToast('⚡ 触发反应法术时机！可在底部快捷栏一键施放！', 'gold');
+        }
+      }
+    );
+
+    socket.on(
+      'combat:shield-deflected',
+      (payload: { casterName: string; newAc: number; attackRollTotal?: number }) => {
+        const st = get();
+        if (st.role === 'DM') {
+          set({ pendingHitAttack: null });
+          st.pushToast(
+            `🛡️ 【${payload.casterName}】施放护盾术（AC → ${payload.newAc}），已挡下本次攻击！`,
+            'gold'
+          );
+        }
+      }
+    );
+
+    socket.on('character:relentless-endurance', (payload?: { reason?: string }) => {
+      set((s) => {
+        const nextChar: CharacterSheet = {
+          ...s.character,
+          hp: { ...s.character.hp, current: 1 },
+          relentlessEnduranceUsed: true,
+          conditions: (s.character.conditions || []).filter((c) => c !== '昏迷'),
+          updatedAt: Date.now(),
+        };
+        try {
+          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
+        } catch {
+          // ignore
+        }
+        return { character: nextChar };
+      });
+      get().pushToast(
+        `💪 ${payload?.reason || '半兽人【坚韧不屈】触发，保留 1 HP 未倒下！'}`,
+        'gold'
+      );
     });
 
     socket.on('check:requested', (payload: CheckRequestPayload) => {
@@ -994,6 +1074,18 @@ export const useVttStore = create<VttStore>((set, get) => ({
   setRequestCheckModalOpen: (requestCheckModalOpen) => set({ requestCheckModalOpen }),
   setBestiaryModalOpen: (bestiaryModalOpen) => set({ bestiaryModalOpen }),
   setDmOverrideTargetId: (dmOverrideTargetId) => set({ dmOverrideTargetId }),
+  setRoomSettingsOpen: (roomSettingsOpen) => set({ roomSettingsOpen }),
+  setReactionWindow: (reactionWindow) => set({ reactionWindow }),
+  setAbsorbElementsCharge: (absorbElementsCharge) => set({ absorbElementsCharge }),
+  setDeathSaveRolledThisTurn: (deathSaveRolledThisTurn) => set({ deathSaveRolledThisTurn }),
+  canPlFreeEdit: () => {
+    const s = get();
+    if (s.role === 'DM') return true;
+    return Boolean(
+      s.houseRules.allowAllPlDiy ||
+        (s.houseRules.plDiyAllowedClientIds || []).includes(s.clientId)
+    );
+  },
   updateHouseRules: (patch) => {
     getSocket().emit(
       'room:update-house-rules',
@@ -2305,6 +2397,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
     );
     getSocket().emit('character:sync-summary', {
       name: character.name,
+      race: character.race,
       className: character.className,
       level: character.level,
       hp: character.hp.current,
@@ -2318,6 +2411,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       initBonus,
       passivePerception: 10 + getCharacterSkillBonus5e(character, 'perception').bonus,
       exhaustion: character.exhaustion || 0,
+      relentlessEnduranceUsed: Boolean(character.relentlessEnduranceUsed),
       concentrating: condSet.has('专注'),
       concentrationSpell: character.concentrationSpell || '',
       conditions: Array.from(condSet),

@@ -1662,8 +1662,10 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
       item.resistances.forEach((r) => resSet.add(r));
     }
     if (item.kind === 'weapon' && item.linkedAttack) {
+      const profCheck = isCharacterProficientWithWeapon5e(character, item.linkedAttack.name);
       equippedWeaponAttacks.push({
         ...item.linkedAttack,
+        proficient: profCheck.proficient,
         id: `eq-${item.id}`,
       });
     }
@@ -1693,5 +1695,290 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
     resistances: Array.from(resSet),
     attunedCount,
     equippedWeaponAttacks,
+  };
+}
+
+// ============================================================================
+// 9. 5e Racial Passives, Weapon Proficiency & Token Space Occupancy Engine
+// ============================================================================
+
+export interface RacialPassives5e {
+  /** Halfling Lucky: automatically reroll Natural 1 on d20 attacks, checks & saves */
+  luckyReroll1: boolean;
+  /** Halfling Brave: advantage on saves against Frightened */
+  braveAdvVsFrightened: boolean;
+  /** Half-Orc Relentless Endurance: 1/long rest drop to 1 HP instead of 0 HP */
+  relentlessEndurance: boolean;
+  /** Half-Orc Savage Attacks: add +1 weapon damage die on melee weapon critical hit */
+  savageAttacks: boolean;
+  /** Elf / Half-Elf Fey Ancestry: advantage on saves vs Charmed & immune to magical sleep */
+  feyAncestry: boolean;
+  /** Dwarf Dwarven Resilience: Poison resistance & advantage on saves vs Poison */
+  dwarvenResilience: boolean;
+  /** Gnome Cunning: advantage on INT/WIS/CHA saving throws against magic */
+  gnomeCunning: boolean;
+  /** Tiefling Hellish Resistance: Fire resistance */
+  hellishResistance: boolean;
+  badges: string[];
+}
+
+export function getRacialPassives5e(race?: string): RacialPassives5e {
+  const r = (race || '').trim();
+  const isHalfling = /半身人|halfling/i.test(r);
+  const isHalfOrc = /半兽人|half-?orc/i.test(r);
+  const isElfOrHalfElf = /精灵|elf/i.test(r);
+  const isDwarf = /矮人|dwarf/i.test(r);
+  const isGnome = /侏儒|gnome/i.test(r);
+  const isTiefling = /提夫林|tiefling/i.test(r);
+
+  const badges: string[] = [];
+  if (isHalfling) badges.push('🍀 幸运(出1重骰)', '勇敢(抗恐慌优势)');
+  if (isHalfOrc) badges.push('💪 坚韧不屈(1HP不倒)', '🪓 凶蛮攻击(重击+1骰)');
+  if (isElfOrHalfElf) badges.push('🌿 精类血统(抗魅惑优势)');
+  if (isDwarf) badges.push('🍺 矮人韧性(毒抗/毒豁优势)');
+  if (isGnome) badges.push('🧠 侏儒狡黠(智感魅魔豁优势)');
+  if (isTiefling) badges.push('🔥 炼狱抗性(火焰抗性)');
+
+  return {
+    luckyReroll1: isHalfling,
+    braveAdvVsFrightened: isHalfling,
+    relentlessEndurance: isHalfOrc,
+    savageAttacks: isHalfOrc,
+    feyAncestry: isElfOrHalfElf,
+    dwarvenResilience: isDwarf,
+    gnomeCunning: isGnome,
+    hellishResistance: isTiefling,
+    badges,
+  };
+}
+
+/** Extracts 1 single die (e.g. '2d6+3' -> '1d6', '1d8+4' -> '1d8') for Half-Orc Savage Attacks */
+export function extractSingleWeaponDie5e(damageExpr: string): string | null {
+  const m = /(\d*)[dD](\d+)/.exec(damageExpr || '');
+  if (!m) return null;
+  return `1d${m[2]}`;
+}
+
+const SIMPLE_WEAPONS_REGEX =
+  /匕首|短棒|木棒|大棒|手斧|标枪|轻锤|硬头锤|钉头锤|长棍|镰刀|矛|短矛|轻弩|飞镖|短弓|投石索|徒手|拳/;
+const MARTIAL_WEAPONS_REGEX =
+  /战斧|链枷|大砍刀|巨斧|巨剑|长戟|骑枪|长剑|巨锤|流星锤|长矛|刺剑|弯刀|短剑|三叉戟|战镐|战锤|鞭|吹箭|手弩|重弩|长弓|捕网/;
+
+export function isCharacterProficientWithWeapon5e(
+  character: Pick<CharacterSheet, 'className' | 'race' | 'proficienciesText'>,
+  weaponName: string
+): { proficient: boolean; category: 'simple' | 'martial' | 'unarmed' | 'unknown'; reason: string } {
+  const w = (weaponName || '').trim();
+  if (!w || /徒手|拳|法术|戏法|火焰箭|冷冻射线|魔能爆|圣火/.test(w)) {
+    return { proficient: true, category: 'unarmed', reason: '徒手/法术攻击默认熟练' };
+  }
+
+  const clsId = resolveClassIdByName(character.className || '');
+  const race = character.race || '';
+  const profText = character.proficienciesText || '';
+
+  const isMartial = MARTIAL_WEAPONS_REGEX.test(w);
+  const isSimple = !isMartial && SIMPLE_WEAPONS_REGEX.test(w);
+  const category: 'simple' | 'martial' | 'unknown' = isMartial
+    ? 'martial'
+    : isSimple
+      ? 'simple'
+      : 'unknown';
+
+  // Explicit mention in proficienciesText always counts
+  if (profText.includes(w)) {
+    return { proficient: true, category, reason: '熟练项列表包含此武器' };
+  }
+  if (isMartial && /军用武器/.test(profText)) {
+    return { proficient: true, category, reason: '具备军用武器熟练' };
+  }
+  if (isSimple && /简易武器/.test(profText)) {
+    return { proficient: true, category, reason: '具备简易武器熟练' };
+  }
+
+  // Racial Weapon Proficiencies (PHB)
+  if (/精灵/.test(race) && !/半精灵/.test(race) && /长剑|短剑|短弓|长弓/.test(w)) {
+    return { proficient: true, category, reason: '精灵武器训练熟练' };
+  }
+  if (/矮人/.test(race) && /战斧|手斧|轻锤|战锤/.test(w)) {
+    return { proficient: true, category, reason: '矮人战斗训练熟练' };
+  }
+
+  // Class Weapon Proficiencies (all 12 5e SRD classes)
+  if (['barbarian', 'fighter', 'paladin', 'ranger'].includes(clsId)) {
+    return { proficient: true, category, reason: '职业具备全部简易与军用武器熟练' };
+  }
+  if (['cleric', 'warlock'].includes(clsId)) {
+    if (isSimple) return { proficient: true, category, reason: '职业具备简易武器熟练' };
+    return { proficient: false, category, reason: `${character.className}默认不熟练军用武器【${w}】（不加 PB）` };
+  }
+  if (clsId === 'bard') {
+    if (isSimple || /手弩|长剑|刺剑|短剑/.test(w)) {
+      return { proficient: true, category, reason: '吟游诗人武器熟练' };
+    }
+    return { proficient: false, category, reason: `吟游诗人默认不熟练【${w}】（不加 PB）` };
+  }
+  if (clsId === 'rogue') {
+    if (isSimple || /手弩|长剑|刺剑|短剑/.test(w)) {
+      return { proficient: true, category, reason: '游荡者武器熟练' };
+    }
+    return { proficient: false, category, reason: `游荡者默认不熟练【${w}】（不加 PB）` };
+  }
+  if (clsId === 'monk') {
+    if (isSimple || /短剑/.test(w)) {
+      return { proficient: true, category, reason: '武僧简易武器与短剑熟练' };
+    }
+    return { proficient: false, category, reason: `武僧默认不熟练【${w}】（不加 PB）` };
+  }
+  if (clsId === 'druid') {
+    if (/木棒|匕首|飞镖|标枪|硬头锤|钉头锤|长棍|弯刀|镰刀|投石索|矛|短矛/.test(w)) {
+      return { proficient: true, category, reason: '德鲁伊武器熟练' };
+    }
+    return { proficient: false, category, reason: `德鲁伊默认不熟练【${w}】（不加 PB）` };
+  }
+  if (clsId === 'wizard' || clsId === 'sorcerer') {
+    if (/匕首|飞镖|投石索|长棍|轻弩/.test(w)) {
+      return { proficient: true, category, reason: '奥术施法者基础武器熟练' };
+    }
+    return { proficient: false, category, reason: `${character.className}默认不熟练【${w}】（不加 PB）` };
+  }
+
+  return { proficient: !isMartial, category, reason: isMartial ? '默认未熟练军用武器' : '默认熟练' };
+}
+
+export interface TokenOccupancyResult {
+  ok: boolean;
+  reason?: string;
+  /** Extra difficult-terrain cost (ft) from moving through allied or much-larger/smaller creature spaces */
+  extraDifficultFt: number;
+  passedAllyNames: string[];
+}
+
+function getTokenCellRect(
+  x: number,
+  y: number,
+  sizeInCells: number,
+  gridSize: number
+): { minC: number; maxC: number; minR: number; maxR: number } {
+  const g = Math.max(16, gridSize || 50);
+  const sz = Math.max(1, Math.round(sizeInCells || 1));
+  const half = (sz * g) / 2;
+  const minC = Math.round((x - half) / g);
+  const minR = Math.round((y - half) / g);
+  return { minC, maxC: minC + sz - 1, minR, maxR: minR + sz - 1 };
+}
+
+function rectsOverlap(
+  a: { minC: number; maxC: number; minR: number; maxR: number },
+  b: { minC: number; maxC: number; minR: number; maxR: number }
+): boolean {
+  return a.minC <= b.maxC && a.maxC >= b.minC && a.minR <= b.maxR && a.maxR >= b.minR;
+}
+
+/**
+ * 5e PHB p.191 Moving Around Other Creatures:
+ * 1) NEVER end movement overlapping any living creature's occupied cells.
+ * 2) CANNOT move through a living hostile creature's space unless size difference >= 2.
+ * 3) Moving through an ally's space (or size-diff >= 2 hostile) counts as Difficult Terrain (+5ft per cell).
+ * Dead corpses (hp <= 0) do not block movement.
+ */
+export function evaluateTokenPathOccupancy5e(params: {
+  moverToken: MapToken;
+  moverCombatant?: Combatant;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  battleMap: BattleMapState;
+  combatants: Combatant[];
+}): TokenOccupancyResult {
+  const { moverToken, moverCombatant, fromX, fromY, toX, toY, battleMap, combatants } = params;
+  const g = Math.max(16, battleMap.gridSize || 50);
+  const moverSize = Math.max(1, Math.round(moverToken.sizeInCells || 1));
+
+  // Collect living blocking tokens (ignore self, hidden tokens for PL moves, and dead 0-HP corpses)
+  const livingOthers: Array<{
+    tok: MapToken;
+    rect: { minC: number; maxC: number; minR: number; maxR: number };
+    size: number;
+    isAlly: boolean;
+  }> = [];
+
+  for (const other of battleMap.tokens) {
+    if (other.id === moverToken.id) continue;
+    if (other.isHidden && moverToken.kind === 'PC') continue;
+    const otherCmb = findCombatantForToken(other, combatants);
+    if (otherCmb && otherCmb.type === 'monster' && isCombatantDead(otherCmb)) continue;
+    if (otherCmb && otherCmb.type === 'pc' && (otherCmb.hp ?? 1) <= 0 && otherCmb.conditions.includes('昏迷')) {
+      // Unconscious ally still occupies their square as difficult terrain at end? Still cannot overlap destination!
+    }
+    const isAlly =
+      moverCombatant && otherCmb
+        ? isTargetAllyOf(moverCombatant, otherCmb)
+        : (moverToken.kind === 'Monster') === (other.kind === 'Monster');
+    const size = Math.max(1, Math.round(other.sizeInCells || 1));
+    livingOthers.push({
+      tok: other,
+      rect: getTokenCellRect(other.x, other.y, size, g),
+      size,
+      isAlly,
+    });
+  }
+
+  // 1) Strict Destination Occupancy Check (cannot end on ANY living creature's space!)
+  const destRect = getTokenCellRect(toX, toY, moverSize, g);
+  for (const o of livingOthers) {
+    if (rectsOverlap(destRect, o.rect)) {
+      return {
+        ok: false,
+        reason: `该格已被【${o.tok.name}】占据，5e 规则禁止与其他单位重叠停留在同一格！`,
+        extraDifficultFt: 0,
+        passedAllyNames: [],
+      };
+    }
+  }
+
+  // 2) Trace intermediate grid steps along the movement line
+  const startRect = getTokenCellRect(fromX, fromY, moverSize, g);
+  const dC = destRect.minC - startRect.minC;
+  const dR = destRect.minR - startRect.minR;
+  const steps = Math.max(Math.abs(dC), Math.abs(dR));
+
+  let extraDifficultCells = 0;
+  const passedAllySet = new Set<string>();
+
+  for (let s = 1; s < steps; s++) {
+    const stepC = Math.round(startRect.minC + (dC * s) / steps);
+    const stepR = Math.round(startRect.minR + (dR * s) / steps);
+    const stepRect = {
+      minC: stepC,
+      maxC: stepC + moverSize - 1,
+      minR: stepR,
+      maxR: stepR + moverSize - 1,
+    };
+
+    let stepOverlappedPassable = false;
+    for (const o of livingOthers) {
+      if (!rectsOverlap(stepRect, o.rect)) continue;
+      if (!o.isAlly && Math.abs(moverSize - o.size) < 2) {
+        return {
+          ok: false,
+          reason: `无法穿过敌对单位【${o.tok.name}】所占据的格子（须体型相差 ≥2 级方可穿过）！`,
+          extraDifficultFt: 0,
+          passedAllyNames: [],
+        };
+      }
+      stepOverlappedPassable = true;
+      passedAllySet.add(o.tok.name);
+    }
+    if (stepOverlappedPassable) {
+      extraDifficultCells += 1;
+    }
+  }
+
+  return {
+    ok: true,
+    extraDifficultFt: extraDifficultCells * 5,
+    passedAllyNames: Array.from(passedAllySet),
   };
 }

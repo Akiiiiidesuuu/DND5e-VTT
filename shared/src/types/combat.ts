@@ -82,6 +82,25 @@ export interface Combatant {
   readiedAction?: boolean;
 }
 
+export type ReactionSpellKind = 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell';
+
+export interface ReactionSpellWindow {
+  id: string;
+  triggerKind: 'attack_hit' | 'elemental_damage' | 'damage_taken' | 'enemy_spell';
+  targetClientId?: string;
+  targetCombatantId?: string;
+  attackerCombatantId?: string;
+  attackerName: string;
+  attackRollTotal?: number;
+  targetAcBefore?: number;
+  damageAmount?: number;
+  damageType?: string;
+  spellName?: string;
+  spellLevel?: number;
+  eligibleSpells: ReactionSpellKind[];
+  createdAt: number;
+}
+
 export interface OpportunityAttackWindow {
   id: string;
   moverCombatantId: string;

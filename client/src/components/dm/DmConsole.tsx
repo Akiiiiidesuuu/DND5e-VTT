@@ -208,10 +208,10 @@ export const DmConsole: React.FC = () => {
   const handleSendReadAloud = () => {
     if (!currentScene?.readAloud.trim()) return;
     socket.emit('dm:send-read-aloud', {
-      title: `${currentScene.chapter} · ${currentScene.title}`,
+      title: '地下城主旁白',
       content: currentScene.readAloud,
     });
-    pushToast('朗读文本已以羊皮纸卡片广播到公共日志！', 'gold');
+    pushToast('朗读文本已以无剧透羊皮纸卡片广播到公共日志！', 'gold');
   };
 
   const handlePullInitiative = () => {

@@ -10,15 +10,25 @@ export interface RoomHouseRules {
   narrativeLogEnabled: boolean;
   /** True = BG3 / 5e 2024 Bonus Action self-potion; False = 2014 PHB Standard Action */
   potionBonusAction: boolean;
+  /** False = strict 5e PHB (3 death save successes stabilize at 0 HP); True = immediately heal 1 HP & wake */
+  deathSaveThreeSuccessHeal: boolean;
+  /** True = allow all PLs to freely DIY-edit core stats on their Character Sheet */
+  allowAllPlDiy: boolean;
+  /** Individual clientIds authorized by DM to freely DIY-edit core stats */
+  plDiyAllowedClientIds: string[];
 }
 
 export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
   narrativeLogEnabled: true,
   potionBonusAction: true,
+  deathSaveThreeSuccessHeal: false,
+  allowAllPlDiy: false,
+  plDiyAllowedClientIds: [],
 };
 
 export interface CharacterSummary {
   name: string;
+  race?: string;
   className: string;
   level: number;
   hp: number;
@@ -31,6 +41,7 @@ export interface CharacterSummary {
   passivePerception?: number;
   exhaustion?: number;
   cover?: 'none' | 'half' | 'three_quarters';
+  relentlessEnduranceUsed?: boolean;
   concentrating?: boolean;
   concentrationSpell?: string;
   conditions?: string[];
