@@ -55,6 +55,10 @@ export const CONDITION_TAGS: ConditionTag[] = [
   '回避',
   '狂暴',
   '被擒抱',
+  '妖火',
+  '祝福',
+  '灾祸',
+  '曳光',
 ];
 
 export const INCAPACITATING_CONDITIONS: ConditionTag[] = ['昏迷', '麻痹', '眩晕'];
@@ -135,6 +139,22 @@ export const CONDITION_RULES: Record<ConditionTag, ConditionRuleInfo> = {
   被擒抱: {
     summary: '移动速度降为 0；消耗 1 动作通过运动或体操检定对抗擒抱者以挣脱。',
     recoveryCheck: { kind: 'skill', skill: 'athletics', label: '运动/体操挣脱擒抱', defaultDc: 12 },
+  },
+  妖火: {
+    summary: '全身泛起魔法辉光：无法受益于【隐形】，所有能看见你的攻击者对你攻击检定自动具有优势！',
+    recoveryCheck: { kind: 'instant', label: '施法者失专注时自动解除' },
+  },
+  祝福: {
+    summary: '神圣加持：你的每次攻击检定与豁免检定自动叠加 +1d4！',
+    recoveryCheck: { kind: 'instant', label: '施法者失专注时自动解除' },
+  },
+  灾祸: {
+    summary: '厄运缠身：你的每次攻击检定与豁免检定自动减去 -1d4！',
+    recoveryCheck: { kind: 'instant', label: '施法者失专注时自动解除' },
+  },
+  曳光: {
+    summary: '曳光弹辉光标记：下一名盟友对你的攻击检定自动具有优势（攻击后自动消耗）。',
+    recoveryCheck: { kind: 'instant', label: '被攻击后自动消耗' },
   },
 };
 

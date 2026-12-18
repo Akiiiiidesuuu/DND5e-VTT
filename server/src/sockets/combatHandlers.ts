@@ -19,6 +19,7 @@ import {
   type Combatant,
   type ConditionTag,
   type CoverLevel,
+  type DeathSavesState,
   type InventoryItem,
   type MapToken,
   type MonsterAction,
@@ -26,15 +27,19 @@ import {
   type ReactionSpellKind,
   type ReactionSpellWindow,
   type ServerRoomState,
+  type WildShapeFormState,
 } from '@dnd-vtt/shared';
 import {
   allChannel,
   appendLog,
   broadcastCombat,
   broadcastMap,
+  broadcastMembers,
+  clearConcentrationLinks,
   dmChannel,
   getAuthorizedRoom,
   requireDm,
+  syncMemberFromCombatant,
 } from './helpers.js';
 import {
   applyHpDeltaToCombatant,
@@ -379,16 +384,37 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
       combatant.conditions = Array.from(condSet);
 
-      // Keep owning player's Character Sheet conditions in sync
-      if (combatant.ownerClientId && (payload.patch.conditions !== undefined || payload.patch.hp !== undefined)) {
+      // Keep owning player's Character Sheet AND Online Members summary in sync!
+      if (combatant.ownerClientId) {
+        syncMemberFromCombatant(io, room, combatant);
         const ownerMember = room.members[combatant.ownerClientId];
         if (ownerMember?.socketId) {
-          io.to(ownerMember.socketId).emit('character:condition-delta', {
-            add: [],
-            remove: [],
-            conditions: combatant.conditions,
-          });
+          const hpChanged =
+            payload.patch.hp !== undefined ||
+            payload.patch.maxHp !== undefined ||
+            payload.patch.tempHp !== undefined;
+          if (hpChanged) {
+            const hpDelta =
+              oldHp !== undefined && combatant.hp !== undefined ? combatant.hp - oldHp : 0;
+            io.to(ownerMember.socketId).emit('character:hp-synced', {
+              hp: combatant.hp ?? 0,
+              maxHp: payload.patch.maxHp !== undefined ? combatant.maxHp : undefined,
+              tempHp: combatant.tempHp ?? 0,
+              conditions: combatant.conditions,
+              delta: hpDelta,
+              reason: session.role === 'DM' ? 'DM 在先攻表调整生命值' : '先攻表调整生命值',
+            });
+          } else if (payload.patch.conditions !== undefined) {
+            io.to(ownerMember.socketId).emit('character:condition-delta', {
+              add: [],
+              remove: [],
+              conditions: combatant.conditions,
+            });
+          }
         }
+      }
+      if (wasConcentrating && !combatant.conditions.includes('专注')) {
+        clearConcentrationLinks(io, room, combatant, '专注状态被移除');
       }
 
       combatant.healthTier = computeHealthTier(combatant.hp, combatant.maxHp);
@@ -2125,6 +2151,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           if (p.cover !== undefined) member.characterSummary.cover = c.cover;
           if (p.exhaustion !== undefined) member.characterSummary.exhaustion = c.exhaustion;
           if (p.conditions !== undefined) member.characterSummary.conditions = c.conditions;
+          broadcastMembers(io, room);
         }
         if (member?.socketId) {
           io.to(member.socketId).emit('character:dm-override', {
@@ -2210,8 +2237,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         }
       }
       if (c.ownerClientId && room.members[c.ownerClientId]?.characterSummary) {
-        room.members[c.ownerClientId].characterSummary!.hp = c.hp;
-        room.members[c.ownerClientId].characterSummary!.conditions = c.conditions;
+        c.deathSaves = { successes: 0, failures: 0, stable: false };
+        syncMemberFromCombatant(io, room, c);
       }
       broadcastCombat(io, room);
       appendLog(io, room, {
@@ -2489,6 +2516,237 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
 
+      ack?.({ ok: true });
+    }
+  );
+
+  // V20: Authoritative PC Death Save Progress Sync (visible to DM in Initiative & Online Members!)
+  socket.on(
+    'combat:record-death-save',
+    (
+      payload: {
+        combatantId?: string;
+        deathSaves: DeathSavesState;
+        naturalRoll?: number;
+        outcome?: 'crit_wake' | 'success' | 'stable' | 'fail' | 'crit_fail' | 'dead';
+      },
+      ack?: (res: { ok: boolean }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.deathSaves) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const c = payload.combatantId
+        ? room.combat.combatants.find((x) => x.id === payload.combatantId)
+        : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+      const cleanDs: DeathSavesState = {
+        successes: Math.max(0, Math.min(3, Math.floor(payload.deathSaves.successes || 0))),
+        failures: Math.max(0, Math.min(3, Math.floor(payload.deathSaves.failures || 0))),
+        stable: Boolean(payload.deathSaves.stable),
+      };
+      const member = room.members[session.clientId];
+      if (member?.characterSummary) {
+        member.characterSummary.deathSaves = { ...cleanDs };
+      }
+      if (member?.characterSheet) {
+        member.characterSheet.deathSaves = { ...cleanDs };
+      }
+      if (c) {
+        c.deathSaves = { ...cleanDs };
+        if (cleanDs.failures >= 3) {
+          c.healthTier = 'dead';
+          c.conditions = Array.from(new Set([...c.conditions, '昏迷', '倒地']));
+        }
+        syncMemberFromCombatant(io, room, c);
+        broadcastCombat(io, room);
+      } else {
+        broadcastMembers(io, room);
+      }
+      if (payload.outcome === 'dead' || cleanDs.failures >= 3) {
+        const who = c?.name || member?.characterSummary?.name || session.nickname;
+        appendLog(io, room, {
+          id: `ds-dead-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '死亡豁免结算',
+          senderRole: session.role,
+          content: `☠️【${who}】死亡豁免累计 3 次失败，生命之火彻底熄灭（阵亡）……`,
+        });
+      } else if (payload.outcome === 'stable') {
+        const who = c?.name || member?.characterSummary?.name || session.nickname;
+        appendLog(io, room, {
+          id: `ds-stb-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '死亡豁免结算',
+          senderRole: session.role,
+          content: `🩹【${who}】累计 3 次死亡豁免成功，伤势已稳定（保持 0 HP 昏迷，等待治疗或休整苏醒）！`,
+        });
+      }
+      ack?.({ ok: true });
+    }
+  );
+
+  // V20: Druid Wild Shape Enter / Revert (Beast HP Pool, AC, Speed & Map Token Size Sync!)
+  socket.on(
+    'combat:wild-shape',
+    (
+      payload: {
+        action: 'enter' | 'revert';
+        combatantId?: string;
+        form?: WildShapeFormState;
+      },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.action) {
+        ack?.({ ok: false, error: '无效的荒野形态参数' });
+        return;
+      }
+      const { room, session } = ctx;
+      const c = payload.combatantId
+        ? room.combat.combatants.find((x) => x.id === payload.combatantId)
+        : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+      const member = room.members[session.clientId];
+      const actorName = c?.name || member?.characterSummary?.name || session.nickname;
+
+      if (payload.action === 'enter' && payload.form) {
+        const ws: WildShapeFormState = { ...payload.form };
+        if (c) {
+          c.wildShapeForm = ws;
+          if (c.turnEconomy) {
+            const deltaSpd = ws.speed - c.turnEconomy.maxMovement;
+            c.turnEconomy.maxMovement = ws.speed;
+            c.turnEconomy.movementRemaining = Math.max(0, c.turnEconomy.movementRemaining + deltaSpd);
+          }
+          const tok = findTokenForCombatant(c, room.battleMap.tokens);
+          if (tok && tok.sizeInCells !== ws.sizeInCells) {
+            tok.sizeInCells = ws.sizeInCells;
+            broadcastMap(io, room);
+          }
+          syncMemberFromCombatant(io, room, c);
+          broadcastCombat(io, room);
+        } else if (member?.characterSummary) {
+          member.characterSummary.wildShapeName = ws.name;
+          member.characterSummary.wildShapeHp = ws.hp;
+          member.characterSummary.wildShapeMaxHp = ws.maxHp;
+          broadcastMembers(io, room);
+        }
+        appendLog(io, room, {
+          id: `ws-enter-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '荒野形态',
+          senderRole: session.role,
+          content: `🐺【${actorName}】发动【荒野形态】，化身为【${ws.name}（CR ${ws.cr}）】！野兽 HP ${ws.hp}/${ws.maxHp} · AC ${ws.ac} · 移速 ${ws.speed} 尺（归 0 时溢出伤害转扣本体，期间保留专注但无法施法）。`,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      if (payload.action === 'revert') {
+        const prevName = c?.wildShapeForm?.name || member?.characterSummary?.wildShapeName || '野兽';
+        if (c) {
+          c.wildShapeForm = null;
+          const baseSpeed = member?.characterSummary?.speed || 30;
+          if (c.turnEconomy) {
+            c.turnEconomy.maxMovement = baseSpeed;
+            c.turnEconomy.movementRemaining = Math.min(c.turnEconomy.movementRemaining, baseSpeed);
+          }
+          const tok = findTokenForCombatant(c, room.battleMap.tokens);
+          if (tok && tok.sizeInCells !== 1) {
+            tok.sizeInCells = 1;
+            broadcastMap(io, room);
+          }
+          syncMemberFromCombatant(io, room, c);
+          broadcastCombat(io, room);
+        } else if (member?.characterSummary) {
+          member.characterSummary.wildShapeName = undefined;
+          member.characterSummary.wildShapeHp = undefined;
+          member.characterSummary.wildShapeMaxHp = undefined;
+          broadcastMembers(io, room);
+        }
+        appendLog(io, room, {
+          id: `ws-rev-man-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '荒野形态',
+          senderRole: session.role,
+          content: `🌿【${actorName}】解除了【${prevName}】形态，恢复本体样貌。`,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      ack?.({ ok: false, error: '未知操作' });
+    }
+  );
+
+  // V20: Concentration-Linked Spell Effects (Bless / Invisibility / Faerie Fire / Bane auto-cleanup!)
+  socket.on(
+    'combat:apply-concentration-links',
+    (
+      payload: {
+        casterCombatantId?: string;
+        spellName: string;
+        links: Array<{ targetCombatantId: string; condition: ConditionTag }>;
+        applyConditionsNow?: boolean;
+      },
+      ack?: (res: { ok: boolean }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const caster = payload.casterCombatantId
+        ? room.combat.combatants.find((x) => x.id === payload.casterCombatantId)
+        : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+      if (!caster) {
+        ack?.({ ok: false });
+        return;
+      }
+      // Replace any previous concentration spell's linked effects first (PHB p.203)!
+      clearConcentrationLinks(io, room, caster, `改施新专注法术【${payload.spellName}】`);
+      caster.concentrationLinks = [...(payload.links || [])];
+      if (!caster.conditions.includes('专注')) {
+        caster.conditions = [...caster.conditions, '专注'];
+      }
+      caster.concentrationSpell = payload.spellName;
+      syncMemberFromCombatant(io, room, caster, { broadcast: false });
+
+      if (payload.applyConditionsNow) {
+        for (const link of payload.links || []) {
+          const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
+          if (!tgt) continue;
+          if (!tgt.conditions.includes(link.condition)) {
+            tgt.conditions = [...tgt.conditions, link.condition];
+          }
+          if (link.condition === '妖火') {
+            tgt.conditions = tgt.conditions.filter((x) => x !== '隐形');
+          }
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          if (tgt.type === 'pc' && tgt.ownerClientId) {
+            const m = room.members[tgt.ownerClientId];
+            if (m?.socketId) {
+              io.to(m.socketId).emit('character:condition-delta', {
+                add: [link.condition],
+                remove: [],
+                conditions: tgt.conditions,
+              });
+            }
+          }
+        }
+      }
+      broadcastCombat(io, room);
+      broadcastMembers(io, room);
       ack?.({ ok: true });
     }
   );

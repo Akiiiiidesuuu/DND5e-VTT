@@ -24,11 +24,13 @@ import {
   calcProficiencyBonus,
   CLASS_SUBCLASSES,
   computeAttackAdvantage5e,
+  computeBlessBaneRollModifier5e,
   computeConcentrationDc,
   CONDITION_RULES,
   CONDITION_TAGS,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  evaluateSneakAttack5e,
   extractSingleWeaponDie5e,
   formatSigned,
   getBarbarianRageDamageBonus,
@@ -113,6 +115,10 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     defaultAdvantage,
     pendingHitAttack,
     setPendingHitAttack,
+    isMyPcActiveTurn,
+    deathSaveRolledThisTurn,
+    setDeathSaveRolledThisTurn,
+    sneakAttackUsedThisTurn,
     pushToast,
   } = useVttStore();
 
@@ -274,19 +280,48 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     setActiveCondAction(null);
   };
 
-  // Death Save Roll (5e exact rules: 1 = 2 fails, 20 = restore 1 HP, >=10 = 1 success, <10 = 1 fail)
+  // Death Save Roll (5e PHB p.197 exact rules: natural 1 = 2 fails, natural 20 = restore 1 HP, total >=10 = 1 success, <10 = 1 fail; Paladin Aura & Bless/Bane apply!)
   const handleRollDeathSave = async () => {
+    if (character.deathSaves.failures >= 3) {
+      pushToast('☠️ 角色已累计 3 次死亡豁免失败（阵亡），无法继续投掷死亡豁免', 'error');
+      return;
+    }
+    if (character.deathSaves.stable) {
+      pushToast('🩹 伤势已稳定，无需继续投掷死亡豁免（等待治疗或休整苏醒）', 'info');
+      return;
+    }
+    if (combat.activeTurnIndex >= 0 && !isMyPcActiveTurn()) {
+      pushToast('⏳ 死亡豁免仅能在你的回合开始时投掷！', 'warn');
+      return;
+    }
+    if (combat.activeTurnIndex >= 0 && deathSaveRolledThisTurn) {
+      pushToast('本回合已投掷过死亡豁免，请等待下一回合', 'warn');
+      return;
+    }
+    if (combat.activeTurnIndex >= 0) {
+      setDeathSaveRolledThisTurn(true);
+    }
+
+    const auraBonus = getPaladinAuraBonus5e(character);
+    const bb = computeBlessBaneRollModifier5e(character.conditions);
+    const expr = `1d20${auraBonus > 0 ? `+${auraBonus}` : ''}${bb.exprSuffix}`;
+    const labelParts = ['死亡豁免检定'];
+    if (auraBonus > 0) labelParts.push(`守护灵光+${auraBonus}`);
+    if (bb.label) labelParts.push(bb.label);
+
     const entry = await rollDice({
-      expression: '1d20',
-      label: '死亡豁免检定',
+      expression: expr,
+      label: labelParts.join(' · '),
       advantage: 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
     });
     if (!entry?.roll) return;
-    const val = entry.roll.total;
+    const d20Term = entry.roll.terms.find((t) => t.sides === 20);
+    const nat = d20Term?.kept?.[0] ?? (entry.roll.isCritSuccess ? 20 : entry.roll.isCritFail ? 1 : entry.roll.total);
+    const total = entry.roll.total;
 
-    if (val === 20) {
+    if (nat === 20) {
       updateCharacter((prev) => {
         const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
         if (!nextConds.includes('倒地')) nextConds.push('倒地');
@@ -298,17 +333,25 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         };
       });
       getSocket().emit('combat:death-save-wake', {
+        combatantId: myPcCombatant?.id,
         reason: '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒',
       });
-      pushToast('大成功 NAT 20！立即恢复 1 点生命值并恢复意识（可消耗半速起身）！', 'gold');
-    } else if (val === 1) {
+      pushToast('🌟 NAT 20 奇迹生还！恢复 1 点生命值并苏醒（可消耗半速起身）！', 'gold');
+    } else if (nat === 1) {
       const nextFails = Math.min(3, character.deathSaves.failures + 2);
+      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
       updateCharacter((prev) => ({
         ...prev,
-        deathSaves: { ...prev.deathSaves, failures: nextFails },
+        deathSaves: nextDs,
       }));
-      pushToast(nextFails >= 3 ? '大失败！累计 3 次失败，角色阵亡...' : '大失败 NAT 1！记 2 次死亡豁免失败！', 'error');
-    } else if (val >= 10) {
+      getSocket().emit('combat:record-death-save', {
+        combatantId: myPcCombatant?.id,
+        deathSaves: nextDs,
+        naturalRoll: nat,
+        outcome: nextFails >= 3 ? 'dead' : 'crit_fail',
+      });
+      pushToast(nextFails >= 3 ? '☠️ NAT 1 大失败！累计 3 次失败，角色阵亡……' : '💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
+    } else if (total >= 10) {
       const nextSucc = Math.min(3, character.deathSaves.successes + 1);
       if (nextSucc >= 3 && houseRules.deathSaveThreeSuccessHeal) {
         updateCharacter((prev) => {
@@ -322,29 +365,47 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           };
         });
         getSocket().emit('combat:death-save-wake', {
+          combatantId: myPcCombatant?.id,
           reason: '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
         });
-        pushToast('累计 3 次成功（房规生效）！恢复 1 HP 并恢复意识！', 'gold');
+        pushToast('✨ 累计 3 次成功（房规生效）！恢复 1 HP 并恢复意识！', 'gold');
       } else {
+        const nextDs = {
+          ...character.deathSaves,
+          successes: nextSucc,
+          stable: nextSucc >= 3,
+        };
         updateCharacter((prev) => ({
           ...prev,
-          deathSaves: {
-            ...prev.deathSaves,
-            successes: nextSucc,
-            stable: nextSucc >= 3,
-          },
+          deathSaves: nextDs,
         }));
-        if (nextSucc >= 3) {
-          pushToast('累计 3 次成功，伤势已稳定（5e 标准规则维持 0 HP 昏迷）！', 'gold');
-        }
+        getSocket().emit('combat:record-death-save', {
+          combatantId: myPcCombatant?.id,
+          deathSaves: nextDs,
+          naturalRoll: nat,
+          outcome: nextSucc >= 3 ? 'stable' : 'success',
+        });
+        pushToast(
+          nextSucc >= 3
+            ? '🩹 累计 3 次成功，伤势已稳定（5e 标准规则维持 0 HP 昏迷）！'
+            : `✅ 死亡豁免成功 (${total} ≥ 10 · ${nextSucc}/3)！`,
+          'gold'
+        );
       }
     } else {
       const nextFails = Math.min(3, character.deathSaves.failures + 1);
+      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
       updateCharacter((prev) => ({
         ...prev,
-        deathSaves: { ...prev.deathSaves, failures: nextFails },
+        deathSaves: nextDs,
       }));
-      if (nextFails >= 3) pushToast('累计 3 次失败，角色阵亡...', 'error');
+      getSocket().emit('combat:record-death-save', {
+        combatantId: myPcCombatant?.id,
+        deathSaves: nextDs,
+        naturalRoll: nat,
+        outcome: nextFails >= 3 ? 'dead' : 'fail',
+      });
+      pushToast(nextFails >= 3 ? '☠️ 累计 3 次死亡豁免失败，角色阵亡……' : `❌ 死亡豁免失败 (${total} < 10 · ${nextFails}/3)`, 'error');
     }
   };
 
@@ -468,9 +529,10 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       userOverride: defaultAdvantage !== 'normal' ? defaultAdvantage : undefined,
     });
     const bonus = getAttackBonus(atk);
+    const atkBb = computeBlessBaneRollModifier5e(character.conditions);
     const entry = await rollDice({
-      expression: `1d20${formatSigned(bonus)}`,
-      label: `${atk.name} · 命中检定`,
+      expression: `1d20${formatSigned(bonus)}${atkBb.exprSuffix}`,
+      label: `${atk.name} · 命中检定${atkBb.label ? ` (${atkBb.label})` : ''}`,
       advantage: condEval.mode,
       senderOverride: character.name,
       meta: {
@@ -491,6 +553,19 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           : 'miss';
       const isCrit = Boolean(entry.roll.isCritSuccess);
       setCritAttack(atk.id, outcome !== 'miss' && (isCrit || condEval.autoCritOnHit));
+      const sneakEval =
+        outcome !== 'miss'
+          ? evaluateSneakAttack5e({
+              character,
+              attack: atk,
+              attackAdvMode: condEval.mode,
+              alreadyUsedThisTurn: sneakAttackUsedThisTurn,
+              attacker: myPcCombatant,
+              target: primaryTarget,
+              battleMap,
+              combatants: combat.combatants,
+            })
+          : { eligible: false, diceCount: 1, diceExpr: '1d6' };
       setPendingHitAttack({
         id: `ph-${Date.now()}`,
         actorKind: 'pc',
@@ -508,11 +583,20 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         damageType: atk.damageType,
         isWeaponAttack: isWeapon,
         isMelee: atk.attackType === 'melee',
+        riderLabel: sneakEval.eligible ? '偷袭' : undefined,
+        riderExtraDice: sneakEval.eligible ? sneakEval.diceExpr : undefined,
       });
       if (outcome === 'miss') {
         pushToast(`❌ ${atk.name} 未穿透目标 AC，伤害已锁定`, 'info');
       } else if (isCrit || condEval.autoCritOnHit) {
-        pushToast(`🔥 ${atk.name} 重击命中！伤害骰自动翻倍！`, 'gold');
+        pushToast(
+          sneakEval.eligible
+            ? `🔥 ${atk.name} 重击命中！已自动挂载【偷袭 +${sneakEval.diceExpr}】（重击翻倍）！`
+            : `🔥 ${atk.name} 重击命中！伤害骰自动翻倍！`,
+          'gold'
+        );
+      } else if (sneakEval.eligible) {
+        pushToast(`🗡️ 偷袭自动生效 (+${sneakEval.diceExpr} · ${sneakEval.reason})！`, 'gold');
       }
     }
   };
@@ -602,11 +686,17 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              disabled={Boolean(character.createdLocked && !freeEditAllowed)}
+              title={
+                character.createdLocked && !freeEditAllowed
+                  ? '角色已建卡锁定（5e 规则模式下禁止随意重捏，如需重置请向 DM 申请开放自由编辑权限）'
+                  : '打开引导式 5e 车卡向导快速建卡'
+              }
               onClick={() => setBuilderOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-gold-600 to-gold-500 px-3 py-1.5 font-bold text-obsidian-950 shadow-gold hover:brightness-110"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-gold-600 to-gold-500 px-3 py-1.5 font-bold text-obsidian-950 shadow-gold hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Wand2 className="h-3.5 w-3.5" />
-              引导车卡向导
+              {character.createdLocked && !freeEditAllowed ? '已建卡锁定' : '引导车卡向导'}
             </button>
 
             {/* Inspiration Toggle & Arm */}
@@ -935,11 +1025,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
               <button
                 type="button"
+                disabled={
+                  character.deathSaves.stable ||
+                  character.deathSaves.failures >= 3 ||
+                  (combat.activeTurnIndex >= 0 && (!isMyPcActiveTurn() || deathSaveRolledThisTurn))
+                }
                 onClick={handleRollDeathSave}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-4 py-2 font-bold text-white shadow hover:bg-rose-400"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-4 py-2 font-bold text-white shadow hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Dices className="h-4 w-4" />
-                投掷死亡豁免 (1d20)
+                {character.deathSaves.failures >= 3
+                  ? '已阵亡'
+                  : character.deathSaves.stable
+                    ? '伤势已稳定'
+                    : combat.activeTurnIndex >= 0 && !isMyPcActiveTurn()
+                      ? '等待己方回合'
+                      : deathSaveRolledThisTurn
+                        ? '本回合已投掷'
+                        : '投掷死亡豁免 (1d20)'}
               </button>
             </div>
 
@@ -951,16 +1054,20 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     <button
                       key={n}
                       type="button"
-                      onClick={() =>
+                      disabled={!freeEditAllowed}
+                      title={freeEditAllowed ? '手动调整死亡豁免成功次数' : '5e 规则模式下请点击上方按钮掷骰记录'}
+                      onClick={() => {
+                        if (!freeEditAllowed) return;
                         updateCharacter((p) => ({
                           ...p,
                           deathSaves: {
                             ...p.deathSaves,
                             successes: p.deathSaves.successes === n ? n - 1 : n,
+                            stable: (p.deathSaves.successes === n ? n - 1 : n) >= 3,
                           },
-                        }))
-                      }
-                      className={`h-5 w-5 rounded-full border-2 ${
+                        }));
+                      }}
+                      className={`h-5 w-5 rounded-full border-2 disabled:cursor-not-allowed ${
                         character.deathSaves.successes >= n
                           ? 'border-emerald-400 bg-emerald-500'
                           : 'border-slate-600 bg-obsidian-900'
@@ -977,16 +1084,19 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     <button
                       key={n}
                       type="button"
-                      onClick={() =>
+                      disabled={!freeEditAllowed}
+                      title={freeEditAllowed ? '手动调整死亡豁免失败次数' : '5e 规则模式下请点击上方按钮掷骰记录'}
+                      onClick={() => {
+                        if (!freeEditAllowed) return;
                         updateCharacter((p) => ({
                           ...p,
                           deathSaves: {
                             ...p.deathSaves,
                             failures: p.deathSaves.failures === n ? n - 1 : n,
                           },
-                        }))
-                      }
-                      className={`h-5 w-5 rounded-full border-2 ${
+                        }));
+                      }}
+                      className={`h-5 w-5 rounded-full border-2 disabled:cursor-not-allowed ${
                         character.deathSaves.failures >= n
                           ? 'border-rose-400 bg-crimson-500'
                           : 'border-slate-600 bg-obsidian-900'
@@ -1068,6 +1178,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div>
                 <label className="text-[10px] text-slate-400">种族</label>
                 <select
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改种族' : '5e 规则模式下建卡后锁定种族（如需修改请由 DM 开放自由编辑权限）'}
                   value={SRD_RACES.some((r) => r.name === character.race) ? character.race : '__custom__'}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -1079,7 +1191,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                       speed: preset ? preset.speed : p.speed,
                     }));
                   }}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
                 >
                   {SRD_RACES.map((r) => (
                     <option key={r.id} value={r.name}>
@@ -1094,6 +1206,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div>
                 <label className="text-[10px] text-slate-400">职业</label>
                 <select
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改职业' : '5e 规则模式下建卡后锁定职业（如需修改请由 DM 开放自由编辑权限）'}
                   value={
                     SRD_CLASSES.some((c) => c.name === character.className)
                       ? character.className
@@ -1130,7 +1244,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     });
                     pushToast(`已切换为【${val}】，已同步法术位、生命骰与职业特技`, 'gold');
                   }}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
                 >
                   {SRD_CLASSES.map((c) => (
                     <option key={c.id} value={c.name}>
@@ -1145,6 +1259,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div>
                 <label className="text-[10px] text-slate-400">背景</label>
                 <select
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改背景' : '5e 规则模式下建卡后锁定背景（如需修改请由 DM 开放自由编辑权限）'}
                   value={
                     SRD_BACKGROUNDS.some((b) => b.name === character.background)
                       ? character.background
@@ -1154,7 +1270,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     if (e.target.value === '__custom__') return;
                     updateCharacter((p) => ({ ...p, background: e.target.value }));
                   }}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
                 >
                   {SRD_BACKGROUNDS.map((b) => (
                     <option key={b.id} value={b.name}>
@@ -1169,6 +1285,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               <div>
                 <label className="text-[10px] text-slate-400">阵营</label>
                 <select
+                  disabled={!freeEditAllowed}
+                  title={freeEditAllowed ? '自由修改阵营' : '5e 规则模式下建卡后锁定阵营（如需修改请由 DM 开放自由编辑权限）'}
                   value={
                     SRD_ALIGNMENTS.includes(character.alignment) ? character.alignment : '__custom__'
                   }
@@ -1176,7 +1294,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     if (e.target.value === '__custom__') return;
                     updateCharacter((p) => ({ ...p, alignment: e.target.value }));
                   }}
-                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none"
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1.5 text-slate-200 focus:border-gold-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
                 >
                   {SRD_ALIGNMENTS.map((al) => (
                     <option key={al} value={al}>
@@ -1195,11 +1313,14 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               const clsId = resolveClassIdByName(character.className);
               const subMeta = CLASS_SUBCLASSES[clsId];
               if (!subMeta || character.level < subMeta.unlockLevel) return null;
+              const subclassLocked = Boolean(character.subclass && !freeEditAllowed);
               return (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gold-500/30 bg-obsidian-950/70 px-2.5 py-1.5">
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] text-gold-300 font-semibold">子职业：</span>
                     <select
+                      disabled={subclassLocked}
+                      title={subclassLocked ? '子职业选定后锁定（如需更改请由 DM 开放自由编辑权限）' : '选择子职业'}
                       value={character.subclass || ''}
                       onChange={(e) => {
                         const sub = e.target.value || undefined;
@@ -1228,7 +1349,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           };
                         });
                       }}
-                      className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1 text-xs text-gold-200"
+                      className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1 text-xs text-gold-200 disabled:cursor-not-allowed disabled:opacity-65"
                     >
                       <option value="">选择子职业...</option>
                       {subMeta.options.map((opt) => (

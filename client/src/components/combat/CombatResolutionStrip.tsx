@@ -15,6 +15,7 @@ import {
   calcProficiencyBonus,
   calcTokenDistanceFt,
   computeAttackAdvantage5e,
+  computeBlessBaneRollModifier5e,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
   findTokenForCombatant,
@@ -233,6 +234,8 @@ export const PendingActionStrip: React.FC = () => {
     activeCombatBuffs,
     setActiveCombatBuffs,
     setCritAttack,
+    sneakAttackUsedThisTurn,
+    setSneakAttackUsedThisTurn,
     pushToast,
   } = useVttStore();
 
@@ -364,9 +367,10 @@ export const PendingActionStrip: React.FC = () => {
             : undefined,
     });
 
+    const sqBb = computeBlessBaneRollModifier5e(character.conditions);
     const entry = await rollDice({
-      expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}`,
-      label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 击）· 命中检定`,
+      expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}${sqBb.exprSuffix}`,
+      label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 击）· 命中检定${sqBb.label ? ` (${sqBb.label})` : ''}`,
       advantage: condEval.mode,
       senderOverride: character.name,
       meta: {
@@ -566,6 +570,10 @@ export const PendingActionStrip: React.FC = () => {
           : undefined,
       });
       pushToast(`🎲 已触发【${pendingHitAttack.attackName}】附带豁免（DC ${saveDc}）！`, 'gold');
+    }
+
+    if (pendingHitAttack.actorKind === 'pc' && pendingHitAttack.riderLabel?.includes('偷袭')) {
+      setSneakAttackUsedThisTurn(true);
     }
 
     setCritAttack(pendingHitAttack.attackId, false);
@@ -877,7 +885,8 @@ export const PendingActionStrip: React.FC = () => {
                       ✨ +至圣斩 ({1 + smiteSlot.level}d8)
                     </button>
                   )}
-                  {hasFeature('rog-sneak-attack') &&
+                  {(hasFeature('rog-sneak-attack') || /游荡者|rogue/i.test(character.className)) &&
+                    !sneakAttackUsedThisTurn &&
                     !pendingHitAttack.riderLabel?.includes('偷袭') && (
                       <button
                         type="button"
@@ -887,11 +896,35 @@ export const PendingActionStrip: React.FC = () => {
                             extraDice: `${sneakDiceCount}d6`,
                           })
                         }
+                        title="手动附加本回合 1 次游荡者偷袭骰（满足 5e 灵巧/远程 + 优势或 5 尺盟友时会自动附加）"
                         className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2 py-1 text-[11px] font-bold text-purple-200 hover:bg-purple-500/30"
                       >
                         🗡️ +偷袭 ({sneakDiceCount}d6)
                       </button>
                     )}
+                  {pendingHitAttack.riderLabel?.includes('偷袭') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextLabels = (pendingHitAttack.riderLabel || '')
+                          .split('+')
+                          .filter((l) => l !== '偷袭');
+                        const nextDice = (pendingHitAttack.riderExtraDice || '')
+                          .split('+')
+                          .filter((d) => d !== `${sneakDiceCount}d6`);
+                        setPendingHitAttack({
+                          ...pendingHitAttack,
+                          riderLabel: nextLabels.length > 0 ? nextLabels.join('+') : undefined,
+                          riderExtraDice: nextDice.length > 0 ? nextDice.join('+') : undefined,
+                        });
+                        pushToast('已暂缓本次偷袭，保留至本回合下一次命中', 'info');
+                      }}
+                      title="取消本次自动附加的偷袭骰，保留给本回合下一次攻击"
+                      className="rounded-lg border border-purple-400/50 bg-purple-950/60 px-2 py-1 text-[11px] font-bold text-purple-200 hover:bg-purple-900/70"
+                    >
+                      🗡️ 偷袭已就绪 ({sneakDiceCount}d6) ×
+                    </button>
+                  )}
                   {hasFeature('bm-trip-attack') &&
                     hasSupDie &&
                     !pendingHitAttack.riderLabel?.includes('摔绊') && (

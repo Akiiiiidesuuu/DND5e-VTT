@@ -3,6 +3,7 @@ import { AlertTriangle, BellRing, Dices, ScrollText, X } from 'lucide-react';
 import {
   calcAbilityMod,
   calcProficiencyBonus,
+  computeBlessBaneRollModifier5e,
   evaluateRacialSaveAdvantage5e,
   formatSigned,
   getCharacterSaveBonus5e,
@@ -43,10 +44,11 @@ export const HandoutAndOverlays: React.FC = () => {
   const handleRollConcentration = () => {
     if (!concentrationPrompt) return;
     const bonus = getCharacterSaveBonus5e(character, 'con').bonus;
+    const bb = computeBlessBaneRollModifier5e(character.conditions);
 
     rollDice({
-      expression: `1d20${formatSigned(bonus)}`,
-      label: `专注体质豁免 (DC ${concentrationPrompt.dc})`,
+      expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}`,
+      label: `专注体质豁免 (DC ${concentrationPrompt.dc})${bb.label ? ` · ${bb.label}` : ''}`,
       senderOverride: character.name,
       meta: {
         dcTarget: concentrationPrompt.dc,
@@ -138,6 +140,10 @@ export const HandoutAndOverlays: React.FC = () => {
     overrideSkill?: 'athletics' | 'acrobatics'
   ) => {
     const { bonus, reliableMinRoll } = computeCheckRequestBonus(req, overrideSkill);
+    const bb =
+      req.checkKind === 'save'
+        ? computeBlessBaneRollModifier5e(character.conditions)
+        : { exprSuffix: '' as const };
     const skillPrefix =
       overrideSkill === 'acrobatics'
         ? '体操对抗 · '
@@ -145,8 +151,8 @@ export const HandoutAndOverlays: React.FC = () => {
           ? '运动对抗 · '
           : '';
     await rollDice({
-      expression: `1d20${formatSigned(bonus)}`,
-      label: req.reason ? `${skillPrefix}${req.label}（${req.reason}）` : `${skillPrefix}${req.label}`,
+      expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}`,
+      label: `${req.reason ? `${skillPrefix}${req.label}（${req.reason}）` : `${skillPrefix}${req.label}`}${bb.label ? ` · ${bb.label}` : ''}`,
       advantage: adv,
       senderOverride: character.name,
       meta: {

@@ -12,7 +12,14 @@ import {
   type LogEntry,
   type ReactionSpellWindow,
 } from '@dnd-vtt/shared';
-import { appendLog, broadcastCombat, getAuthorizedRoom, requireDm } from './helpers.js';
+import {
+  appendLog,
+  broadcastCombat,
+  clearConcentrationLinks,
+  getAuthorizedRoom,
+  requireDm,
+  syncMemberFromCombatant,
+} from './helpers.js';
 import {
   applyConditionRespectingImmunity,
   applyDamageToSaveBatch,
@@ -125,6 +132,29 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           if (targetCombatant?.helpedBy && targetCombatant.helpedBy.bySide === attackerSide) {
             targetCombatant.helpedBy = undefined;
             combatFlagsChanged = true;
+          }
+          // Consume one-shot Guiding Bolt (曳光) advantage on target once attacked!
+          if (targetCombatant?.conditions.includes('曳光')) {
+            targetCombatant.conditions = targetCombatant.conditions.filter((c) => c !== '曳光');
+            syncMemberFromCombatant(io, room, targetCombatant);
+            combatFlagsChanged = true;
+          }
+          // Apply Guiding Bolt (曳光) mark automatically when Guiding Bolt hits!
+          if (meta.attackHit && targetCombatant && /曳光弹|guiding\s*bolt/i.test(payload.label || '')) {
+            if (!targetCombatant.conditions.includes('曳光')) {
+              targetCombatant.conditions = [...targetCombatant.conditions, '曳光'];
+              syncMemberFromCombatant(io, room, targetCombatant);
+              combatFlagsChanged = true;
+              appendLog(io, room, {
+                id: `gb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                timestamp: Date.now(),
+                kind: 'system',
+                visibility: targetCombatant.isHidden ? 'dm' : 'public',
+                senderName: '法术造优',
+                senderRole: session.role,
+                content: `✨【${targetCombatant.name}】被曳光弹辉光笼罩（挂载【曳光】），下一次针对它的攻击检定自动获得优势！`,
+              });
+            }
           }
           const attackerCmb = room.combat.combatants.find(
             (c) =>
@@ -429,6 +459,10 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               if (Array.from(toAdd).some((t) => INCAPACITATING_CONDITIONS.includes(t))) {
                 releaseGrapplesHeldBy(io, room, c);
               }
+              if (toRemove.has('专注')) {
+                clearConcentrationLinks(io, room, c, '专注豁免失败');
+              }
+              syncMemberFromCombatant(io, room, c);
             }
             if (matchingCombatants.length > 0) {
               broadcastCombat(io, room);

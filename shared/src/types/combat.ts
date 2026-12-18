@@ -1,3 +1,4 @@
+import type { DeathSavesState, WildShapeFormState } from './character.js';
 import type { MonsterStatBlock, TurnEconomy } from './monster.js';
 
 export type HealthTier = 'healthy' | 'injured' | 'bloodied' | 'critical' | 'dead';
@@ -18,7 +19,11 @@ export type ConditionTag =
   | '力竭'
   | '回避'
   | '狂暴'
-  | '被擒抱';
+  | '被擒抱'
+  | '妖火'
+  | '祝福'
+  | '灾祸'
+  | '曳光';
 
 export interface Combatant {
   id: string;
@@ -82,6 +87,12 @@ export interface Combatant {
   readiedAction?: boolean;
   /** True when Barbarian/Berserker used Reckless Attack (attacks against them have Advantage until next turn) */
   recklessUntilNextTurn?: boolean;
+  /** Server-authoritative PC death save progress (visible to DM in InitiativeTracker) */
+  deathSaves?: DeathSavesState;
+  /** Active Druid Wild Shape form synced to server for overflow damage, AC, speed & token sizing */
+  wildShapeForm?: WildShapeFormState | null;
+  /** Active concentration-linked debuffs/buffs cast by this combatant (auto-cleared when concentration breaks!) */
+  concentrationLinks?: Array<{ targetCombatantId: string; condition: ConditionTag }>;
 }
 
 export type ReactionSpellKind =

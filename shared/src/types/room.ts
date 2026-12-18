@@ -1,5 +1,5 @@
 import type { BattleMapState } from './map.js';
-import type { CharacterSheet } from './character.js';
+import type { CharacterSheet, DeathSavesState } from './character.js';
 import type { CombatState } from './combat.js';
 import type { LogEntry } from './dice.js';
 import type { ModulePackage } from './module.js';
@@ -51,6 +51,10 @@ export interface CharacterSummary {
   resistances?: string[];
   immunities?: string[];
   vulnerabilities?: string[];
+  deathSaves?: DeathSavesState;
+  wildShapeName?: string;
+  wildShapeHp?: number;
+  wildShapeMaxHp?: number;
 }
 
 export interface RoomMember {

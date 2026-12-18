@@ -22,11 +22,13 @@ import {
   calcAbilityMod,
   calcProficiencyBonus,
   computeAttackAdvantage5e,
+  computeBlessBaneRollModifier5e,
   CONDITION_RULES,
   createDefaultTurnEconomy,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
   evaluateOpportunityAttack5e,
+  evaluateSneakAttack5e,
   extractSingleWeaponDie5e,
   formatSigned,
   getBarbarianRageDamageBonus,
@@ -35,6 +37,7 @@ import {
   getCharacterSkillBonus5e,
   getExhaustionEffects5e,
   getMonkUnarmedDamageExpr,
+  getPaladinAuraBonus5e,
   getRacialPassives5e,
   getSuperiorityDie,
   hasPackTacticsAdvantage5e,
@@ -111,6 +114,8 @@ export const CombatTurnDock: React.FC = () => {
     setAbsorbElementsCharge,
     deathSaveRolledThisTurn,
     setDeathSaveRolledThisTurn,
+    sneakAttackUsedThisTurn,
+    revertWildShape,
     bardicInspirationDie,
     bardicInspirationArmed,
     setBardicInspirationArmed,
@@ -989,9 +994,10 @@ export const CombatTurnDock: React.FC = () => {
                 : undefined,
         });
 
+        const monBb = computeBlessBaneRollModifier5e(targetMonster.conditions);
         const entry = await rollDice({
-          expression: `1d20${formatSigned(act.attackBonus)}`,
-          label: `${act.name} · 命中检定`,
+          expression: `1d20${formatSigned(act.attackBonus)}${monBb.exprSuffix}`,
+          label: `${act.name} · 命中检定${monBb.label ? ` (${monBb.label})` : ''}`,
           advantage: condEval.mode,
           senderOverride: targetMonster.name,
           consumeInspiration: false,
@@ -2295,9 +2301,10 @@ export const CombatTurnDock: React.FC = () => {
     });
 
     const bonus = getAttackBonus(atk);
+    const plBb = computeBlessBaneRollModifier5e(activeConditions);
     const entry = await rollDice({
-      expression: `1d20${formatSigned(bonus)}`,
-      label: `${atk.name} · 命中检定`,
+      expression: `1d20${formatSigned(bonus)}${plBb.exprSuffix}`,
+      label: `${atk.name} · 命中检定${plBb.label ? ` (${plBb.label})` : ''}`,
       advantage: condEval.mode,
       senderOverride: character.name,
       meta: {
@@ -2332,6 +2339,32 @@ export const CombatTurnDock: React.FC = () => {
         mark.targetId === primaryTarget.id &&
         (mark.kind === 'hex' || isWeapon);
 
+      // V20 Automatic 5e Rogue Sneak Attack Evaluation & Auto-Attach on Hit!
+      const sneakEval =
+        hitOutcome !== 'miss'
+          ? evaluateSneakAttack5e({
+              character,
+              attack: atk,
+              attackAdvMode: condEval.mode,
+              alreadyUsedThisTurn: sneakAttackUsedThisTurn,
+              attacker: myPcCombatant,
+              target: primaryTarget,
+              battleMap,
+              combatants: combat.combatants,
+            })
+          : { eligible: false, diceCount: 1, diceExpr: '1d6' };
+
+      const riderLabels: string[] = [];
+      const riderDiceParts: string[] = [];
+      if (markApplies && mark) {
+        riderLabels.push(mark.kind === 'hex' ? '脆弱诅咒' : '猎人印记');
+        riderDiceParts.push(mark.extraDice);
+      }
+      if (sneakEval.eligible) {
+        riderLabels.push('偷袭');
+        riderDiceParts.push(sneakEval.diceExpr);
+      }
+
       setPendingHitAttack({
         id: `ph-${Date.now()}`,
         actorKind: 'pc',
@@ -2349,14 +2382,168 @@ export const CombatTurnDock: React.FC = () => {
         damageType: atk.damageType,
         isWeaponAttack: isWeapon,
         isMelee: atk.attackType === 'melee',
-        riderLabel: markApplies && mark ? (mark.kind === 'hex' ? '脆弱诅咒' : '猎人印记') : undefined,
-        riderExtraDice: markApplies && mark ? mark.extraDice : undefined,
+        riderLabel: riderLabels.length > 0 ? riderLabels.join('+') : undefined,
+        riderExtraDice: riderDiceParts.length > 0 ? riderDiceParts.join('+') : undefined,
       });
 
       if (hitOutcome === 'hit' && (isCrit || condEval.autoCritOnHit)) {
-        pushToast(`🔥 ${atk.name} 重击命中！请点击上方确认条「掷重击伤害」！`, 'gold');
+        pushToast(
+          sneakEval.eligible
+            ? `🔥 ${atk.name} 重击命中！已自动挂载【偷袭 +${sneakEval.diceExpr}】（${sneakEval.reason}，重击翻倍）！`
+            : `🔥 ${atk.name} 重击命中！请点击上方确认条「掷重击伤害」！`,
+          'gold'
+        );
+      } else if (hitOutcome !== 'miss' && sneakEval.eligible) {
+        pushToast(
+          `🗡️ 偷袭自动生效 (+${sneakEval.diceExpr} · ${sneakEval.reason})！点击上方「掷伤害」一并结算！`,
+          'gold'
+        );
       } else if (hitOutcome === 'miss') {
         pushToast(`❌ ${atk.name} 未穿透目标 AC（伤害已锁定；战斗大师可用精准攻击补救）`, 'info');
+      }
+    }
+  };
+
+  // V20: Druid Wild Shape Beast Attack Handler (Supports Multiattack, Pack Tactics, Save-on-Hit & Auto-Grapple!)
+  const handleWildShapeAttack = async (act: MonsterAction) => {
+    const ws = character.wildShapeForm;
+    if (!ws) return;
+    if (incapState.incapacitated) {
+      pushToast(`🚫 ${incapState.reason}，无法发动野兽攻击！`, 'error');
+      return;
+    }
+    if (act.multiattackCount && act.multiattackCount > 1) {
+      if (!tryConsumeMyAction('action')) return;
+      useVttStore.setState({ extraAttacksRemaining: act.multiattackCount });
+      socket.emit('log:system-note', {
+        title: `荒野形态 · ${ws.name}`,
+        content: `🐺【${character.name}（${ws.name}形态）】发动【${act.name}】，本回合解锁 ${act.multiattackCount} 次野兽攻击！`,
+      });
+      pushToast(`🐺 已解锁 ${act.multiattackCount} 次【${ws.name}】野兽攻击！`, 'gold');
+      return;
+    }
+    if (selectedTargetIds.length > 1) {
+      pushToast(`🚫 【${act.name}】为单体攻击，请仅锁定 1 名目标！`, 'error');
+      return;
+    }
+    if (primaryTarget && primaryTarget.type === 'monster' && isCombatantDead(primaryTarget)) {
+      pushToast(`💀 目标【${primaryTarget.name}】已阵亡！`, 'error');
+      return;
+    }
+    const parsed = parseRangeStringFt(act.range, 'melee');
+    const isMeleeStrike = parsed.kind === 'melee';
+    const rangeCheck = primaryTarget
+      ? evaluateActionRange5e({
+          attacker: myPcCombatant,
+          target: primaryTarget,
+          battleMap,
+          combatants: combat.combatants,
+          range: parsed,
+          isAttackRoll: true,
+        })
+      : { status: 'no_tokens' as const };
+    if (rangeCheck.status === 'out_of_range') {
+      pushToast(`🚫 超出野兽攻击范围：${rangeCheck.reason}`, 'error');
+      return;
+    }
+    if (!tryConsumeMyAction(act.actionCost || 'action', { isWeaponAttack: true })) return;
+
+    const hasPackTactics = ws.traits.some((t) => /集群战术|pack tactics/i.test(t.name));
+    const packAdv =
+      hasPackTactics && primaryTarget && myPcCombatant
+        ? hasPackTacticsAdvantage5e({
+            attacker: {
+              ...myPcCombatant,
+              statBlock: {
+                ...(myPcCombatant.statBlock || ({} as NonNullable<Combatant['statBlock']>)),
+                traits: ws.traits,
+              },
+            },
+            target: primaryTarget,
+            battleMap,
+            combatants: combat.combatants,
+          })
+        : false;
+    const helpAdv = Boolean(primaryTarget?.helpedBy && primaryTarget.helpedBy.bySide === 'party');
+    const targetRecklessAdv = Boolean(primaryTarget?.recklessUntilNextTurn);
+    const advReasons = [
+      packAdv ? '野兽集群战术优势' : '',
+      helpAdv ? '协助干扰优势' : '',
+      targetRecklessAdv ? '目标鲁莽优势' : '',
+    ].filter(Boolean);
+
+    const condEval = computeAttackAdvantage5e({
+      attackerConditions: activeConditions,
+      targetConditions: primaryTarget?.conditions,
+      isMelee: isMeleeStrike,
+      distanceFt: rangeCheck.distanceFt,
+      rangeDisadvantageReason: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+      userOverride:
+        defaultAdvantage !== 'normal'
+          ? defaultAdvantage
+          : packAdv || helpAdv || targetRecklessAdv
+            ? 'advantage'
+            : undefined,
+    });
+    const wsBb = computeBlessBaneRollModifier5e(activeConditions);
+    const hitBonus = act.attackBonus ?? 0;
+    const entry = await rollDice({
+      expression: `1d20${formatSigned(hitBonus)}${wsBb.exprSuffix}`,
+      label: `【${ws.name}】${act.name} · 命中检定${wsBb.label ? ` (${wsBb.label})` : ''}`,
+      advantage: condEval.mode,
+      senderOverride: `${character.name}(${ws.name})`,
+      meta: {
+        isAttack: true,
+        targetCombatantId: selectedTargetId || undefined,
+        attackAutoCrit: condEval.autoCritOnHit,
+        attackIsMelee: isMeleeStrike,
+        attackIsRanged: !isMeleeStrike,
+        conditionAdvNote: [condEval.summary, ...advReasons].filter(Boolean).join(' | ') || undefined,
+      },
+    });
+    if (entry?.roll) {
+      const hitOutcome: 'hit' | 'miss' | 'untargeted' = !selectedTargetId
+        ? 'untargeted'
+        : entry.meta?.attackHit
+          ? 'hit'
+          : 'miss';
+      if (act.damageExpr) {
+        setPendingHitAttack({
+          id: `ph-ws-${Date.now()}`,
+          actorKind: 'pc',
+          actorId: myPcCombatant?.id,
+          actorName: `${character.name}(${ws.name})`,
+          attackId: act.id,
+          attackName: `${ws.name}·${act.name}`,
+          targetId: selectedTargetId || undefined,
+          targetName: primaryTarget?.name,
+          outcome: hitOutcome,
+          rollTotal: entry.roll.total,
+          isCrit: Boolean(entry.roll.isCritSuccess),
+          isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
+          damageExpr: act.damageExpr,
+          damageType: act.damageType || '穿刺',
+          isWeaponAttack: true,
+          isMelee: isMeleeStrike,
+          saveAbility: act.saveAbility,
+          saveDc: act.saveDc,
+          saveHalfOnSuccess: act.saveHalfOnSuccess,
+          applyConditionOnFail: act.applyConditionOnFail as ConditionTag | undefined,
+          autoApplyConditionOnHit: act.autoApplyConditionOnHit as ConditionTag | undefined,
+          extraSaveDamageExpr: act.extraSaveDamageExpr,
+          extraSaveDamageType: act.extraSaveDamageType,
+        });
+      } else if (hitOutcome === 'hit' && act.autoApplyConditionOnHit && primaryTarget) {
+        socket.emit('combat:apply-target-effect', {
+          targetCombatantId: primaryTarget.id,
+          kind: 'condition',
+          sourceName: `${character.name}(${ws.name})`,
+          effectName: act.name,
+          condition: act.autoApplyConditionOnHit as ConditionTag,
+        });
+        pushToast(`🕸️ 【${act.name}】命中【${primaryTarget.name}】，已施加【${act.autoApplyConditionOnHit}】！`, 'gold');
+      } else if (hitOutcome === 'miss') {
+        pushToast(`❌ 【${ws.name}·${act.name}】未命中目标 AC`, 'info');
       }
     }
   };
@@ -2393,6 +2580,13 @@ export const CombatTurnDock: React.FC = () => {
     }
     if (activeConditions.includes('狂暴')) {
       pushToast('🚫 处于【狂暴】状态时无法施放法术或维持专注！', 'error');
+      return;
+    }
+    if (character.wildShapeForm) {
+      pushToast(
+        `🚫 处于荒野形态【${character.wildShapeForm.name}】时无法施放新法术（已维持的专注不受影响，可用附赠动作解除变身）！`,
+        'error'
+      );
       return;
     }
     if (isBlockedByBonusSpellRule(spell)) {
@@ -2522,6 +2716,29 @@ export const CombatTurnDock: React.FC = () => {
           pushToast(`✨ 神导术已赋予【${allyName}】（下次检定 +1d4）`, 'gold');
           return;
         }
+        if (spell.id === 'sp-bless' || spell.name.includes('祝福术')) {
+          const blessIds =
+            finalTargetIds.length > 0
+              ? finalTargetIds
+              : ([myPcCombatant?.id].filter(Boolean) as string[]);
+          if (blessIds.length > 0) {
+            socket.emit('combat:apply-concentration-links', {
+              casterCombatantId: myPcCombatant?.id,
+              spellName: `${spell.name}${castTag}`,
+              links: blessIds.map((tid) => ({ targetCombatantId: tid, condition: '祝福' as ConditionTag })),
+              applyConditionsNow: true,
+            });
+          }
+          const names = blessIds
+            .map((id) => combat.combatants.find((c) => c.id === id)?.name)
+            .filter(Boolean);
+          socket.emit('log:system-note', {
+            title: `施放祝福术${castTag}`,
+            content: `✨ ${character.name} 对【${names.join('、') || '盟友'}】施放【祝福术】（专注）：目标攻击检定与豁免检定自动叠加 +1d4！`,
+          });
+          pushToast(`✨ 祝福术生效！已为 ${names.length || 1} 名盟友自动挂载【祝福】(+1d4)！`, 'gold');
+          return;
+        }
         const names = finalTargetIds
           .map((id) => combat.combatants.find((c) => c.id === id)?.name)
           .filter(Boolean);
@@ -2596,22 +2813,14 @@ export const CombatTurnDock: React.FC = () => {
         }));
         pushToast(`❄️ 艾嘉西斯之铠(${chosenLevel}环)生效：自动获得 ${tempGain} 点临时 HP！`, 'gold');
       } else if (spell.id === 'sp-invisibility' || spell.id === 'sp-greater-invisibility') {
-        const invTargets = finalTargetIds.length > 0 ? finalTargetIds : [myPcCombatant?.id].filter(Boolean) as string[];
-        for (const tid of invTargets) {
-          if (tid !== myPcCombatant?.id) {
-            socket.emit('combat:apply-target-effect', {
-              targetCombatantId: tid,
-              kind: 'condition',
-              condition: '隐形',
-              effectName: `${spell.name}${castTag}`,
-              sourceName: character.name,
-            });
-          } else {
-            updateCharacter((prev) => ({
-              ...prev,
-              conditions: Array.from(new Set([...(prev.conditions || []), '隐形'])),
-            }));
-          }
+        const invTargets = finalTargetIds.length > 0 ? finalTargetIds : ([myPcCombatant?.id].filter(Boolean) as string[]);
+        if (invTargets.length > 0) {
+          socket.emit('combat:apply-concentration-links', {
+            casterCombatantId: myPcCombatant?.id,
+            spellName: `${spell.name}${castTag}`,
+            links: invTargets.map((tid) => ({ targetCombatantId: tid, condition: '隐形' as ConditionTag })),
+            applyConditionsNow: true,
+          });
         }
       } else if (spell.id === 'sp-haste') {
         const hasteTarget = targetCmb || myPcCombatant;
@@ -2647,9 +2856,10 @@ export const CombatTurnDock: React.FC = () => {
             defaultAdvantage !== 'normal' ? defaultAdvantage : vowAdv ? 'advantage' : undefined,
         });
 
+        const spBb = computeBlessBaneRollModifier5e(activeConditions);
         const hitEntry = await rollDice({
-          expression: `1d20${formatSigned(spellAtkBonus)}`,
-          label: `施放【${spell.name}${castTag}】· 法术攻击`,
+          expression: `1d20${formatSigned(spellAtkBonus)}${spBb.exprSuffix}`,
+          label: `施放【${spell.name}${castTag}】· 法术攻击${spBb.label ? ` (${spBb.label})` : ''}`,
           advantage: condEval.mode,
           senderOverride: character.name,
           meta: {
@@ -2777,6 +2987,13 @@ export const CombatTurnDock: React.FC = () => {
 
       // ---- F. SAVE SPELL -> Save-First & Multi-Target (AoE) Batch! ----
       if (spell.attackType === 'save' && spell.saveAbility) {
+        const failCond: ConditionTag | undefined =
+          (spell.applyConditionOnFail as ConditionTag | undefined) ||
+          (spell.id === 'sp-faerie-fire' || spell.name.includes('妖火')
+            ? '妖火'
+            : spell.id === 'sp-bane' || spell.name.includes('灾祸')
+              ? '灾祸'
+              : undefined);
         if (finalTargetIds.length > 0) {
           socket.emit('combat:initiate-save', {
             sourceName: character.name,
@@ -2787,7 +3004,7 @@ export const CombatTurnDock: React.FC = () => {
             damageExpr: effectiveDmgExpr,
             damageType: spell.damageType,
             saveHalfOnSuccess: spell.saveHalfOnSuccess,
-            applyConditionOnFail: spell.applyConditionOnFail as ConditionTag | undefined,
+            applyConditionOnFail: failCond,
           });
           pushToast(
             `✨ 已对 ${finalTargetIds.length} 个目标发起【${spell.name}${castTag}】豁免（DC ${spellSaveDc}）！`,
@@ -3063,6 +3280,14 @@ export const CombatTurnDock: React.FC = () => {
   };
 
   const handleDockDeathSave = async () => {
+    if (character.deathSaves.failures >= 3) {
+      pushToast('☠️ 角色已累计 3 次死亡豁免失败（阵亡），无法继续投掷死亡豁免', 'error');
+      return;
+    }
+    if (character.deathSaves.stable) {
+      pushToast('🩹 伤势已稳定，无需继续投掷死亡豁免（等待治疗或休整苏醒）', 'info');
+      return;
+    }
     if (combat.activeTurnIndex >= 0 && !isMyPcTurn) {
       pushToast('⏳ 死亡豁免仅能在你的回合开始时投掷！', 'warn');
       return;
@@ -3072,16 +3297,25 @@ export const CombatTurnDock: React.FC = () => {
       return;
     }
     setDeathSaveRolledThisTurn(true);
+    const auraBonus = getPaladinAuraBonus5e(character);
+    const bb = computeBlessBaneRollModifier5e(activeConditions);
+    const expr = `1d20${auraBonus > 0 ? `+${auraBonus}` : ''}${bb.exprSuffix}`;
+    const labelParts = ['死亡豁免检定 (0 HP)'];
+    if (auraBonus > 0) labelParts.push(`守护灵光+${auraBonus}`);
+    if (bb.label) labelParts.push(bb.label);
+
     const entry = await rollDice({
-      expression: '1d20',
-      label: '死亡豁免检定 (0 HP)',
+      expression: expr,
+      label: labelParts.join(' · '),
       advantage: 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
     });
     if (!entry?.roll) return;
-    const raw = entry.roll.total;
-    if (raw === 20) {
+    const d20Term = entry.roll.terms.find((t) => t.sides === 20);
+    const nat = d20Term?.kept?.[0] ?? (entry.roll.isCritSuccess ? 20 : entry.roll.isCritFail ? 1 : entry.roll.total);
+    const total = entry.roll.total;
+    if (nat === 20) {
       updateCharacter((prev) => {
         const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
         if (!nextConds.includes('倒地')) nextConds.push('倒地');
@@ -3097,16 +3331,21 @@ export const CombatTurnDock: React.FC = () => {
         reason: '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒',
       });
       pushToast('🌟 NAT 20 奇迹生还！恢复 1 HP 并苏醒（可消耗半速起身并正常行动）！', 'gold');
-    } else if (raw === 1) {
+    } else if (nat === 1) {
+      const nextFails = Math.min(3, character.deathSaves.failures + 2);
+      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
       updateCharacter((prev) => ({
         ...prev,
-        deathSaves: {
-          ...prev.deathSaves,
-          failures: Math.min(3, prev.deathSaves.failures + 2),
-        },
+        deathSaves: nextDs,
       }));
-      pushToast('💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
-    } else if (raw >= 10) {
+      socket.emit('combat:record-death-save', {
+        combatantId: myPcCombatant?.id,
+        deathSaves: nextDs,
+        naturalRoll: nat,
+        outcome: nextFails >= 3 ? 'dead' : 'crit_fail',
+      });
+      pushToast(nextFails >= 3 ? '☠️ NAT 1 大失败！累计 3 次失败，角色阵亡……' : '💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
+    } else if (total >= 10) {
       const nextSucc = Math.min(3, character.deathSaves.successes + 1);
       if (nextSucc >= 3 && houseRules.deathSaveThreeSuccessHeal) {
         updateCharacter((prev) => {
@@ -3125,26 +3364,38 @@ export const CombatTurnDock: React.FC = () => {
         });
         pushToast('✨ 累计 3 次成功（房规生效）！恢复 1 HP 并苏醒（可消耗半速起身）！', 'gold');
       } else {
+        const nextDs = { ...character.deathSaves, successes: nextSucc, stable: nextSucc >= 3 };
         updateCharacter((prev) => ({
           ...prev,
-          deathSaves: { ...prev.deathSaves, successes: nextSucc, stable: nextSucc >= 3 },
+          deathSaves: nextDs,
         }));
+        socket.emit('combat:record-death-save', {
+          combatantId: myPcCombatant?.id,
+          deathSaves: nextDs,
+          naturalRoll: nat,
+          outcome: nextSucc >= 3 ? 'stable' : 'success',
+        });
         pushToast(
           nextSucc >= 3
             ? '🩹 累计 3 次成功，伤势已稳定（5e 标准规则保持 0 HP 昏迷，等待治疗或休整苏醒）！'
-            : `✅ 死亡豁免成功 (${raw} ≥ 10 · ${nextSucc}/3)！`,
+            : `✅ 死亡豁免成功 (${total} ≥ 10 · ${nextSucc}/3)！`,
           'gold'
         );
       }
     } else {
+      const nextFails = Math.min(3, character.deathSaves.failures + 1);
+      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
       updateCharacter((prev) => ({
         ...prev,
-        deathSaves: {
-          ...prev.deathSaves,
-          failures: Math.min(3, prev.deathSaves.failures + 1),
-        },
+        deathSaves: nextDs,
       }));
-      pushToast(`❌ 死亡豁免失败 (${raw} < 10)`, 'error');
+      socket.emit('combat:record-death-save', {
+        combatantId: myPcCombatant?.id,
+        deathSaves: nextDs,
+        naturalRoll: nat,
+        outcome: nextFails >= 3 ? 'dead' : 'fail',
+      });
+      pushToast(nextFails >= 3 ? '☠️ 累计 3 次死亡豁免失败，角色阵亡……' : `❌ 死亡豁免失败 (${total} < 10 · ${nextFails}/3)`, 'error');
     }
   };
 
@@ -3953,6 +4204,70 @@ export const CombatTurnDock: React.FC = () => {
         <div className="max-h-52 space-y-2 overflow-y-auto px-3 py-2.5">
           {plTab === 'actions' && (
             <>
+              {character.wildShapeForm ? (
+                <div className="space-y-2 rounded-xl border border-emerald-500/45 bg-emerald-950/25 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-fantasy text-xs font-bold text-emerald-200">
+                        🐺 荒野形态：{character.wildShapeForm.name}（CR {character.wildShapeForm.cr}）
+                      </span>
+                      <span className="rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-300">
+                        野兽 HP {character.wildShapeForm.hp}/{character.wildShapeForm.maxHp}
+                      </span>
+                      <span className="rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                        AC {character.wildShapeForm.ac}
+                      </span>
+                      <span className="rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                        移速 {character.wildShapeForm.speed} 尺
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canAffordMyAction('bonus')}
+                      onClick={revertWildShape}
+                      className="rounded-lg border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      🌿 解除野兽形态 [附赠]
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-stretch gap-2">
+                    {character.wildShapeForm.actions.map((act) => {
+                      const canAct = canAffordMyAction(act.actionCost || 'action', {
+                        isWeaponAttack: !act.multiattackCount,
+                      });
+                      return (
+                        <div
+                          key={act.id}
+                          className="flex min-w-[205px] max-w-[260px] flex-col justify-between rounded-xl border border-emerald-500/35 bg-obsidian-900/95 p-2"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="truncate font-bold text-emerald-100">{act.name}</span>
+                              <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-1 py-0.5 text-[9px] font-bold text-emerald-200">
+                                动作
+                              </span>
+                            </div>
+                            <p className="mt-1 line-clamp-2 text-[10px] text-slate-400">
+                              {act.description}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!canAct}
+                            onClick={() => handleWildShapeAttack(act)}
+                            className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-mono text-[11px] font-extrabold text-obsidian-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <Swords className="h-3 w-3" />
+                            {act.multiattackCount
+                              ? `发动多重攻击 (×${act.multiattackCount})`
+                              : `① 掷命中 (${formatSigned(act.attackBonus ?? 0)})`}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
               <div className="flex flex-wrap items-stretch gap-2">
                 {character.attacks.map((atk) => {
                   const hitBonus = getAttackBonus(atk);
@@ -4046,6 +4361,7 @@ export const CombatTurnDock: React.FC = () => {
                   );
                 })}
               </div>
+              )}
 
               {/* Class & Subclass Special Combat Maneuvers / Feature Actions (Battle Master, Rogue Cunning Action, Monk Ki, Divine Smite, etc.) */}
               {(character.featureActions || []).length > 0 && (

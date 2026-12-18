@@ -16,6 +16,7 @@ import { RightSidebar } from '../components/layout/RightSidebar';
 import { BattleMapCanvas } from '../components/map/BattleMapCanvas';
 import { CharacterSheetView } from '../components/character/CharacterSheet';
 import { CharacterDrawer } from '../components/character/CharacterDrawer';
+import { WildShapeModal } from '../components/character/WildShapeModal';
 import { DmConsole } from '../components/dm/DmConsole';
 import { BestiaryPickerModal } from '../components/dm/BestiaryPickerModal';
 import { DmOverrideModal } from '../components/dm/DmOverrideModal';
@@ -213,6 +214,7 @@ export const TablePage: React.FC = () => {
 
       {/* Overlays: Floating Character Drawer, Handout Modal, Concentration Alert, Toasts */}
       <CharacterDrawer />
+      <WildShapeModal />
       <HandoutAndOverlays />
       <BestiaryPickerModal />
       <DmOverrideModal />

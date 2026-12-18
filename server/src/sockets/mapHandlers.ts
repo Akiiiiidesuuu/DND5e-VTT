@@ -41,35 +41,59 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
     }
   );
 
-  socket.on('token:add', (payload: { token: Omit<MapToken, 'id'> }) => {
-    const ctx = getAuthorizedRoom(socket);
-    if (!ctx || !payload?.token) return;
-    const { room, session } = ctx;
+  socket.on(
+    'token:add',
+    (
+      payload: { token: Omit<MapToken, 'id'> },
+      ack?: (res: { ok: boolean; tokenId?: string; existingTokenId?: string; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.token) {
+        ack?.({ ok: false, error: '无效的棋子参数' });
+        return;
+      }
+      const { room, session } = ctx;
 
-    const isDm = session.role === 'DM';
-    const token: MapToken = {
-      id: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: payload.token.name || session.nickname,
-      kind: isDm ? payload.token.kind : 'PC',
-      ownerClientId: isDm ? payload.token.ownerClientId : session.clientId,
-      entityId: isDm ? payload.token.entityId : undefined,
-      x: Number.isFinite(payload.token.x) ? payload.token.x : 192,
-      y: Number.isFinite(payload.token.y) ? payload.token.y : 192,
-      sizeInCells: Math.max(1, Math.min(4, payload.token.sizeInCells || 1)),
-      color: payload.token.color || (isDm ? '#b91c1c' : '#d97706'),
-      avatarUrl: payload.token.avatarUrl || undefined,
-      isHidden: isDm ? Boolean(payload.token.isHidden) : false,
-      label: payload.token.label || undefined,
-    };
+      const isDm = session.role === 'DM';
 
-    room.battleMap.tokens.push(token);
+      // V20 Rule: Each PL may place at most 1 PC token on the battle map!
+      if (!isDm) {
+        const existing = room.battleMap.tokens.find(
+          (t) => t.kind === 'PC' && t.ownerClientId === session.clientId
+        );
+        if (existing) {
+          const msg = `你在当前地图上已拥有角色棋子【${existing.name}】（每名玩家最多放置 1 枚角色棋子）`;
+          socket.emit('error:toast', { message: msg });
+          ack?.({ ok: false, existingTokenId: existing.id, error: msg });
+          return;
+        }
+      }
 
-    if (token.isHidden) {
-      io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
-    } else {
-      io.to(allChannel(room.roomCode)).emit('token:upserted', { token });
+      const token: MapToken = {
+        id: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: payload.token.name || session.nickname,
+        kind: isDm ? payload.token.kind : 'PC',
+        ownerClientId: isDm ? payload.token.ownerClientId : session.clientId,
+        entityId: isDm ? payload.token.entityId : undefined,
+        x: Number.isFinite(payload.token.x) ? payload.token.x : 192,
+        y: Number.isFinite(payload.token.y) ? payload.token.y : 192,
+        sizeInCells: Math.max(1, Math.min(4, payload.token.sizeInCells || 1)),
+        color: payload.token.color || (isDm ? '#b91c1c' : '#d97706'),
+        avatarUrl: payload.token.avatarUrl || undefined,
+        isHidden: isDm ? Boolean(payload.token.isHidden) : false,
+        label: payload.token.label || undefined,
+      };
+
+      room.battleMap.tokens.push(token);
+
+      if (token.isHidden) {
+        io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
+      } else {
+        io.to(allChannel(room.roomCode)).emit('token:upserted', { token });
+      }
+      ack?.({ ok: true, tokenId: token.id });
     }
-  });
+  );
 
   socket.on(
     'token:move',

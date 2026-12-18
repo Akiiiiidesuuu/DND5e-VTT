@@ -348,6 +348,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       inventory: starterInventory,
       proficienciesText: `护甲与武器：${selectedClass.armorAndWeaponProficiencies}\n语言：${selectedRace.languages}`,
       equipment: '探索者套组、口粮 x5、水袋、火把 x5（护甲与武器已自动穿戴至上方装备栏）',
+      createdLocked: true,
       featuresAndNotes: `【种族特质 · ${selectedRace.name}】\n${selectedRace.traits}\n\n【背景特性 · ${selectedBackground.name}】\n${selectedBackground.summary}\n\n【职业特性 · ${selectedClass.name}${subclassName ? ` (${subclassName})` : ''}】\n生命骰：d${selectedClass.hitDie}，初始熟练加值 +2${stylePreset ? `\n战斗风格：${stylePreset.name} — ${stylePreset.summary}` : ''}`,
       updatedAt: Date.now(),
     };

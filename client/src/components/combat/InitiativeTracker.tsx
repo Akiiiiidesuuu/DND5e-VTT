@@ -410,6 +410,28 @@ export const InitiativeTracker: React.FC = () => {
                         {c.hp ?? 0} / {c.maxHp ?? 0}
                         {c.tempHp ? <span className="text-sky-300">(+{c.tempHp})</span> : null}
                       </span>
+                      {c.wildShapeForm && (
+                        <span className="rounded bg-emerald-950/80 border border-emerald-500/40 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
+                          🐺 {c.wildShapeForm.name} {c.wildShapeForm.hp}/{c.wildShapeForm.maxHp}
+                        </span>
+                      )}
+                      {c.type === 'pc' && (c.hp ?? 0) <= 0 && c.deathSaves && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                            c.deathSaves.failures >= 3
+                              ? 'bg-crimson-950 text-rose-300'
+                              : c.deathSaves.stable
+                                ? 'bg-emerald-950 text-emerald-300'
+                                : 'bg-amber-950 text-amber-200'
+                          }`}
+                        >
+                          {c.deathSaves.failures >= 3
+                            ? '☠️ 已阵亡'
+                            : c.deathSaves.stable
+                              ? '🩹 已稳定'
+                              : `💀 ✓${c.deathSaves.successes}/✗${c.deathSaves.failures}`}
+                        </span>
+                      )}
                       {canEdit && (
                         <div className="flex items-center gap-1">
                           <button

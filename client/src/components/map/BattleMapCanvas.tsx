@@ -603,21 +603,48 @@ export const BattleMapCanvas: React.FC = () => {
     }
   };
 
+  const myExistingPcToken =
+    role !== 'DM'
+      ? battleMap?.tokens.find((t) => t.kind === 'PC' && t.ownerClientId === clientId)
+      : undefined;
+
   const handleQuickAddMyPcToken = () => {
-    socket.emit('token:add', {
-      token: {
-        name: character.name,
-        kind: 'PC',
-        ownerClientId: clientId,
-        x: Math.round(gridSize * 3.5),
-        y: Math.round(gridSize * 5.5),
-        sizeInCells: 1,
-        color: '#d97706',
-        isHidden: false,
-        label: character.name.slice(0, 2),
+    if (myExistingPcToken) {
+      const rect = viewportRef.current?.getBoundingClientRect();
+      if (rect) {
+        setPan({
+          x: Math.round(rect.width / 2 - myExistingPcToken.x * zoom),
+          y: Math.round(rect.height / 2 - myExistingPcToken.y * zoom),
+        });
+      }
+      pushToast(
+        `📍 已为你居中定位角色棋子【${myExistingPcToken.name}】（每名玩家最多放置 1 枚角色棋子）`,
+        'info'
+      );
+      return;
+    }
+
+    socket.emit(
+      'token:add',
+      {
+        token: {
+          name: character.name,
+          kind: 'PC',
+          ownerClientId: clientId,
+          x: Math.round(gridSize * 3.5),
+          y: Math.round(gridSize * 5.5),
+          sizeInCells: character.wildShapeForm?.sizeInCells || 1,
+          color: '#d97706',
+          isHidden: false,
+          label: character.name.slice(0, 2),
+        },
       },
-    });
-    pushToast(`已将【${character.name}】棋子放到战棋地图`, 'gold');
+      (res?: { ok: boolean; error?: string }) => {
+        if (res?.ok !== false) {
+          pushToast(`已将【${character.name}】棋子放到战棋地图`, 'gold');
+        }
+      }
+    );
   };
 
   // Compute 5e distance for ruler (1 cell = 5 ft)
@@ -714,10 +741,15 @@ export const BattleMapCanvas: React.FC = () => {
           <button
             type="button"
             onClick={handleQuickAddMyPcToken}
+            title={
+              myExistingPcToken
+                ? '你在地图上已有角色棋子，点击立即居中定位'
+                : '将你的角色棋子放置到战棋地图（每名玩家最多 1 枚）'
+            }
             className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 font-semibold text-sky-200 hover:bg-sky-500/25"
           >
             <Plus className="h-3.5 w-3.5" />
-            放置己方棋子
+            {myExistingPcToken ? '定位己方棋子' : '放置己方棋子'}
           </button>
 
           {role === 'DM' && (

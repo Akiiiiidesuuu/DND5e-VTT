@@ -336,7 +336,7 @@ export function computeAttackAdvantage5e(params: {
   const within5ft = params.distanceFt !== undefined ? params.distanceFt <= 5 : params.isMelee;
 
   // Attacker conditions
-  if (atkConds.has('隐形')) advSources.push('攻击者【隐形】');
+  if (atkConds.has('隐形') && !atkConds.has('妖火')) advSources.push('攻击者【隐形】');
   if (atkConds.has('中毒')) disSources.push('攻击者【中毒】');
   if (atkConds.has('失明')) disSources.push('攻击者【失明】');
   if (atkConds.has('恐慌')) disSources.push('攻击者【恐慌】');
@@ -344,6 +344,8 @@ export function computeAttackAdvantage5e(params: {
   if (atkConds.has('倒地')) disSources.push('攻击者【倒地】');
 
   // Target conditions
+  if (tgtConds.has('妖火')) advSources.push('目标【妖火】发光造优');
+  if (tgtConds.has('曳光')) advSources.push('目标【曳光】下击优势');
   if (tgtConds.has('束缚')) advSources.push('目标【束缚】');
   if (tgtConds.has('失明')) advSources.push('目标【失明】');
   if (tgtConds.has('眩晕')) advSources.push('目标【眩晕】');
@@ -359,7 +361,7 @@ export function computeAttackAdvantage5e(params: {
     if (within5ft) advSources.push('目标【倒地】(5尺内优势)');
     else disSources.push('目标【倒地】(5尺外劣势)');
   }
-  if (tgtConds.has('隐形')) disSources.push('目标【隐形】');
+  if (tgtConds.has('隐形') && !tgtConds.has('妖火')) disSources.push('目标【隐形】');
   if (tgtConds.has('回避')) disSources.push('目标【回避】');
 
   if (params.rangeDisadvantageReason) {
@@ -2048,4 +2050,131 @@ export function getDragonbornBreathDice5e(level: number): string {
   if (level >= 11) return '4d6';
   if (level >= 6) return '3d6';
   return '2d6';
+}
+
+/**
+ * 5e Bless (+1d4) & Bane (-1d4) modifier on attack rolls and saving throws.
+ * If both are present, they cancel out cleanly.
+ */
+export function computeBlessBaneRollModifier5e(conditions?: string[]): {
+  exprSuffix: '' | '+1d4' | '-1d4';
+  label?: string;
+} {
+  const set = new Set(conditions || []);
+  const hasBless = set.has('祝福');
+  const hasBane = set.has('灾祸');
+  if (hasBless && !hasBane) return { exprSuffix: '+1d4', label: '祝福 +1d4' };
+  if (hasBane && !hasBless) return { exprSuffix: '-1d4', label: '灾祸 -1d4' };
+  return { exprSuffix: '' };
+}
+
+/**
+ * 5e PHB p.96: Rogue Sneak Attack requires a Finesse or Ranged weapon.
+ */
+export function isSneakAttackEligibleWeapon5e(
+  attack: Pick<CharacterAttack, 'name' | 'attackType' | 'ability'>
+): boolean {
+  if (attack.attackType === 'spell') return false;
+  if (attack.attackType === 'ranged') return true;
+  if (attack.ability === 'dex') return true;
+  return /匕首|细剑|短剑|弯刀|鞭|飞镖|短弓|长弓|轻弩|手弩|重弩|投石索|灵巧|rapier|dagger|shortsword|scimitar|whip|bow|crossbow/i.test(
+    attack.name || ''
+  );
+}
+
+export interface SneakAttackEval5e {
+  eligible: boolean;
+  diceCount: number;
+  diceExpr: string;
+  reason?: string;
+  blockedReason?: string;
+}
+
+/**
+ * 5e PHB p.96 Rogue Sneak Attack automatic evaluator:
+ * 1) Character is a Rogue (or has 'rog-sneak-attack' feature).
+ * 2) Once per turn (`!alreadyUsedThisTurn`).
+ * 3) Finesse or Ranged weapon.
+ * 4) Attack roll did NOT have Disadvantage.
+ * 5) EITHER attack roll had Advantage OR another non-incapacitated living ally is within 5ft of target.
+ */
+export function evaluateSneakAttack5e(params: {
+  character: Pick<CharacterSheet, 'className' | 'level' | 'featureActions'>;
+  attack: Pick<CharacterAttack, 'name' | 'attackType' | 'ability'>;
+  attackAdvMode: AdvantageMode;
+  alreadyUsedThisTurn: boolean;
+  attacker?: Combatant;
+  target?: Combatant;
+  battleMap?: BattleMapState | null;
+  combatants?: Combatant[];
+}): SneakAttackEval5e {
+  const isRogue =
+    /游荡者|rogue/i.test(params.character.className || '') ||
+    (params.character.featureActions || []).some((f) => f.id === 'rog-sneak-attack');
+  const diceCount = Math.max(1, Math.ceil((params.character.level || 1) / 2));
+  const diceExpr = `${diceCount}d6`;
+
+  if (!isRogue) {
+    return { eligible: false, diceCount, diceExpr, blockedReason: '非游荡者职业' };
+  }
+  if (params.alreadyUsedThisTurn) {
+    return { eligible: false, diceCount, diceExpr, blockedReason: '本回合已触发过偷袭（每回合限 1 次）' };
+  }
+  if (!isSneakAttackEligibleWeapon5e(params.attack)) {
+    return {
+      eligible: false,
+      diceCount,
+      diceExpr,
+      blockedReason: `【${params.attack.name}】不是灵巧或远程武器，无法触发偷袭`,
+    };
+  }
+  if (params.attackAdvMode === 'disadvantage') {
+    return {
+      eligible: false,
+      diceCount,
+      diceExpr,
+      blockedReason: '本次攻击处于劣势，5e 规则下无法触发偷袭',
+    };
+  }
+  if (params.attackAdvMode === 'advantage') {
+    return {
+      eligible: true,
+      diceCount,
+      diceExpr,
+      reason: '攻击具有优势',
+    };
+  }
+
+  // Check if a living non-incapacitated ally of the Rogue is within 5ft of target!
+  if (params.target && params.battleMap && params.combatants && params.combatants.length > 0) {
+    const tgtTok = findTokenForCombatant(params.target, params.battleMap.tokens);
+    if (tgtTok) {
+      const attackerSide = params.attacker?.type === 'monster' ? 'monster' : 'party';
+      const adjacentAlly = params.combatants.find((c) => {
+        if (c.id === params.attacker?.id || c.id === params.target?.id) return false;
+        const cSide = c.type === 'monster' ? 'monster' : 'party';
+        if (cSide !== attackerSide) return false;
+        if (isCombatantDead(c)) return false;
+        if (isCombatantIncapacitated(c.conditions, c.hp).incapacitated) return false;
+        const allyTok = findTokenForCombatant(c, params.battleMap!.tokens);
+        if (!allyTok) return false;
+        return calcTokenDistanceFt(allyTok, tgtTok, params.battleMap!.gridSize) <= 5;
+      });
+      if (adjacentAlly) {
+        return {
+          eligible: true,
+          diceCount,
+          diceExpr,
+          reason: `盟友【${adjacentAlly.name}】在目标 5 尺内夹击`,
+        };
+      }
+    }
+  }
+
+  return {
+    eligible: false,
+    diceCount,
+    diceExpr,
+    blockedReason: '本次攻击无优势，且目标 5 尺内无未失能盟友',
+  };
 }

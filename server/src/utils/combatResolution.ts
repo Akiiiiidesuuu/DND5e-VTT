@@ -5,6 +5,7 @@ import {
   buildInjuryNarrative,
   calcAbilityMod,
   calcTokenDistanceFt,
+  computeBlessBaneRollModifier5e,
   computeConcentrationDc,
   computeCoverBonus5e,
   computeHealthTier,
@@ -25,7 +26,15 @@ import {
   type ReactionSpellWindow,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
-import { allChannel, appendLog, broadcastCombat, dmChannel } from '../sockets/helpers.js';
+import {
+  allChannel,
+  appendLog,
+  broadcastCombat,
+  broadcastMap,
+  clearConcentrationLinks,
+  dmChannel,
+  syncMemberFromCombatant,
+} from '../sockets/helpers.js';
 
 export interface UndoSnapshot {
   token: string;
@@ -87,7 +96,8 @@ function pruneStores(): void {
 }
 
 export function getEffectiveAc(c: Combatant): number {
-  return (c.ac ?? 10) + (c.tempAcBonus ?? 0) + computeCoverBonus5e(c.cover);
+  const baseAc = c.wildShapeForm ? c.wildShapeForm.ac : (c.ac ?? 10);
+  return baseAc + (c.tempAcBonus ?? 0) + computeCoverBonus5e(c.cover);
 }
 
 /** Checks creature conditionImmunities before automatically applying a condition. */
@@ -162,9 +172,10 @@ export function applyConditionRespectingImmunity(
 
   const condSet = new Set<ConditionTag>(target.conditions);
   condSet.add(cond);
-  if (INCAPACITATING_CONDITIONS.includes(cond)) {
-    condSet.delete('专注');
+  if (cond === '妖火') {
+    condSet.delete('隐形');
   }
+  const brokeConc = INCAPACITATING_CONDITIONS.includes(cond) && condSet.delete('专注');
   target.conditions = Array.from(condSet);
   if ((cond === '被擒抱' || cond === '束缚') && !target.grappledBy) {
     const dcMatch = /DC\s*(\d+)/i.exec(effectName);
@@ -178,13 +189,13 @@ export function applyConditionRespectingImmunity(
   if (INCAPACITATING_CONDITIONS.includes(cond)) {
     releaseGrapplesHeldBy(io, room, target);
   }
+  if (brokeConc) {
+    clearConcentrationLinks(io, room, target, `陷入【${cond}】专注中断`);
+  }
 
   if (target.type === 'pc' && target.ownerClientId) {
+    syncMemberFromCombatant(io, room, target);
     const member = room.members[target.ownerClientId];
-    if (member?.characterSummary) {
-      member.characterSummary.conditions = target.conditions;
-      member.characterSummary.concentrating = target.conditions.includes('专注');
-    }
     if (member?.socketId) {
       io.to(member.socketId).emit('character:condition-delta', {
         add: [cond],
@@ -334,9 +345,101 @@ export function applyHpDeltaToCombatant(
   const prevTier = target.healthTier;
 
   if (effectiveDelta < 0) {
-    const dmgAmt = Math.abs(effectiveDelta);
+    let dmgAmt = Math.abs(effectiveDelta);
+
+    // 5e PHB p.67 Druid Wild Shape Beast HP Pool & Overflow Damage Carryover!
+    if (target.wildShapeForm && dmgAmt > 0) {
+      const ws = target.wildShapeForm;
+      const wsBefore = ws.hp;
+      const wsAbsorbed = Math.min(wsBefore, dmgAmt);
+      ws.hp = Math.max(0, wsBefore - wsAbsorbed);
+      const overflow = dmgAmt - wsAbsorbed;
+
+      const ownerMember = target.ownerClientId ? room.members[target.ownerClientId] : undefined;
+
+      if (ws.hp > 0) {
+        // Beast form absorbed all damage! Druid's real HP is untouched (Concentration check STILL applies if concentrating!).
+        broadcastCombat(io, room);
+        syncMemberFromCombatant(io, room, target);
+        if (ownerMember?.socketId) {
+          io.to(ownerMember.socketId).emit('character:wild-shape-updated', { form: ws });
+        }
+        appendLog(io, room, {
+          id: `ws-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '荒野形态承伤',
+          senderRole: 'DM',
+          content: `🐾【${target.name}（${ws.name}形态）】承受 ${dmgAmt} 点${opts?.damageType || ''}伤害：野兽 HP ${wsBefore} → ${ws.hp}/${ws.maxHp}（本体 HP 未受损）！`,
+        });
+        if (wasConcentrating) {
+          const dc = computeConcentrationDc(dmgAmt);
+          const promptPayload = {
+            targetClientId: target.ownerClientId,
+            combatantId: target.id,
+            characterName: target.name,
+            damage: dmgAmt,
+            dc,
+          };
+          if (ownerMember?.socketId) {
+            io.to(ownerMember.socketId).emit('concentration:prompt', promptPayload);
+          }
+          appendLog(io, room, {
+            id: `conc-ws-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'concentration',
+            visibility: 'public',
+            senderName: '规则提醒',
+            senderRole: 'DM',
+            title: `${target.name} 专注检定提醒`,
+            content: `${target.name}（${ws.name}形态）受到 ${dmgAmt} 点伤害，必须通过体质豁免（DC ${dc}）以维持专注！`,
+            meta: { concentrationDc: dc, targetClientId: target.ownerClientId },
+          });
+        }
+        return { appliedDelta: -dmgAmt };
+      }
+
+      // Beast HP reached 0 -> Revert to Druid form & carry over overflow damage to real HP!
+      const revertedBeastName = ws.name;
+      target.wildShapeForm = null;
+      const pcTok = findTokenForCombatant(target, room.battleMap.tokens);
+      if (pcTok && pcTok.sizeInCells !== 1) {
+        pcTok.sizeInCells = 1;
+        broadcastMap(io, room);
+      }
+      if (ownerMember?.socketId) {
+        io.to(ownerMember.socketId).emit('character:wild-shape-updated', { form: null });
+      }
+      appendLog(io, room, {
+        id: `ws-rev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '荒野形态解除',
+        senderRole: 'DM',
+        content:
+          overflow > 0
+            ? `💥【${target.name}】的【${revertedBeastName}】形态生命值归 0 强制解除变身！溢出 ${overflow} 点伤害转移至德鲁伊本体！`
+            : `🐾【${target.name}】的【${revertedBeastName}】形态生命值归 0，自动还原为本体形态（无溢出伤害）！`,
+      });
+      if (overflow <= 0) {
+        broadcastCombat(io, room);
+        syncMemberFromCombatant(io, room, target);
+        return { appliedDelta: -dmgAmt };
+      }
+      dmgAmt = overflow;
+      effectiveDelta = -overflow;
+    }
+
     if (oldHp === 0 && target.type === 'pc' && dmgAmt > 0) {
       zeroHpDeathSaveFails = opts?.isCrit ? 2 : 1;
+      const prevDs = target.deathSaves || { successes: 0, failures: 0, stable: false };
+      target.deathSaves = {
+        ...prevDs,
+        failures: Math.min(3, prevDs.failures + zeroHpDeathSaveFails),
+        stable: false,
+      };
     }
 
     const regen = target.statBlock?.regeneration;
@@ -358,6 +461,7 @@ export function applyHpDeltaToCombatant(
     }
     if (target.type === 'pc' && oldHp > 0 && remaining - oldHp >= maxHp && maxHp > 0) {
       massiveDamageKill = true;
+      target.deathSaves = { successes: 0, failures: 3, stable: false };
     }
     nextHp = Math.max(0, oldHp - remaining);
 
@@ -411,6 +515,7 @@ export function applyHpDeltaToCombatant(
     nextHp = Math.min(maxHp, oldHp + effectiveDelta);
     if (oldHp === 0 && nextHp > 0) {
       condSet.delete('昏迷');
+      target.deathSaves = { successes: 0, failures: 0, stable: false };
       // 5e Waking Up Turn Economy: if woken on own active turn while movement was 0 due to 昏迷, restore speed!
       const activeCmb =
         room.combat.activeTurnIndex >= 0
@@ -438,17 +543,14 @@ export function applyHpDeltaToCombatant(
   if (oldHp > 0 && nextHp === 0) {
     releaseGrapplesHeldBy(io, room, target);
   }
+  if (hpBrokeConcentration) {
+    clearConcentrationLinks(io, room, target, '生命值归 0 专注中断');
+  }
 
   if (target.type === 'pc' && target.ownerClientId) {
+    syncMemberFromCombatant(io, room, target);
     const member = room.members[target.ownerClientId];
     if (member) {
-      if (member.characterSummary) {
-        member.characterSummary.hp = nextHp;
-        member.characterSummary.maxHp = nextMaxHp;
-        member.characterSummary.tempHp = nextTemp;
-        member.characterSummary.concentrating = condSet.has('专注');
-        member.characterSummary.conditions = target.conditions;
-      }
       if (member.socketId) {
         io.to(member.socketId).emit('character:hp-synced', {
           hp: nextHp,
@@ -1033,8 +1135,9 @@ export function initiateSaveBatch(
         const saveBonus =
           (sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility])) +
           coverDex;
+        const bbMod = computeBlessBaneRollModifier5e(target.conditions);
         const roll = rollDiceExpression(
-          `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}`,
+          `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}${bbMod.exprSuffix}`,
           saveCheck.adv
         );
         rollTotal = roll.total;
@@ -1046,7 +1149,7 @@ export function initiateSaveBatch(
           visibility: target.isHidden ? 'dm' : 'public',
           senderName: target.name,
           senderRole: 'DM',
-          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}）`,
+          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}${bbMod.label ? ` · ${bbMod.label}` : ''}）`,
           roll,
           meta: { dcTarget: opts.saveDc, dcSuccess: success },
         });
@@ -1081,6 +1184,20 @@ export function initiateSaveBatch(
           opts.effectName
         );
         if (applied) {
+          // Link concentration debuffs (妖火, 灾祸, 麻痹, 魅惑, 束缚) to caster so breaking concentration auto-clears them!
+          if (
+            opts.applyConditionOnFail === '妖火' ||
+            opts.applyConditionOnFail === '灾祸' ||
+            /妖火|灾祸|定身|催眠/.test(opts.effectName)
+          ) {
+            const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
+            if (srcCmb) {
+              srcCmb.concentrationLinks = [
+                ...(srcCmb.concentrationLinks || []),
+                { targetCombatantId: target.id, condition: opts.applyConditionOnFail },
+              ];
+            }
+          }
           appendLog(io, room, {
             id: `moncond-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             timestamp: Date.now(),

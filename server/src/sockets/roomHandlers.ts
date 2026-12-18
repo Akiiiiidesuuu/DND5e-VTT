@@ -18,6 +18,7 @@ import {
   broadcastFullState,
   broadcastMap,
   broadcastMembers,
+  clearConcentrationLinks,
   dmChannel,
   getAuthorizedRoom,
   plChannel,
@@ -146,8 +147,9 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         if (summary.exhaustion !== undefined) c.exhaustion = summary.exhaustion;
         if (summary.cover !== undefined) c.cover = summary.cover;
         if (summary.concentrationSpell !== undefined) c.concentrationSpell = summary.concentrationSpell;
+        if (summary.deathSaves !== undefined) c.deathSaves = { ...summary.deathSaves };
         c.initBonus = summary.initBonus;
-        if (summary.speed && c.turnEconomy) {
+        if (summary.speed && c.turnEconomy && !c.wildShapeForm) {
           c.turnEconomy.maxMovement = summary.speed;
         }
         c.healthTier = computeHealthTier(summary.hp, summary.maxHp);
@@ -161,6 +163,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
           c.turnEconomy.movementRemaining = c.turnEconomy.maxMovement;
         }
 
+        const wasConc = c.conditions.includes('专注');
         const condSet = new Set<ConditionTag>(
           Array.isArray(summary.conditions)
             ? (summary.conditions as ConditionTag[])
@@ -172,6 +175,9 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
           condSet.delete('专注');
         }
         c.conditions = Array.from(condSet);
+        if (wasConc && !condSet.has('专注')) {
+          clearConcentrationLinks(io, room, c, '已结束专注');
+        }
         combatChanged = true;
 
         // If PC was concentrating and took HP damage (and still > 0 HP), trigger Concentration Check reminder

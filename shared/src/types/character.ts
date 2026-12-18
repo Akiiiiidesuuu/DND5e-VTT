@@ -1,5 +1,7 @@
 import type { ActionCostType } from './monster.js';
 
+import type { MonsterAction } from './monster.js';
+
 export type AbilityKey = 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
 export type ProficiencyLevel = 0 | 1 | 2; // 0: 未熟练, 1: 熟练(+PB), 2: 专精(+2*PB)
 export type HitDieSize = 6 | 8 | 10 | 12;
@@ -204,6 +206,20 @@ export interface DeathSavesState {
   stable: boolean;
 }
 
+export interface WildShapeFormState {
+  beastId: string;
+  name: string;
+  cr: string;
+  hp: number;
+  maxHp: number;
+  ac: number;
+  speed: number;
+  sizeInCells: 1 | 2;
+  abilities: { str: number; dex: number; con: number };
+  traits: Array<{ name: string; description: string }>;
+  actions: MonsterAction[];
+}
+
 export interface CharacterSheet {
   id: string;
   name: string;
@@ -261,6 +277,10 @@ export interface CharacterSheet {
   relentlessEnduranceUsed?: boolean;
   /** Structured equipment & battle consumables backpack */
   inventory?: InventoryItem[];
+  /** True once PL completes Character Builder (locks race/class/subclass/background/alignment in 5e rule mode) */
+  createdLocked?: boolean;
+  /** Active Druid Wild Shape beast form (temporary beast HP pool, beast AC/speed/attacks; overflow damage hits real HP) */
+  wildShapeForm?: WildShapeFormState | null;
   proficienciesText: string;
   equipment: string;
   featuresAndNotes: string;

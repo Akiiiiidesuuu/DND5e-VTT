@@ -11,6 +11,7 @@ export * from './constants/srdMonsters.js';
 export * from './constants/srdProgression.js';
 export * from './constants/srdFeatureActions.js';
 export * from './data/srdEquipment.js';
+export * from './data/srdWildShape.js';
 export * from './utils/diceParser.js';
 export * from './utils/healthTier.js';
 export * from './utils/rules5e.js';

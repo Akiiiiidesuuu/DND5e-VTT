@@ -56,6 +56,7 @@ import {
   type SpellLevel,
   type TargetDisposition5e,
   type TurnEconomy,
+  type WildShapeFormState,
 } from '@dnd-vtt/shared';
 import { getSocket } from './socket';
 
@@ -292,6 +293,8 @@ interface VttStore {
   reactionWindow: ReactionSpellWindow | null;
   absorbElementsCharge: { damageType: string; extraDice: string } | null;
   deathSaveRolledThisTurn: boolean;
+  sneakAttackUsedThisTurn: boolean;
+  wildShapeModalOpen: boolean;
   inspectedMonsterId: string | null;
   inspectedPlayerClientId: string | null;
   selectedTargetId: string | null;
@@ -332,6 +335,9 @@ interface VttStore {
   setReactionWindow: (win: ReactionSpellWindow | null) => void;
   setAbsorbElementsCharge: (c: { damageType: string; extraDice: string } | null) => void;
   setDeathSaveRolledThisTurn: (rolled: boolean) => void;
+  setSneakAttackUsedThisTurn: (used: boolean) => void;
+  setWildShapeModalOpen: (open: boolean) => void;
+  revertWildShape: () => void;
   canPlFreeEdit: () => boolean;
   updateHouseRules: (patch: Partial<RoomHouseRules>) => void;
   addInventoryItem: (item: Omit<InventoryItem, 'id'>) => void;
@@ -426,6 +432,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
   reactionWindow: null,
   absorbElementsCharge: null,
   deathSaveRolledThisTurn: false,
+  sneakAttackUsedThisTurn: false,
+  wildShapeModalOpen: false,
   inspectedMonsterId: null,
   inspectedPlayerClientId: null,
   selectedTargetId: null,
@@ -588,6 +596,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
               oaWindow: null,
               reactionWindow: null,
               deathSaveRolledThisTurn: false,
+              sneakAttackUsedThisTurn: false,
               bardicInspirationDie: syncedBardDie ?? null,
               activeCombatBuffs: {
                 ...state.activeCombatBuffs,
@@ -1102,6 +1111,28 @@ export const useVttStore = create<VttStore>((set, get) => ({
         );
       }
     );
+
+    socket.on(
+      'character:wild-shape-updated',
+      ({ form }: { form: WildShapeFormState | null }) => {
+        set((s) => {
+          const nextChar: CharacterSheet = {
+            ...s.character,
+            wildShapeForm: form,
+            updatedAt: Date.now(),
+          };
+          try {
+            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
+          } catch {
+            // ignore
+          }
+          return { character: nextChar };
+        });
+        if (!form) {
+          get().pushToast('💥 野兽形态生命值耗尽，已自动解除变身恢复本体！', 'warn');
+        }
+      }
+    );
   },
 
   setActiveTab: (activeTab) => set({ activeTab }),
@@ -1120,6 +1151,21 @@ export const useVttStore = create<VttStore>((set, get) => ({
   setReactionWindow: (reactionWindow) => set({ reactionWindow }),
   setAbsorbElementsCharge: (absorbElementsCharge) => set({ absorbElementsCharge }),
   setDeathSaveRolledThisTurn: (deathSaveRolledThisTurn) => set({ deathSaveRolledThisTurn }),
+  setSneakAttackUsedThisTurn: (sneakAttackUsedThisTurn) => set({ sneakAttackUsedThisTurn }),
+  setWildShapeModalOpen: (wildShapeModalOpen) => set({ wildShapeModalOpen }),
+  revertWildShape: () => {
+    const state = get();
+    if (!state.character.wildShapeForm) return;
+    if (!state.tryConsumeMyAction('bonus')) return;
+    const prevName = state.character.wildShapeForm.name;
+    state.updateCharacter((prev) => ({
+      ...prev,
+      wildShapeForm: null,
+    }));
+    const myId = state.findMyPcCombatantId();
+    getSocket().emit('combat:wild-shape', { action: 'revert', combatantId: myId });
+    state.pushToast(`🌿 已消耗附赠动作解除【${prevName}】形态，恢复本体！`, 'gold');
+  },
   setInspectedPlayerClientId: (inspectedPlayerClientId) => set({ inspectedPlayerClientId }),
   canPlFreeEdit: () => {
     const s = get();
@@ -1647,6 +1693,12 @@ export const useVttStore = create<VttStore>((set, get) => ({
       }
     }
 
+    // Druid Wild Shape: open Beast Form Picker Modal BEFORE spending action/resource!
+    if (inferredKind === 'wildShape') {
+      set({ wildShapeModalOpen: true });
+      return;
+    }
+
     // Strictly enforce action economy lock in combat!
     if (!state.tryConsumeMyAction(inferredCost)) {
       return;
@@ -1794,15 +1846,6 @@ export const useVttStore = create<VttStore>((set, get) => ({
         content: `${character.name} 发动【引导神力】（驱散不死生物 / 领域神力 · 感知豁免 DC ${dc}）！`,
       });
       state.pushToast(`✨ 引导神力发动（豁免 DC ${dc}）`, 'gold');
-      return;
-    }
-
-    if (inferredKind === 'wildShape') {
-      socket.emit('log:system-note', {
-        title: '荒野形态',
-        content: `${character.name} 消耗 1 次【荒野形态】变身为野兽形态！`,
-      });
-      state.pushToast('🐺 已发动荒野形态！', 'gold');
       return;
     }
 
@@ -2606,6 +2649,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
       resistances: mergedResistances,
       immunities: traits.immunities,
       vulnerabilities: traits.vulnerabilities,
+      deathSaves: character.deathSaves,
+      wildShapeName: character.wildShapeForm?.name,
+      wildShapeHp: character.wildShapeForm?.hp,
+      wildShapeMaxHp: character.wildShapeForm?.maxHp,
     });
     if (get().role === 'PL') {
       getSocket().emit('character:sync-sheet', { sheet: character });

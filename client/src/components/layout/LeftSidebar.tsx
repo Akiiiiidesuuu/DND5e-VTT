@@ -161,8 +161,23 @@ export const LeftSidebar: React.FC = () => {
                     <>
                       {m.characterSummary ? (
                         <span className="font-mono text-[10px] text-slate-400">
+                          {m.characterSummary.wildShapeName ? (
+                            <span className="mr-1 text-emerald-300">
+                              🐺{m.characterSummary.wildShapeName} {m.characterSummary.wildShapeHp}/
+                              {m.characterSummary.wildShapeMaxHp} ·
+                            </span>
+                          ) : null}
                           HP {m.characterSummary.hp}/{m.characterSummary.maxHp} · AC{' '}
                           {m.characterSummary.ac + (m.characterSummary.tempAcBonus || 0)}
+                          {m.characterSummary.hp <= 0 && m.characterSummary.deathSaves ? (
+                            <span className="ml-1 text-rose-300">
+                              {m.characterSummary.deathSaves.failures >= 3
+                                ? '☠️'
+                                : m.characterSummary.deathSaves.stable
+                                  ? '🩹'
+                                  : `✓${m.characterSummary.deathSaves.successes}✗${m.characterSummary.deathSaves.failures}`}
+                            </span>
+                          ) : null}
                         </span>
                       ) : (
                         <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">

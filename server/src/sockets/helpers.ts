@@ -1,5 +1,5 @@
 import type { Server, Socket } from 'socket.io';
-import type { LogEntry, MemberRole, ServerRoomState } from '@dnd-vtt/shared';
+import type { Combatant, LogEntry, MemberRole, ServerRoomState } from '@dnd-vtt/shared';
 import {
   sanitizeCombatForRole,
   sanitizeMapForRole,
@@ -108,4 +108,115 @@ export function broadcastMembers(io: Server, room: ServerRoomState): void {
 export function broadcastFullState(io: Server, room: ServerRoomState): void {
   io.to(dmChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'DM'));
   io.to(plChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'PL'));
+}
+
+/**
+ * Authoritatively synchronizes a PC Combatant's live HP/MaxHP/TempHP/AC/Conditions/DeathSaves/WildShape
+ * back to `room.members[ownerClientId].characterSummary` (and `characterSheet` if present) and
+ * broadcasts `room:members-updated` so LeftSidebar Online Members ALWAYS matches InitiativeTracker!
+ */
+export function syncMemberFromCombatant(
+  io: Server,
+  room: ServerRoomState,
+  combatant: Combatant,
+  opts?: { broadcast?: boolean }
+): void {
+  if (combatant.type !== 'pc' || !combatant.ownerClientId) return;
+  const member = room.members[combatant.ownerClientId];
+  if (!member) return;
+
+  if (member.characterSummary) {
+    if (combatant.name) member.characterSummary.name = combatant.name;
+    if (combatant.hp !== undefined) member.characterSummary.hp = combatant.hp;
+    if (combatant.maxHp !== undefined) member.characterSummary.maxHp = combatant.maxHp;
+    if (combatant.tempHp !== undefined) member.characterSummary.tempHp = combatant.tempHp;
+    if (combatant.ac !== undefined) member.characterSummary.ac = combatant.ac;
+    if (combatant.tempAcBonus !== undefined) {
+      member.characterSummary.tempAcBonus = combatant.tempAcBonus;
+    }
+    member.characterSummary.conditions = [...combatant.conditions];
+    member.characterSummary.concentrating = combatant.conditions.includes('专注');
+    if (combatant.cover !== undefined) member.characterSummary.cover = combatant.cover;
+    if (combatant.exhaustion !== undefined) member.characterSummary.exhaustion = combatant.exhaustion;
+    if (combatant.deathSaves !== undefined) {
+      member.characterSummary.deathSaves = { ...combatant.deathSaves };
+    }
+    if (combatant.wildShapeForm) {
+      member.characterSummary.wildShapeName = combatant.wildShapeForm.name;
+      member.characterSummary.wildShapeHp = combatant.wildShapeForm.hp;
+      member.characterSummary.wildShapeMaxHp = combatant.wildShapeForm.maxHp;
+    } else {
+      member.characterSummary.wildShapeName = undefined;
+      member.characterSummary.wildShapeHp = undefined;
+      member.characterSummary.wildShapeMaxHp = undefined;
+    }
+  }
+
+  if (member.characterSheet) {
+    if (combatant.hp !== undefined) member.characterSheet.hp.current = combatant.hp;
+    if (combatant.maxHp !== undefined) member.characterSheet.hp.max = combatant.maxHp;
+    if (combatant.tempHp !== undefined) member.characterSheet.hp.temp = combatant.tempHp;
+    member.characterSheet.conditions = [...combatant.conditions];
+    member.characterSheet.concentrating = combatant.conditions.includes('专注');
+    if (combatant.deathSaves !== undefined) {
+      member.characterSheet.deathSaves = { ...combatant.deathSaves };
+    }
+    member.characterSheet.wildShapeForm = combatant.wildShapeForm ?? null;
+  }
+
+  if (opts?.broadcast !== false) {
+    broadcastMembers(io, room);
+  }
+}
+
+/**
+ * Automatically removes all concentration-linked conditions (e.g. 妖火, 祝福, 灾祸, 隐形)
+ * applied by `caster` when `caster` breaks or drops Concentration!
+ */
+export function clearConcentrationLinks(
+  io: Server,
+  room: ServerRoomState,
+  caster: Combatant,
+  reason?: string
+): void {
+  const links = caster.concentrationLinks;
+  if (!links || links.length === 0) return;
+  caster.concentrationLinks = [];
+
+  const clearedDescriptions: string[] = [];
+  let membersTouched = false;
+
+  for (const link of links) {
+    const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
+    if (!tgt) continue;
+    if (!tgt.conditions.includes(link.condition)) continue;
+    tgt.conditions = tgt.conditions.filter((c) => c !== link.condition);
+    clearedDescriptions.push(`${tgt.name}【${link.condition}】`);
+    if (tgt.type === 'pc' && tgt.ownerClientId) {
+      syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+      membersTouched = true;
+      const m = room.members[tgt.ownerClientId];
+      if (m?.socketId) {
+        io.to(m.socketId).emit('character:condition-delta', {
+          add: [],
+          remove: [link.condition],
+          conditions: tgt.conditions,
+        });
+      }
+    }
+  }
+
+  if (clearedDescriptions.length > 0) {
+    broadcastCombat(io, room);
+    if (membersTouched) broadcastMembers(io, room);
+    appendLog(io, room, {
+      id: `conc-clr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: 'public',
+      senderName: '专注法术结束',
+      senderRole: 'DM',
+      content: `💨【${caster.name}】${reason || '专注中断'}，已自动解除关联效果：${clearedDescriptions.join('、')}！`,
+    });
+  }
 }
