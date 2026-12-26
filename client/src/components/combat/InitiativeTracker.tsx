@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
   Crosshair,
@@ -49,6 +49,31 @@ export const InitiativeTracker: React.FC = () => {
   const [conditionMenuId, setConditionMenuId] = useState<string | null>(null);
   const [actionMenuId, setActionMenuId] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!actionMenuId && !conditionMenuId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (actionMenuId && !target?.closest('[data-init-action-menu]')) {
+        setActionMenuId(null);
+      }
+      if (conditionMenuId && !target?.closest('[data-init-cond-menu]')) {
+        setConditionMenuId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActionMenuId(null);
+        setConditionMenuId(null);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [actionMenuId, conditionMenuId]);
+
   const socket = getSocket();
 
   const isMyPcInCombat = combat.combatants.some(
@@ -82,7 +107,8 @@ export const InitiativeTracker: React.FC = () => {
   const handleAdjustHp = (c: Combatant, delta: number) => {
     if (c.hp === undefined) return;
     const maxHp = c.maxHp ?? c.hp;
-    const nextHp = Math.max(0, Math.min(maxHp + 50, c.hp + delta));
+    const ceiling = Math.max(maxHp, c.hp);
+    const nextHp = Math.max(0, delta > 0 ? Math.min(ceiling, c.hp + delta) : c.hp + delta);
     socket.emit('combat:update-combatant', {
       combatantId: c.id,
       patch: { hp: nextHp },
@@ -361,6 +387,7 @@ export const InitiativeTracker: React.FC = () => {
                   {canEdit && (
                     <button
                       type="button"
+                      data-init-cond-menu
                       onClick={() =>
                         setConditionMenuId(conditionMenuId === c.id ? null : c.id)
                       }
@@ -371,7 +398,7 @@ export const InitiativeTracker: React.FC = () => {
                     </button>
                   )}
                   {role === 'DM' && (
-                    <div className="relative">
+                    <div className="relative" data-init-action-menu>
                       <button
                         type="button"
                         onClick={() => setActionMenuId(actionMenuId === c.id ? null : c.id)}
@@ -614,7 +641,10 @@ export const InitiativeTracker: React.FC = () => {
 
               {/* Condition Tag Picker */}
               {conditionMenuId === c.id && canEdit && (
-                <div className="mt-2 rounded-lg border border-obsidian-700 bg-obsidian-950 p-2">
+                <div
+                  data-init-cond-menu
+                  className="mt-2 rounded-lg border border-obsidian-700 bg-obsidian-950 p-2"
+                >
                   <div className="mb-1 text-[10px] text-slate-400">
                     状态标签（点击切换）：
                   </div>

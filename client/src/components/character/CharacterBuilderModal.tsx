@@ -284,27 +284,19 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       inventory: starterInventory,
     } as CharacterSheet;
     const eqDerived = computeEquipmentDerivedStats5e(draftForDerived);
-    const finalStartingAc =
-      (eqDerived.computedAc ?? computedStartingAc) + (stylePreset?.acBonus || 0);
+    const finalStartingAc = eqDerived.computedAc ?? computedStartingAc;
 
     // Combine equipped weapon attacks with any class default spell/unarmed attacks (deduped by name)
+    // V24: Archery (+2 ranged hit) is dynamically calculated by resolveWeaponAttackProfile5e — do NOT bake into extraAtkBonus!
     const equippedAtks = eqDerived.equippedWeaponAttacks.map((a) => ({
       ...a,
       actionCost: a.actionCost || ('action' as const),
-      extraAtkBonus:
-        stylePreset?.id === 'archery' && a.attackType === 'ranged'
-          ? (a.extraAtkBonus || 0) + 2
-          : a.extraAtkBonus,
     }));
     const extraDefaults = selectedClass.defaultAttacks
       .filter((def) => !equippedAtks.some((eq) => eq.name === def.name))
       .map((a, i) => ({
         ...a,
         actionCost: a.actionCost || ('action' as const),
-        extraAtkBonus:
-          stylePreset?.id === 'archery' && a.attackType === 'ranged'
-            ? (a.extraAtkBonus || 0) + 2
-            : a.extraAtkBonus,
         id: `atk-${Date.now()}-${i}`,
       }));
 

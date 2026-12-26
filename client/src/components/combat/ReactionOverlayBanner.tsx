@@ -2,7 +2,10 @@ import React from 'react';
 import { Shield, Sparkles, X } from 'lucide-react';
 import {
   calcAbilityMod,
+  formatSigned,
   getSuperiorityDie,
+  inferAttackRangeFt,
+  resolveWeaponAttackProfile5e,
   type CharacterSpell,
   type InventoryItem,
   type SpellLevel,
@@ -18,6 +21,8 @@ export const ReactionOverlayBanner: React.FC = () => {
     reactionWindow,
     setReactionWindow,
     setAbsorbElementsCharge,
+    setActiveStrikeQueue,
+    setSelectedTargetId,
     updateCharacter,
     consumeInventoryItem,
     canAffordMyAction,
@@ -188,7 +193,7 @@ export const ReactionOverlayBanner: React.FC = () => {
     } else if (kind === 'deflect_missiles') {
       if (
         (character.className.includes('武僧') && character.level >= 3) ||
-        acts.some((a) => a.id === 'monk-deflect-missiles')
+        acts.some((a) => a.id === 'monk-deflect-missiles' || a.id === 'monk-deflect')
       ) {
         classMatches.push(kind);
       }
@@ -308,8 +313,13 @@ export const ReactionOverlayBanner: React.FC = () => {
   const triggerClassReaction = (
     kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'
   ) => {
+    if (!canAffordMyAction('reaction')) {
+      pushToast('🚫 本回合反应已耗尽！', 'error');
+      return;
+    }
     const dexMod = calcAbilityMod(character.abilities.dex);
     const supDie = getSuperiorityDie(character.level);
+    const atkCmbId = reactionWindow.attackerCombatantId;
     if (kind === 'bm_parry' || kind === 'bm_riposte') {
       const supRes = (character.resources || []).find((r) => r.name.includes('卓越骰'));
       if (!supRes || supRes.current <= 0) {
@@ -329,7 +339,7 @@ export const ReactionOverlayBanner: React.FC = () => {
         spellKind: kind,
         casterCombatantId: myPcCombatant?.id,
         casterName: character.name,
-        attackerCombatantId: reactionWindow.attackerCombatantId,
+        attackerCombatantId: atkCmbId,
         attackerName: reactionWindow.attackerName,
         damageAmount: reactionWindow.damageAmount,
         damageType: reactionWindow.damageType,
@@ -346,7 +356,40 @@ export const ReactionOverlayBanner: React.FC = () => {
           } else if (kind === 'bm_parry') {
             pushToast(`⚔️ 战技招架减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
           } else if (kind === 'bm_riposte') {
-            pushToast('⚔️ 战技反击已触发！请在日志/快捷栏结算近战攻击！', 'gold');
+            // V24: Restore automated Riposte Strike Queue targeting the melee attacker!
+            const meleeAtk =
+              (character.attacks || []).find((a) => a.attackType === 'melee') ||
+              (character.attacks || [])[0];
+            if (atkCmbId) {
+              setSelectedTargetId(atkCmbId);
+            }
+            if (meleeAtk) {
+              const prof = resolveWeaponAttackProfile5e(character, meleeAtk);
+              const dmgExpr =
+                prof.effectiveDamageBonus === 0
+                  ? prof.effectiveDamageDiceExpr
+                  : `${prof.effectiveDamageDiceExpr}${formatSigned(prof.effectiveDamageBonus)}`;
+              setActiveStrikeQueue({
+                id: `riposte-${Date.now()}`,
+                kind: 'riposte',
+                label: `战技反击 · ${meleeAtk.name}`,
+                remaining: 1,
+                total: 1,
+                attackBonus: prof.effectiveAttackBonus,
+                damageExpr: dmgExpr,
+                damageType: meleeAtk.damageType,
+                range: inferAttackRangeFt(meleeAtk),
+                isMelee: true,
+                isWeaponAttack: true,
+                autoAttachRider: { label: '反击卓越骰', extraDice: `1d${supDie}` },
+              });
+              pushToast(
+                `⚔️ 战技反击已就绪（自动锁定目标并附加 +1d${supDie}）！请在上方战斗条点击「掷命中」！`,
+                'gold'
+              );
+            } else {
+              pushToast('⚔️ 战技反击已触发！', 'gold');
+            }
           }
         }
       }

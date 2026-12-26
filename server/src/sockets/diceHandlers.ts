@@ -9,6 +9,7 @@ import {
   rollDiceExpression,
   type AbilityKey,
   type AdvantageMode,
+  type AoeTemplateGeometry,
   type ConditionTag,
   type LogEntry,
   type ReactionSpellWindow,
@@ -26,6 +27,7 @@ import {
   applyConditionRespectingImmunity,
   applyDamageToSaveBatch,
   applyHpDeltaToCombatant,
+  collectAoeCombatantIds,
   getEffectiveAc,
   initiateSaveBatch,
   pushCombatantTokenAway,
@@ -120,7 +122,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         if (meta && targetCombatant) {
           meta.targetName = targetCombatant.name;
           if (meta.isAttack && targetCombatant.ac !== undefined) {
-            const effectiveAc = getEffectiveAc(targetCombatant);
+            const effectiveAc = getEffectiveAc(targetCombatant, {
+              ignoreCover: Boolean(meta.ignoreCover),
+            });
             meta.attackRollTotal = result.total;
             meta.attackHit = result.isCritSuccess
               ? true
@@ -130,50 +134,142 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
-        // Consume one-shot Help distraction on target & break attacker's Hide upon making an attack roll!
-        if (meta?.isAttack && !isSecret) {
+        // Consume one-shot Help distraction / Vicious Mockery / break Hide & regular Invisibility!
+        if ((meta?.isAttack || meta?.isSpellCast) && !isSecret) {
           let combatFlagsChanged = false;
-          const attackerSide: 'party' | 'monster' =
-            session.role === 'PL'
-              ? 'party'
-              : room.combat.combatants.find((c) => c.name === (payload.senderOverride || session.nickname))?.type === 'monster'
-                ? 'monster'
-                : 'party';
-          if (targetCombatant?.helpedBy && targetCombatant.helpedBy.bySide === attackerSide) {
-            targetCombatant.helpedBy = undefined;
-            combatFlagsChanged = true;
-          }
-          // Consume one-shot Guiding Bolt (曳光) advantage on target once attacked!
-          if (targetCombatant?.conditions.includes('曳光')) {
-            targetCombatant.conditions = targetCombatant.conditions.filter((c) => c !== '曳光');
-            syncMemberFromCombatant(io, room, targetCombatant);
-            combatFlagsChanged = true;
-          }
-          // Apply Guiding Bolt (曳光) mark automatically when Guiding Bolt hits!
-          if (meta.attackHit && targetCombatant && /曳光弹|guiding\s*bolt/i.test(payload.label || '')) {
-            if (!targetCombatant.conditions.includes('曳光')) {
-              targetCombatant.conditions = [...targetCombatant.conditions, '曳光'];
-              syncMemberFromCombatant(io, room, targetCombatant);
-              combatFlagsChanged = true;
-              appendLog(io, room, {
-                id: `gb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                timestamp: Date.now(),
-                kind: 'system',
-                visibility: targetCombatant.isHidden ? 'dm' : 'public',
-                senderName: '法术造优',
-                senderRole: session.role,
-                content: `✨【${targetCombatant.name}】被曳光弹辉光笼罩（挂载【曳光】），下一次针对它的攻击检定自动获得优势！`,
-              });
-            }
-          }
           const attackerCmb = room.combat.combatants.find(
             (c) =>
+              (meta.attackerCombatantId && c.id === meta.attackerCombatantId) ||
               (session.role === 'PL' && c.ownerClientId === session.clientId) ||
               c.name === (payload.senderOverride || session.nickname)
           );
-          if (attackerCmb?.hiddenStealth !== undefined) {
-            attackerCmb.hiddenStealth = undefined;
+
+          // V24: 5e Regular Invisibility breaks immediately upon attacking or casting a spell (Greater Invisibility persists!)
+          if (
+            attackerCmb &&
+            attackerCmb.conditions.includes('隐形') &&
+            attackerCmb.invisibilityKind !== 'greater'
+          ) {
+            attackerCmb.conditions = attackerCmb.conditions.filter((c) => c !== '隐形');
+            attackerCmb.invisibilityKind = undefined;
+            syncMemberFromCombatant(io, room, attackerCmb);
+            if (attackerCmb.type === 'pc' && attackerCmb.ownerClientId) {
+              const m = room.members[attackerCmb.ownerClientId];
+              if (m?.socketId) {
+                io.to(m.socketId).emit('character:condition-delta', {
+                  add: [],
+                  remove: ['隐形'],
+                  conditions: attackerCmb.conditions,
+                });
+              }
+            }
             combatFlagsChanged = true;
+            appendLog(io, room, {
+              id: `invis-brk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: 'public',
+              senderName: '隐形术结束',
+              senderRole: session.role,
+              content: `👁️【${attackerCmb.name}】发动${meta.isAttack ? '攻击' : '施法'}，【隐形术】自动失效并现出身形！`,
+            });
+          }
+
+          if (meta.isAttack) {
+            if (attackerCmb?.nextAttackDisadvantage) {
+              attackerCmb.nextAttackDisadvantage = false;
+              combatFlagsChanged = true;
+            }
+            const attackerSide: 'party' | 'monster' =
+              session.role === 'PL'
+                ? 'party'
+                : attackerCmb?.type === 'monster'
+                  ? 'monster'
+                  : 'party';
+            if (targetCombatant?.helpedBy && targetCombatant.helpedBy.bySide === attackerSide) {
+              targetCombatant.helpedBy = undefined;
+              combatFlagsChanged = true;
+            }
+            // Consume one-shot Guiding Bolt (曳光) advantage on target once attacked!
+            if (targetCombatant?.conditions.includes('曳光')) {
+              targetCombatant.conditions = targetCombatant.conditions.filter((c) => c !== '曳光');
+              syncMemberFromCombatant(io, room, targetCombatant);
+              if (targetCombatant.type === 'pc' && targetCombatant.ownerClientId) {
+                const m = room.members[targetCombatant.ownerClientId];
+                if (m?.socketId) {
+                  io.to(m.socketId).emit('character:condition-delta', {
+                    add: [],
+                    remove: ['曳光'],
+                    conditions: targetCombatant.conditions,
+                  });
+                }
+              }
+              combatFlagsChanged = true;
+            }
+            // Apply Guiding Bolt (曳光) mark automatically when Guiding Bolt hits!
+            if (meta.attackHit && targetCombatant && /曳光弹|guiding\s*bolt/i.test(payload.label || '')) {
+              if (!targetCombatant.conditions.includes('曳光')) {
+                targetCombatant.conditions = [...targetCombatant.conditions, '曳光'];
+                syncMemberFromCombatant(io, room, targetCombatant);
+                combatFlagsChanged = true;
+                appendLog(io, room, {
+                  id: `gb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  timestamp: Date.now(),
+                  kind: 'system',
+                  visibility: targetCombatant.isHidden ? 'dm' : 'public',
+                  senderName: '法术造优',
+                  senderRole: session.role,
+                  content: `✨【${targetCombatant.name}】被曳光弹辉光笼罩（挂载【曳光】），下一次针对它的攻击检定自动获得优势！`,
+                });
+              }
+            }
+            // V24: Ray of Frost (-10ft speed) & Chill Touch (no healing) cantrip riders on hit!
+            if (meta.attackHit && targetCombatant && /冷冻射线|ray\s*of\s*frost/i.test(payload.label || '')) {
+              if (targetCombatant.turnEconomy) {
+                targetCombatant.turnEconomy.movementRemaining = Math.max(
+                  0,
+                  targetCombatant.turnEconomy.movementRemaining - 10
+                );
+              }
+              combatFlagsChanged = true;
+              appendLog(io, room, {
+                id: `rof-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                timestamp: Date.now(),
+                kind: 'system',
+                visibility: targetCombatant.isHidden ? 'dm' : 'public',
+                senderName: '戏法特效',
+                senderRole: session.role,
+                content: `❄️【${targetCombatant.name}】被【冷冻射线】寒霜减速，移速降低 10 尺！`,
+              });
+            }
+            if (meta.attackHit && targetCombatant && /颤栗之触|chill\s*touch/i.test(payload.label || '')) {
+              targetCombatant.noHealUntilNextTurn = true;
+              combatFlagsChanged = true;
+              appendLog(io, room, {
+                id: `ct-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                timestamp: Date.now(),
+                kind: 'system',
+                visibility: targetCombatant.isHidden ? 'dm' : 'public',
+                senderName: '戏法特效',
+                senderRole: session.role,
+                content: `💀【${targetCombatant.name}】被【颤栗之触】幽灵之手缠绕，下回合前无法恢复生命值！`,
+              });
+            }
+            // V24: Warlock Repelling Blast invocation — push target 10ft away on Eldritch Blast hit!
+            if (meta.attackHit && targetCombatant && meta.repellingPushFt && meta.repellingPushFt > 0) {
+              pushCombatantTokenAway(
+                io,
+                room,
+                attackerCmb?.name || payload.senderOverride || session.nickname,
+                targetCombatant,
+                meta.repellingPushFt,
+                '斥力魔爆'
+              );
+            }
+            if (attackerCmb?.hiddenStealth !== undefined) {
+              attackerCmb.hiddenStealth = undefined;
+              combatFlagsChanged = true;
+            }
           }
           if (combatFlagsChanged) {
             broadcastCombat(io, room);
@@ -424,6 +520,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                     meta.isMagicalOrSilvered ??
                     isAttackMagicalOrSilvered5e(payload.label || '', meta.damageType),
                   attackIsRanged: meta.attackIsRanged,
+                  attackIsMelee: meta.attackIsMelee,
                   attackerCombatantId: dmgAttacker?.id,
                   attackerName: dmgAttacker?.name || entry.senderName,
                 }
@@ -674,18 +771,21 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
     });
   });
 
-  // Direct non-roll target effects (e.g. Lay on Hands fixed heal, Hold Person save-only, Turn Undead, Stunning Strike)
+  // Direct non-roll target effects (e.g. Lay on Hands fixed heal, Hold Person save-only, Turn Undead, Stunning Strike, Haste, Agathys)
   socket.on(
     'combat:apply-target-effect',
     (payload: {
       targetCombatantId: string;
-      kind: 'heal' | 'damage' | 'save_only' | 'condition' | 'temp_hp' | 'remove_condition';
+      kind: 'heal' | 'damage' | 'save_only' | 'condition' | 'temp_hp' | 'remove_condition' | 'haste' | 'agathys';
       amount?: number;
       effectName: string;
       sourceName?: string;
       saveAbility?: AbilityKey;
       saveDc?: number;
       condition?: ConditionTag;
+      invisibilityKind?: 'normal' | 'greater';
+      wakeOnDamage?: boolean;
+      endOfTurnSave?: { condition: ConditionTag; saveAbility: AbilityKey; saveDc: number };
     }) => {
       const ctx = getAuthorizedRoom(socket);
       if (!ctx || !payload?.targetCombatantId) return;
@@ -698,14 +798,71 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         applyHpDeltaToCombatant(io, room, target, payload.amount, payload.effectName);
       } else if (payload.kind === 'damage' && payload.amount && payload.amount > 0) {
         applyHpDeltaToCombatant(io, room, target, -payload.amount, payload.effectName);
+      } else if (payload.kind === 'agathys' && payload.amount && payload.amount > 0) {
+        const nextTemp = Math.max(target.tempHp || 0, payload.amount);
+        target.tempHp = nextTemp;
+        target.armorOfAgathys = { coldDamage: payload.amount };
+        syncMemberFromCombatant(io, room, target);
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const member = room.members[target.ownerClientId];
+          if (member?.socketId) {
+            io.to(member.socketId).emit('character:hp-synced', {
+              hp: target.hp ?? 0,
+              tempHp: nextTemp,
+              conditions: target.conditions,
+              delta: 0,
+              reason: `艾嘉西斯之铠赋予 ${payload.amount} 点临时 HP 与 ${payload.amount} 点近战寒冷反伤`,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `agathys-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '艾嘉西斯之铠',
+          senderRole: session.role,
+          content: `❄️【${target.name}】覆上寒冰护铠，获得 ${payload.amount} 点临时 HP（存续期间近战击中者自动受到 ${payload.amount} 点寒冷反伤）！`,
+        });
+      } else if (payload.kind === 'haste') {
+        target.hasteActive = true;
+        target.hasteLethargy = false;
+        const hasteBuff = {
+          id: `haste-${Date.now()}`,
+          name: '加速术',
+          polarity: 'buff' as const,
+          acBonus: 2,
+          durationMode: 'concentration' as const,
+          note: 'AC +2、敏豁优势、移速翻倍、每回合额外 +1 动作（结束时 1 回合虚弱）',
+        };
+        target.customBuffs = [
+          ...(target.customBuffs || []).filter((b) => !/加速术/.test(b.name)),
+          hasteBuff,
+        ];
+        if (target.turnEconomy) {
+          target.turnEconomy.actions += 1;
+          target.turnEconomy.movementRemaining += target.turnEconomy.maxMovement;
+        }
+        syncMemberFromCombatant(io, room, target);
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `haste-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '加速术',
+          senderRole: session.role,
+          content: `⚡【${sourceName}】对【${target.name}】施放【加速术】：AC +2、敏捷豁免优势、移速翻倍且每回合额外 +1 动作！`,
+        });
       } else if (payload.kind === 'temp_hp' && payload.amount && payload.amount > 0) {
         // 5e Temp HP does not stack; take the higher value
         const nextTemp = Math.max(target.tempHp || 0, payload.amount);
         target.tempHp = nextTemp;
+        syncMemberFromCombatant(io, room, target);
         broadcastCombat(io, room);
         if (target.type === 'pc' && target.ownerClientId) {
           const member = room.members[target.ownerClientId];
-          if (member?.characterSummary) member.characterSummary.tempHp = nextTemp;
           if (member?.socketId) {
             io.to(member.socketId).emit('character:hp-synced', {
               hp: target.hp ?? 0,
@@ -726,11 +883,14 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           content: `🛡️ ${sourceName} 发动【${payload.effectName}】，【${target.name}】获得 ${payload.amount} 点临时生命值（当前临时 HP：${nextTemp}）！`,
         });
       } else if (payload.kind === 'remove_condition' && payload.condition) {
+        const wasConc = payload.condition === '专注' && target.conditions.includes('专注');
         target.conditions = target.conditions.filter((t) => t !== payload.condition);
+        if (payload.condition === '隐形') target.invisibilityKind = undefined;
+        if (wasConc) clearConcentrationLinks(io, room, target, `${payload.effectName}解除了专注`);
+        syncMemberFromCombatant(io, room, target);
         broadcastCombat(io, room);
         if (target.type === 'pc' && target.ownerClientId) {
           const member = room.members[target.ownerClientId];
-          if (member?.characterSummary) member.characterSummary.conditions = target.conditions;
           if (member?.socketId) {
             io.to(member.socketId).emit('character:condition-delta', {
               add: [],
@@ -765,6 +925,22 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           payload.effectName
         );
         if (applied) {
+          if (payload.condition === '隐形' && payload.invisibilityKind) {
+            target.invisibilityKind = payload.invisibilityKind;
+          }
+          if (payload.wakeOnDamage) {
+            target.wakeOnDamage = true;
+          }
+          if (payload.endOfTurnSave) {
+            target.endOfTurnSaves = [
+              ...(target.endOfTurnSaves || []).filter(
+                (s) => s.condition !== payload.endOfTurnSave!.condition
+              ),
+              { ...payload.endOfTurnSave, sourceName: payload.effectName },
+            ];
+          }
+          syncMemberFromCombatant(io, room, target);
+          broadcastCombat(io, room);
           appendLog(io, room, {
             id: `cond-add-${Date.now()}`,
             timestamp: Date.now(),
@@ -797,19 +973,46 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         reduceMaxHpOnFail?: boolean;
         reduceMaxHpAmount?: number;
         contestedKind?: 'grapple' | 'shove';
+        aoeGeometry?: AoeTemplateGeometry;
+        aoeExcludeCasterId?: string;
+        aoeDispositionFilter?: 'enemy' | 'ally' | 'ally_other' | 'any';
       },
-      ack?: (res: { ok: boolean; batchId?: string; error?: string }) => void
+      ack?: (res: { ok: boolean; batchId?: string; hiddenCaughtCount?: number; error?: string }) => void
     ) => {
       const ctx = getAuthorizedRoom(socket);
-      if (!ctx || !payload?.targetCombatantIds?.length) {
+      if (!ctx || (!payload?.targetCombatantIds?.length && !payload?.aoeGeometry)) {
         ack?.({ ok: false, error: '请先锁定至少一个目标' });
         return;
       }
       const { room, session } = ctx;
+      const aoeMerged = collectAoeCombatantIds(
+        room,
+        payload.targetCombatantIds || [],
+        payload.aoeGeometry,
+        {
+          excludeCasterId: payload.aoeExcludeCasterId,
+          dispositionFilter: payload.aoeDispositionFilter,
+        }
+      );
+      if (aoeMerged.targetIds.length === 0) {
+        ack?.({ ok: false, error: '范围内未命中有效目标' });
+        return;
+      }
+      if (aoeMerged.hiddenCaughtCount > 0) {
+        appendLog(io, room, {
+          id: `aoe-hid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'dm',
+          senderName: 'AoE 盲打补判',
+          senderRole: 'DM',
+          content: `🎯【${payload.effectName}】范围模板额外波及了 ${aoeMerged.hiddenCaughtCount} 名隐藏/隐形单位，已自动纳入豁免批次（对 PL 隐藏身份防剧透）。`,
+        });
+      }
       const batch = initiateSaveBatch(io, room, socket.id, {
         sourceName: payload.sourceName || session.nickname,
         effectName: payload.effectName,
-        targetCombatantIds: payload.targetCombatantIds,
+        targetCombatantIds: aoeMerged.targetIds,
         saveAbility: payload.saveAbility,
         saveDc: payload.saveDc,
         damageExpr: payload.damageExpr,
@@ -825,7 +1028,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         ack?.({ ok: false, error: '未找到有效目标' });
         return;
       }
-      ack?.({ ok: true, batchId: batch.id });
+      ack?.({ ok: true, batchId: batch.id, hiddenCaughtCount: aoeMerged.hiddenCaughtCount });
     }
   );
 

@@ -69,6 +69,7 @@ class RoomManager {
       combat: room.combat,
       logs: room.logs,
       publishedHandouts: room.publishedHandouts,
+      houseRules: room.houseRules,
       module: room.module,
       activeSceneId: room.activeSceneId,
     };
@@ -79,6 +80,7 @@ class RoomManager {
     if (snapshot.combat) room.combat = snapshot.combat;
     if (Array.isArray(snapshot.logs)) room.logs = snapshot.logs.slice(-300);
     if (Array.isArray(snapshot.publishedHandouts)) room.publishedHandouts = snapshot.publishedHandouts;
+    if (snapshot.houseRules) room.houseRules = { ...room.houseRules, ...snapshot.houseRules };
     if (snapshot.module !== undefined) room.module = snapshot.module;
     if (snapshot.activeSceneId !== undefined) room.activeSceneId = snapshot.activeSceneId;
   }

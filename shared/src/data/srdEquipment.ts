@@ -308,8 +308,9 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     quantity: 1,
     armorBaseAc: 16,
     armorCategory: 'heavy',
+    strengthReq: 13,
     stealthDisadvantage: true,
-    summary: '重甲：AC = 16（需力量 13），隐匿检定劣势。',
+    summary: '重甲：AC = 16（需力量 13，不足移速 -10 尺，矮人豁免），隐匿检定劣势。',
   },
   {
     name: '板甲',
@@ -318,8 +319,9 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     quantity: 1,
     armorBaseAc: 18,
     armorCategory: 'heavy',
+    strengthReq: 15,
     stealthDisadvantage: true,
-    summary: '重甲：AC = 18（需力量 15），隐匿检定劣势。',
+    summary: '重甲：AC = 18（需力量 15，不足移速 -10 尺，矮人豁免），隐匿检定劣势。',
   },
   {
     name: '盾牌',

@@ -411,35 +411,6 @@ export const EquipmentInventoryPanel: React.FC = () => {
                   <RichTooltip content={item.summary}>
                     <div className="line-clamp-1 text-[10px] text-slate-400">{item.summary}</div>
                   </RichTooltip>
-                  {item.spellScroll && (() => {
-                    const evalRes = evaluateSpellScrollUsability5e(
-                      character,
-                      item.spellScroll,
-                      Boolean(houseRules.anyClassCanUseScrolls)
-                    );
-                    return (
-                      <div className="mt-1 flex flex-wrap items-center gap-1">
-                        <span className="rounded bg-purple-950/80 px-1.5 py-0.5 font-mono text-[9px] font-bold text-purple-200">
-                          📜 DC {item.spellScroll.saveDc} · 法攻 +{item.spellScroll.attackBonus}
-                        </span>
-                        {evalRes.needsAbilityCheck && (
-                          <span className="rounded bg-amber-950/70 px-1.5 py-0.5 text-[9px] text-amber-300">
-                            高环须检定 DC {evalRes.checkDc}
-                          </span>
-                        )}
-                        {evalRes.canCopyToSpellbook && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyScrollToSpellbook(item)}
-                            className="inline-flex items-center gap-0.5 rounded bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 hover:bg-sky-500/40"
-                          >
-                            <BookOpen className="h-2.5 w-2.5" />
-                            抄录进法术书 (奥秘 DC {evalRes.copyArcanaDc})
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })()}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">

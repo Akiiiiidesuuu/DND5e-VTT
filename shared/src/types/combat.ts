@@ -1,4 +1,4 @@
-import type { DeathSavesState, WildShapeFormState } from './character.js';
+import type { AbilityKey, DeathSavesState, WildShapeFormState } from './character.js';
 import type { MonsterStatBlock, TurnEconomy } from './monster.js';
 
 export type HealthTier = 'healthy' | 'injured' | 'bloodied' | 'critical' | 'dead';
@@ -120,9 +120,32 @@ export interface Combatant {
   /** Active Druid Wild Shape form synced to server for overflow damage, AC, speed & token sizing */
   wildShapeForm?: WildShapeFormState | null;
   /** Active concentration-linked debuffs/buffs cast by this combatant (auto-cleared when concentration breaks!) */
-  concentrationLinks?: Array<{ targetCombatantId: string; condition: ConditionTag }>;
+  concentrationLinks?: Array<{ targetCombatantId: string; condition: ConditionTag | '加速' }>;
   /** DM-granted or spell-granted custom buffs/debuffs with automated modifiers & round countdown */
   customBuffs?: CustomBuff[];
+  /** V24: Distinguishes regular Invisibility (breaks on attack/spellcast) vs Greater Invisibility */
+  invisibilityKind?: 'normal' | 'greater';
+  /** V24: Sleep / Hypnotic Pattern targets wake up immediately upon taking damage */
+  wakeOnDamage?: boolean;
+  /** V24: Haste active (+2 AC, DEX save adv, +1 Action & 2x speed each turn; triggers 1-turn lethargy on drop) */
+  hasteActive?: boolean;
+  /** V24: 1-turn Lethargy after Haste ends (cannot move or take actions until after next turn) */
+  hasteLethargy?: boolean;
+  /** V24: Chill Touch prevents HP healing until start of caster's/target's next turn */
+  noHealUntilNextTurn?: boolean;
+  /** V24: Vicious Mockery imposes Disadvantage on the target's next attack roll */
+  nextAttackDisadvantage?: boolean;
+  /** V24: Armor of Agathys cold recoil damage while Temp HP > 0 */
+  armorOfAgathys?: { coldDamage: number };
+  /** V24: Bear Totem Barbarian Rage grants resistance to ALL damage except Psychic */
+  bearTotemRage?: boolean;
+  /** V24: End-of-turn automatic repeat saving throws (Hold Person/Monster, Sunburst, Menacing Attack, etc.) */
+  endOfTurnSaves?: Array<{
+    condition: ConditionTag;
+    saveAbility: AbilityKey;
+    saveDc: number;
+    sourceName: string;
+  }>;
 }
 
 export type ReactionSpellKind =

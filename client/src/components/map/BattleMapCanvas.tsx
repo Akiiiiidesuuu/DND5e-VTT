@@ -69,10 +69,29 @@ export const BattleMapCanvas: React.FC = () => {
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const mapUploadRef = useRef<HTMLInputElement>(null);
+  const mapMenuRef = useRef<HTMLDivElement>(null);
 
   const [tool, setTool] = useState<MapTool>('select');
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [mapMenuOpen, setMapMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mapMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (mapMenuRef.current && !mapMenuRef.current.contains(e.target as Node)) {
+        setMapMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMapMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mapMenuOpen]);
   const [zoom, setZoom] = useState(0.85);
   const [pan, setPan] = useState({ x: 32, y: 24 });
 
@@ -207,13 +226,14 @@ export const BattleMapCanvas: React.FC = () => {
   const confirmAoePlacement = () => {
     if (!aoePlacement || !aoeState) return;
     const ids = aoeState.coveredIds;
+    const geom = aoeState.geom;
     const cb = aoePlacement.onConfirm;
     setAoePlacement(null);
     setAoeCursor(null);
     // Sync captured AoE targets into selectedTargetIds for visual clarity
     clearSelectedTargets();
     ids.forEach((id) => toggleSelectedTarget(id, true));
-    cb(ids);
+    cb(ids, geom);
   };
 
   // V21: Compute live Misty Step / Teleport preview geometry & occupancy check
@@ -873,7 +893,7 @@ export const BattleMapCanvas: React.FC = () => {
         </div>
 
         {/* Right Controls: Compact Map Settings & View Dropdown */}
-        <div className="relative flex items-center gap-1.5">
+        <div ref={mapMenuRef} className="relative flex items-center gap-1.5">
           {role === 'DM' && (
             <button
               type="button"
@@ -1171,6 +1191,10 @@ export const BattleMapCanvas: React.FC = () => {
                 linkedCmbForStyle.type === 'monster' &&
                 isCombatantDead(linkedCmbForStyle)
             );
+            const hasFaerieFire = Boolean(linkedCmbForStyle?.conditions?.includes('妖火'));
+            const isInvisibleGhost = Boolean(
+              linkedCmbForStyle?.conditions?.includes('隐形') && !hasFaerieFire
+            );
 
             return (
               <div
@@ -1183,16 +1207,20 @@ export const BattleMapCanvas: React.FC = () => {
                   height: diameter,
                   transform: 'translate(-50%, -50%)',
                 }}
-                className={`group absolute flex cursor-grab items-center justify-center rounded-full border-2 shadow-lg transition-shadow active:cursor-grabbing ${
+                className={`group absolute flex cursor-grab items-center justify-center rounded-full border-2 shadow-lg transition-all active:cursor-grabbing ${
                   isDeadMonster
                     ? 'border-slate-600 opacity-45 grayscale'
                     : token.isHidden
                       ? 'border-dashed border-purple-300 opacity-55'
-                      : token.kind === 'PC'
-                        ? 'border-gold-300 shadow-gold'
-                        : token.kind === 'Monster'
-                          ? 'border-rose-400'
-                          : 'border-sky-300'
+                      : isInvisibleGhost
+                        ? 'border-dashed border-cyan-300/90 opacity-50 ring-1 ring-cyan-400/55'
+                        : hasFaerieFire
+                          ? 'border-fuchsia-300 ring-2 ring-fuchsia-400/75'
+                          : token.kind === 'PC'
+                            ? 'border-gold-300 shadow-gold'
+                            : token.kind === 'Monster'
+                              ? 'border-rose-400'
+                              : 'border-sky-300'
                 } ${isDragging ? 'z-30 ring-4 ring-gold-400/50' : 'z-10 hover:z-20'}`}
               >
                 <div
@@ -1224,6 +1252,16 @@ export const BattleMapCanvas: React.FC = () => {
                 {token.isHidden && role === 'DM' && (
                   <span className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-purple-700 text-white shadow">
                     <EyeOff className="h-3 w-3" />
+                  </span>
+                )}
+
+                {/* Invisible Ghost Badge (5e Invisibility visual indicator) */}
+                {isInvisibleGhost && !isDeadMonster && (
+                  <span
+                    title="隐形状态（常规视觉不可见：攻击优势 / 被攻击劣势 / 离开触及免借机）"
+                    className="pointer-events-none absolute -left-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full border border-cyan-300/70 bg-cyan-950/90 text-[10px] shadow"
+                  >
+                    👻
                   </span>
                 )}
 

@@ -211,7 +211,7 @@ export const CONDITION_RULES: Record<ConditionTag, ConditionRuleInfo> = {
   麻痹: {
     summary: '失能无法移动或说话；力/敏豁免自动失败；对你攻击优势，5尺内命中必为重击！',
     breaksConcentration: true,
-    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免摆脱麻痹', defaultDc: 13 },
+    recoveryCheck: { kind: 'save', ability: 'wis', label: '感知豁免摆脱麻痹', defaultDc: 13 },
   },
   昏迷: {
     summary: '失能且倒地、松开手持物；力/敏豁免自动失败；5尺内命中必为重击；自动中断专注。',

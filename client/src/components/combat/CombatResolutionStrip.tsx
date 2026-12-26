@@ -14,6 +14,7 @@ import {
   calcAbilityMod,
   calcProficiencyBonus,
   calcTokenDistanceFt,
+  canCreatureSeeTarget5e,
   computeAttackAdvantage5e,
   computeBlessBaneRollModifier5e,
   doubleDamageDiceExpression,
@@ -23,10 +24,12 @@ import {
   findTokenForCombatant,
   formatSigned,
   getChampionCritThreshold5e,
+  getCharacterFeatsAndInvocations5e,
   getRacialPassives5e,
   getSuperiorityDie,
   isAttackMagicalOrSilvered5e,
   isCombatantDead,
+  isCreatureUndeadOrFiend5e,
   type AbilityKey,
   type Combatant,
   type ConditionTag,
@@ -238,6 +241,7 @@ export const PendingActionStrip: React.FC = () => {
     setActiveStrikeQueue,
     activeCombatBuffs,
     setActiveCombatBuffs,
+    setAbsorbElementsCharge,
     setCritAttack,
     sneakAttackUsedThisTurn,
     setSneakAttackUsedThisTurn,
@@ -312,8 +316,25 @@ export const PendingActionStrip: React.FC = () => {
     const strikeIndex = activeStrikeQueue.total - activeStrikeQueue.remaining + 1;
     const nextRemaining = activeStrikeQueue.remaining - 1;
 
-    // Auto-hit dart (Magic Missile): PHB p.275 Shield (+5 temp AC) grants complete immunity to Magic Missile!
+    // Auto-hit dart (Magic Missile): PHB p.257 requires SEEING the target, and PHB p.275 Shield (+5 temp AC) grants complete immunity!
     if (activeStrikeQueue.isAutoHit) {
+      if (activeStrikeQueue.kind === 'magic_missile' && primaryTarget) {
+        const sight = canCreatureSeeTarget5e({
+          observerId: myPcCombatant?.id,
+          observerConditions: character.conditions,
+          observerSensesText: character.featuresAndNotes,
+          targetId: primaryTarget.id,
+          targetConditions: primaryTarget.conditions,
+          distanceFt: rangeCheck.distanceFt,
+        });
+        if (!sight.canSee) {
+          pushToast(
+            `🚫 【魔法飞弹】须指定可见目标：【${primaryTarget.name}】${sight.reason}！`,
+            'error'
+          );
+          return;
+        }
+      }
       if (
         activeStrikeQueue.kind === 'magic_missile' &&
         primaryTarget &&
@@ -366,6 +387,8 @@ export const PendingActionStrip: React.FC = () => {
     const condEval = computeAttackAdvantage5e({
       attackerConditions: character.conditions,
       targetConditions: primaryTarget?.conditions,
+      attackerSensesText: character.featuresAndNotes,
+      targetSensesText: primaryTarget?.statBlock?.senses,
       isMelee: activeStrikeQueue.isMelee,
       distanceFt: rangeCheck.distanceFt,
       rangeDisadvantageReason:
@@ -383,6 +406,7 @@ export const PendingActionStrip: React.FC = () => {
     const sqLabels = [sqBb.label || '', ...sqBuff.attackLabels].filter(Boolean);
     const sqAdvMode =
       condEval.mode !== 'normal' ? condEval.mode : sqBuff.attackAdvantage || 'normal';
+    const sqFeats = getCharacterFeatsAndInvocations5e(character);
     const entry = await rollDice({
       expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}${sqBb.exprSuffix}${sqBuff.attackExprSuffix}`,
       label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 击）· 命中检定${sqLabels.length ? ` (${sqLabels.join(' / ')})` : ''}`,
@@ -390,7 +414,13 @@ export const PendingActionStrip: React.FC = () => {
       senderOverride: character.name,
       meta: {
         isAttack: true,
+        isSpellCast: !activeStrikeQueue.isWeaponAttack,
+        attackerCombatantId: myPcCombatant?.id,
         targetCombatantId: primaryTarget?.id,
+        attackIsMelee: activeStrikeQueue.isMelee,
+        attackIsRanged: !activeStrikeQueue.isMelee,
+        repellingPushFt:
+          activeStrikeQueue.kind === 'eldritch_blast' && sqFeats.repellingBlast ? 10 : undefined,
         critThreshold: activeStrikeQueue.isWeaponAttack
           ? getChampionCritThreshold5e(character)
           : undefined,
@@ -607,12 +637,15 @@ export const PendingActionStrip: React.FC = () => {
     }
 
     setCritAttack(pendingHitAttack.attackId, false);
+    // V24: Consume one-shot Absorb Elements bonus melee charge upon dealing melee damage!
+    if (pendingHitAttack.actorKind === 'pc' && pendingHitAttack.isMelee) {
+      setAbsorbElementsCharge(null);
+    }
     setPendingHitAttack(null);
   };
 
   // Battle Master Precision Attack: turn a near-miss into a Hit!
   const handlePrecisionAttack = async () => {
-    if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
     if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
     if (pendingHitAttack.maneuverUsed) {
       pushToast(
@@ -688,15 +721,12 @@ export const PendingActionStrip: React.FC = () => {
     if (opts.spendSlot) {
       const sp = opts.spendSlot;
       if (sp.kind === 'regular') {
-        if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
-    if (pendingHitAttack.maneuverUsed) {
-      pushToast(
-        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
-        'warn'
-      );
-      return;
-    }
-    updateCharacter((prev) => ({
+        const curSlot = character.spellSlots[sp.level];
+        if (!curSlot || curSlot.used >= curSlot.max) {
+          pushToast(`🚫 ${sp.level} 环法术位已耗尽`, 'error');
+          return;
+        }
+        updateCharacter((prev) => ({
           ...prev,
           spellSlots: {
             ...prev.spellSlots,
@@ -704,46 +734,34 @@ export const PendingActionStrip: React.FC = () => {
           },
         }));
       } else {
-        if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
-    if (pendingHitAttack.maneuverUsed) {
-      pushToast(
-        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
-        'warn'
-      );
-      return;
-    }
-    updateCharacter((prev) => ({
+        if (!character.pactSlots || character.pactSlots.used >= character.pactSlots.max) {
+          pushToast('🚫 契约法术位已耗尽', 'error');
+          return;
+        }
+        updateCharacter((prev) => ({
           ...prev,
           pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
         }));
       }
     }
-    if (opts.spendSupDie && supRes) {
-      if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
-    if (pendingHitAttack.maneuverUsed) {
-      pushToast(
-        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
-        'warn'
-      );
-      return;
-    }
-    updateCharacter((prev) => ({
+    if (opts.spendSupDie) {
+      if (!supRes || supRes.current <= 0) {
+        pushToast('🚫 卓越骰已耗尽', 'error');
+        return;
+      }
+      updateCharacter((prev) => ({
         ...prev,
         resources: prev.resources.map((r) =>
           r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
         ),
       }));
     }
-    if (opts.spendKi && kiRes) {
-      if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
-    if (pendingHitAttack.maneuverUsed) {
-      pushToast(
-        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
-        'warn'
-      );
-      return;
-    }
-    updateCharacter((prev) => ({
+    if (opts.spendKi) {
+      if (!kiRes || kiRes.current <= 0) {
+        pushToast('🚫 气点已耗尽', 'error');
+        return;
+      }
+      updateCharacter((prev) => ({
         ...prev,
         resources: prev.resources.map((r) =>
           r.id === kiRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
@@ -968,21 +986,29 @@ export const PendingActionStrip: React.FC = () => {
               pendingHitAttack.actorKind === 'pc' &&
               pendingHitAttack.isWeaponAttack && (
                 <>
-                  {smiteSlot && !pendingHitAttack.riderLabel?.includes('至圣斩') && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        attachHitRider({
-                          label: `至圣斩(${smiteSlot.level}环)`,
-                          extraDice: `${1 + smiteSlot.level}d8`,
-                          spendSlot: smiteSlot,
-                        })
-                      }
-                      className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
-                    >
-                      ✨ +至圣斩 ({1 + smiteSlot.level}d8)
-                    </button>
-                  )}
+                  {smiteSlot && !pendingHitAttack.riderLabel?.includes('至圣斩') && (() => {
+                    const smiteTarget = pendingHitAttack.targetId
+                      ? combat.combatants.find((c) => c.id === pendingHitAttack.targetId)
+                      : undefined;
+                    const vsUndeadFiend = isCreatureUndeadOrFiend5e(smiteTarget);
+                    // 5e PHB p.85: 2d8 + 1d8/slot above 1st (max 5d8) + 1d8 vs Undead/Fiends (max 6d8)!
+                    const smiteDice = Math.min(5, 1 + smiteSlot.level) + (vsUndeadFiend ? 1 : 0);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          attachHitRider({
+                            label: `至圣斩(${smiteSlot.level}环${vsUndeadFiend ? '·克制不死/邪魔' : ''})`,
+                            extraDice: `${smiteDice}d8`,
+                            spendSlot: smiteSlot,
+                          })
+                        }
+                        className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
+                      >
+                        ✨ +至圣斩 ({smiteDice}d8{vsUndeadFiend ? ' ☀' : ''})
+                      </button>
+                    );
+                  })()}
                   {(hasFeature('rog-sneak-attack') || /游荡者|rogue/i.test(character.className)) &&
                     !sneakAttackUsedThisTurn &&
                     !pendingHitAttack.riderLabel?.includes('偷袭') && (

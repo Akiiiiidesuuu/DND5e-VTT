@@ -120,6 +120,7 @@ export interface RoomSnapshotExport {
   combat: CombatState;
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
+  houseRules?: RoomHouseRules;
   module: ModulePackage | null;
   activeSceneId: string | null;
 }

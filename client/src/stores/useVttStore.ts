@@ -18,10 +18,12 @@ import {
   getCharacterMeleeReachFt,
   getCharacterSkillBonus5e,
   getDragonbornBreathDice5e,
+  getDragonbornElement5e,
   getExtraAttackCountForClassLevel,
   getMonkUnarmedDamageExpr,
   getSuperiorityDie,
   hasEvasion5e,
+  hasReliableTalent5e,
   INCAPACITATING_CONDITIONS,
   inferAttackRangeFt,
   inferCharacterDamageTraits,
@@ -33,6 +35,7 @@ import {
   type ActionCostType,
   type AdvantageMode,
   type AoeShape5e,
+  type AoeTemplateGeometry,
   type BattleMapState,
   type CharacterFeatureAction,
   type CharacterSheet,
@@ -96,14 +99,21 @@ function loadSavedProfile(): { nickname: string; role: MemberRole } {
 }
 
 function loadSavedCharacter(): CharacterSheet {
+  const base = createDefaultCharacter();
   try {
     const raw = localStorage.getItem(LS_CHARACTER);
     if (raw) {
       const parsed = JSON.parse(raw) as CharacterSheet;
       if (parsed && parsed.abilities && parsed.hp) {
         return {
-          ...createDefaultCharacter(),
+          ...base,
           ...parsed,
+          abilities: { ...base.abilities, ...parsed.abilities },
+          hp: { ...base.hp, ...parsed.hp },
+          currency: { ...base.currency, ...(parsed.currency || {}) },
+          savingThrows: { ...base.savingThrows, ...(parsed.savingThrows || {}) },
+          skills: { ...base.skills, ...(parsed.skills || {}) },
+          spellSlots: { ...base.spellSlots, ...(parsed.spellSlots || {}) },
           hitDice: parsed.hitDice || { current: parsed.level || 1, max: parsed.level || 1 },
           deathSaves: parsed.deathSaves || { successes: 0, failures: 0, stable: false },
           pactSlots: parsed.pactSlots || { level: 1, max: 0, used: 0 },
@@ -112,6 +122,7 @@ function loadSavedCharacter(): CharacterSheet {
           knownSpells: Array.isArray(parsed.knownSpells) ? parsed.knownSpells : [],
           featureActions: Array.isArray(parsed.featureActions) ? parsed.featureActions : [],
           conditions: Array.isArray(parsed.conditions) ? parsed.conditions : [],
+          customBuffs: Array.isArray(parsed.customBuffs) ? parsed.customBuffs : [],
           exhaustion: typeof parsed.exhaustion === 'number' ? parsed.exhaustion : 0,
           inventory: Array.isArray(parsed.inventory) ? parsed.inventory : createStarterInventory(),
         };
@@ -121,7 +132,7 @@ function loadSavedCharacter(): CharacterSheet {
     // ignore
   }
   return {
-    ...createDefaultCharacter(),
+    ...base,
     exhaustion: 0,
     inventory: createStarterInventory(),
   };
@@ -294,7 +305,7 @@ export interface AoePlacementDraft {
   excludeCaster?: boolean;
   dispositionFilter?: TargetDisposition5e;
   maxTargets?: number;
-  onConfirm: (targetCombatantIds: string[]) => void;
+  onConfirm: (targetCombatantIds: string[], aoeGeometry?: AoeTemplateGeometry) => void;
 }
 
 interface VttStore {
@@ -528,6 +539,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
           (res: { ok: boolean; state?: ClientRoomState }) => {
             if (res?.ok && res.state) {
               applyRoomSnapshot(res.state, set);
+              get().syncCharacterSummary();
             }
           }
         );
@@ -607,10 +619,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
       });
       const nextPrimary = validIds[0] ?? null;
 
-      // Sync teammate-granted Bardic Inspiration die from combatant state
+      // Sync teammate-granted Bardic Inspiration die from combatant state (allows server-side clearing!)
       const myPcId = state.findMyPcCombatantId();
       const myPc = myPcId ? combat.combatants.find((c) => c.id === myPcId) : undefined;
-      const syncedBardDie = myPc?.bardicInspirationDie ?? state.bardicInspirationDie;
+      const syncedBardDie = myPc ? (myPc.bardicInspirationDie ?? null) : state.bardicInspirationDie;
 
       let nextBanner = state.turnBannerText;
       if (turnChanged && combat.activeTurnIndex >= 0) {
@@ -745,7 +757,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
           if (kind === 'deflect_missiles') {
             return (
               (st.character.className.includes('武僧') && st.character.level >= 3) ||
-              acts.some((a) => a.id === 'monk-deflect-missiles')
+              acts.some((a) => a.id === 'monk-deflect-missiles' || a.id === 'monk-deflect')
             );
           }
           if (kind === 'bm_parry') {
@@ -1451,8 +1463,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
   addInventoryItem: (item) => {
     get().updateCharacter((prev) => {
       const inv = prev.inventory || [];
-      if (item.kind === 'consumable') {
-        const existing = inv.find((i) => i.name === item.name && i.kind === 'consumable');
+      if (item.kind === 'consumable' && !item.spellScroll) {
+        const existing = inv.find(
+          (i) => i.name === item.name && i.kind === 'consumable' && !i.spellScroll
+        );
         if (existing) {
           return {
             ...prev,
@@ -1476,6 +1490,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   },
   removeInventoryItem: (itemId) => {
     get().updateCharacter((prev) => {
+      const prevDerived = computeEquipmentDerivedStats5e(prev);
       const nextInv = (prev.inventory || []).filter((i) => i.id !== itemId);
       const nextChar: CharacterSheet = {
         ...prev,
@@ -1484,6 +1499,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
       };
       const derived = computeEquipmentDerivedStats5e(nextChar);
       if (derived.computedAc !== null) nextChar.ac = derived.computedAc;
+      const speedDelta = derived.speedBonus - prevDerived.speedBonus;
+      if (speedDelta !== 0) {
+        nextChar.speed = Math.max(5, (prev.speed || 30) + speedDelta);
+      }
       return nextChar;
     });
   },
@@ -2384,19 +2403,31 @@ export const useVttStore = create<VttStore>((set, get) => ({
           }));
         }
         if (targetIds.length > 0) {
-          socket.emit('combat:initiate-save', {
-            sourceName: character.name,
-            effectName: '驱散不死生物 (30尺)',
-            targetCombatantIds: targetIds,
-            saveAbility: 'wis',
-            saveDc,
-            applyConditionOnFail: '恐慌',
-          });
-          get().pushToast(`✨ 驱散不死生物已对 30 尺内 ${targetIds.length} 个目标发起感知豁免 (DC ${saveDc})！`, 'gold');
+          socket.emit(
+            'combat:turn-undead',
+            {
+              casterName: character.name,
+              clericLevel: character.level,
+              saveDc,
+              targetCombatantIds: targetIds,
+            },
+            (res: { ok: boolean; turned?: string[]; destroyed?: string[]; ignored?: string[] }) => {
+              if (res?.ok) {
+                const msgParts = [];
+                if (res.destroyed?.length) msgParts.push(`摧毁 ${res.destroyed.length} 只`);
+                if (res.turned?.length) msgParts.push(`驱散 ${res.turned.length} 只`);
+                if (res.ignored?.length) msgParts.push(`跳过 ${res.ignored.length} 只非不死`);
+                get().pushToast(
+                  `☀️ 驱散不死生物（DC ${saveDc}）：${msgParts.join('，') || '无不死生物豁免失败'}`,
+                  'gold'
+                );
+              }
+            }
+          );
         } else {
           socket.emit('log:system-note', {
             title: '驱散不死生物',
-            content: `${character.name} 发动【驱散不死生物】（自身 30 尺半径，感知豁免 DC ${saveDc}）。`,
+            content: `${character.name} 发动【驱散不死生物】（自身 30 尺半径，仅对不死生物生效，感知豁免 DC ${saveDc}）。`,
           });
         }
       };
@@ -2431,6 +2462,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
       const conMod = calcAbilityMod(character.abilities.con);
       const saveDc = 8 + pb + conMod;
       const dmgExpr = getDragonbornBreathDice5e(character.level);
+      const breathElement = getDragonbornElement5e(character.featuresAndNotes);
+      const breathSaveAbility = breathElement === '寒冷' || breathElement === '毒素' ? 'con' : 'dex';
       const executeBreath = (targetIds: string[]) => {
         if (!get().tryConsumeMyAction(act.actionCost)) return;
         if (act.resourceNameMatch) {
@@ -2447,22 +2480,22 @@ export const useVttStore = create<VttStore>((set, get) => ({
         if (targetIds.length > 0) {
           socket.emit('combat:initiate-save', {
             sourceName: character.name,
-            effectName: '龙裔吐息（15尺锥形）',
+            effectName: `龙裔吐息 · ${breathElement}（15尺锥形）`,
             targetCombatantIds: targetIds,
-            saveAbility: 'dex',
+            saveAbility: breathSaveAbility,
             saveDc,
             damageExpr: dmgExpr,
-            damageType: '火焰',
+            damageType: breathElement,
             saveHalfOnSuccess: true,
           });
           get().pushToast(
-            `🐉 龙息喷吐！已对 15 尺锥形内 ${targetIds.length} 个目标发起敏捷豁免 (DC ${saveDc}，${dmgExpr} 火焰，过半伤)！`,
+            `🐉 ${breathElement}龙息喷吐！已对 15 尺锥形内 ${targetIds.length} 个目标发起${breathSaveAbility === 'con' ? '体质' : '敏捷'}豁免 (DC ${saveDc}，${dmgExpr} ${breathElement}，过半伤)！`,
             'gold'
           );
         } else {
           socket.emit('log:system-note', {
             title: '龙裔吐息',
-            content: `${character.name} 喷吐 15 尺锥形龙息（敏捷豁免 DC ${saveDc}，${dmgExpr} 火焰伤害，成功减半）。`,
+            content: `${character.name} 喷吐 15 尺锥形${breathElement}龙息（${breathSaveAbility === 'con' ? '体质' : '敏捷'}豁免 DC ${saveDc}，${dmgExpr} ${breathElement}伤害，成功减半）。`,
           });
         }
       };
@@ -2674,14 +2707,37 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     // ---- UTILITY / ROLL FEATURES (Cunning Action Hide, Deflect Missiles, Cutting Words, Lucky, etc.) ----
     if (act.rollExpr === 'STEALTH') {
-      const bonus = calcAbilityMod(character.abilities.dex) + (character.skills.stealth || 0) * pb;
+      const bonus = getCharacterSkillBonus5e(character, 'stealth').bonus;
+      const eqDerived = computeEquipmentDerivedStats5e(character);
+      const hasCloak = (character.inventory || []).some(
+        (i) => i.equipped && (!i.requiresAttunement || i.attuned) && /精灵斗篷/.test(i.name)
+      );
+      const stealthAdv: AdvantageMode =
+        hasCloak && !eqDerived.stealthDisadvantage
+          ? 'advantage'
+          : eqDerived.stealthDisadvantage && !hasCloak
+            ? 'disadvantage'
+            : state.defaultAdvantage;
+      const reliableMin =
+        hasReliableTalent5e(character) && (character.skills.stealth ?? 0) >= 1 ? 10 : undefined;
       if (myId) {
         socket.emit(
           'combat:hide-action',
-          { combatantId: myId, stealthBonus: bonus },
-          (ack?: { ok?: boolean; stealthTotal?: number; error?: string }) => {
+          {
+            combatantId: myId,
+            stealthBonus: bonus,
+            advantage: stealthAdv,
+            reliableMinRoll: reliableMin,
+            label: act.rollLabel || `${act.name}（隐匿检定）`,
+          },
+          (ack?: { ok?: boolean; hidden?: boolean; total?: number; maxPP?: number; error?: string }) => {
             if (ack?.ok) {
-              state.pushToast(`🥷 ${act.name}成功！隐匿值 ${ack.stealthTotal}（下次攻击优势）`, 'gold');
+              state.pushToast(
+                ack.hidden
+                  ? `🥷 ${act.name}成功！隐匿值 ${ack.total} ≥ 敌方察觉 ${ack.maxPP ?? 10}（下次攻击优势）`
+                  : `👀 ${act.name}未能瞒过敌人（隐匿值 ${ack.total} < 敌方察觉 ${ack.maxPP ?? 10}）`,
+                ack.hidden ? 'gold' : 'info'
+              );
             } else if (ack?.error) {
               state.pushToast(`🚫 ${ack.error}`, 'error');
             }
@@ -2691,7 +2747,9 @@ export const useVttStore = create<VttStore>((set, get) => ({
         await state.rollDice({
           expression: `1d20${formatSigned(bonus)}`,
           label: act.rollLabel || `${act.name}（隐匿检定）`,
+          advantage: stealthAdv,
           senderOverride: character.name,
+          meta: reliableMin ? { reliableMinRoll: reliableMin } : undefined,
         });
       }
       return;
@@ -2838,14 +2896,48 @@ export const useVttStore = create<VttStore>((set, get) => ({
       combat: { round: 1, activeTurnIndex: -1, combatants: [] },
       logs: [],
       publishedHandouts: [],
+      houseRules: { ...DEFAULT_ROOM_HOUSE_RULES },
       module: null,
       activeSceneId: null,
       activeHandout: null,
+      handoutHistoryOpen: false,
       concentrationPrompt: null,
       pendingCheckRequests: [],
       requestCheckModalOpen: false,
       bestiaryModalOpen: false,
+      dmOverrideTargetId: null,
+      dmBuffTarget: null,
+      roomSettingsOpen: false,
+      wildShapeModalOpen: false,
+      characterDrawerOpen: false,
+      inspectedMonsterId: null,
       inspectedPlayerClientId: null,
+      selectedTargetId: null,
+      selectedTargetIds: [],
+      activeSaveBatch: null,
+      pendingHitAttack: null,
+      activeStrikeQueue: null,
+      activeCombatBuffs: {
+        recklessAttackTurn: false,
+        sacredWeaponActive: false,
+        vowOfEnmityTargetId: null,
+        markedTarget: null,
+      },
+      aoePlacement: null,
+      pendingTeleport: null,
+      pendingShieldAlert: null,
+      oaWindow: null,
+      reactionWindow: null,
+      absorbElementsCharge: null,
+      deathSaveRolledThisTurn: false,
+      sneakAttackUsedThisTurn: false,
+      usedLightMainhandAttackThisTurn: false,
+      extraAttacksRemaining: 0,
+      attackedThisTurn: false,
+      bardicInspirationDie: null,
+      bardicInspirationArmed: false,
+      critAttackIds: {},
+      turnBannerText: null,
       mapPings: [],
     });
   },

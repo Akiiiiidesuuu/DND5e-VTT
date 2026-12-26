@@ -22,6 +22,7 @@ import {
   calcAbilityMod,
   calcProficiencyBonus,
   calcTokenDistanceFt,
+  canCreatureSeeTarget5e,
   computeAttackAdvantage5e,
   computeBlessBaneRollModifier5e,
   computeEquipmentDerivedStats5e,
@@ -38,6 +39,7 @@ import {
   formatSigned,
   getBarbarianRageDamageBonus,
   getChampionCritThreshold5e,
+  getCharacterFeatsAndInvocations5e,
   getCharacterMeleeReachFt,
   getCharacterSkillBonus5e,
   getExhaustionEffects5e,
@@ -59,11 +61,13 @@ import {
   resolveMonsterStatBlock,
   resolveSpellMeta5e,
   resolveWeaponAttackProfile5e,
+  spellRequiresSight5e,
   validateGrappleOrShoveSize5e,
   validateManualTargets5e,
   validateTargetDisposition5e,
   WEAPON_PROPERTY_LABELS,
   type ActionCostType,
+  type AoeTemplateGeometry,
   type CharacterAttack,
   type CharacterSpell,
   type ClassResource,
@@ -148,6 +152,7 @@ export const CombatTurnDock: React.FC = () => {
   const [plTab, setPlTab] = useState<'actions' | 'spells' | 'items' | 'resources'>('actions');
   const [dmTab, setDmTab] = useState<'actions' | 'statblock'>('actions');
   const [spellCastLevels, setSpellCastLevels] = useState<Record<string, SpellLevel>>({});
+  const [powerAttackOn, setPowerAttackOn] = useState(false);
   const [layOnHandsAmt, setLayOnHandsAmt] = useState(5);
   const [plReadyChoiceId, setPlReadyChoiceId] = useState<string>('');
   const [dmReadyAtkByMon, setDmReadyAtkByMon] = useState<Record<string, string>>({});
@@ -241,6 +246,8 @@ export const CombatTurnDock: React.FC = () => {
     const condEval = computeAttackAdvantage5e({
       attackerConditions: monster.conditions,
       targetConditions: targetCmb.conditions,
+      attackerSensesText: monster.statBlock?.senses,
+      targetSensesText: targetCmb.statBlock?.senses,
       isMelee: true,
       distanceFt: monster.meleeReachFt || 5,
       userOverride:
@@ -434,6 +441,8 @@ export const CombatTurnDock: React.FC = () => {
     const condEval = computeAttackAdvantage5e({
       attackerConditions: monster.conditions,
       targetConditions: chosenTarget.conditions,
+      attackerSensesText: monster.statBlock?.senses,
+      targetSensesText: chosenTarget.statBlock?.senses,
       isMelee,
       distanceFt: rangeRes.distanceFt,
       rangeDisadvantageReason:
@@ -1001,6 +1010,8 @@ export const CombatTurnDock: React.FC = () => {
         const condEval = computeAttackAdvantage5e({
           attackerConditions: targetMonster.conditions,
           targetConditions: primaryTarget?.conditions,
+          attackerSensesText: targetMonster.statBlock?.senses,
+          targetSensesText: primaryTarget?.statBlock?.senses,
           isMelee: isMeleeStrike,
           distanceFt: rangeCheck.distanceFt,
           rangeDisadvantageReason:
@@ -1432,12 +1443,14 @@ export const CombatTurnDock: React.FC = () => {
             {targetMonster.conditions.includes('倒地') &&
               isActiveTurn &&
               !monsterDead &&
-              !monsterIncap.incapacitated && (
+              !monsterIncap.incapacitated &&
+              !targetMonster.conditions.includes('被擒抱') &&
+              !targetMonster.conditions.includes('束缚') && (
                 <button
                   type="button"
                   disabled={eco.movementRemaining < Math.ceil(eco.maxMovement / 2)}
                   onClick={() =>
-                    socket.emit('combat:stand-up-prone', { combatantId: targetMonster.id })
+                    socket.emit('combat:stand-up', { combatantId: targetMonster.id })
                   }
                   title={`消耗一半移动速度（${Math.ceil(eco.maxMovement / 2)} 尺）从倒地起身`}
                   className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-40"
@@ -2009,18 +2022,6 @@ export const CombatTurnDock: React.FC = () => {
                   >
                     借机攻击 [反应]
                   </button>
-                  {targetMonster.conditions.includes('倒地') && isActiveTurn && (
-                    <button
-                      type="button"
-                      disabled={eco.movementRemaining < Math.ceil(eco.maxMovement / 2)}
-                      onClick={() =>
-                        socket.emit('combat:stand-up-prone', { combatantId: targetMonster.id })
-                      }
-                      className="rounded-lg border border-amber-400 bg-amber-500/20 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-35"
-                    >
-                      🧍 起身 (-{Math.ceil(eco.maxMovement / 2)}尺)
-                    </button>
-                  )}
                 </div>
               </>
             )}
@@ -2142,7 +2143,7 @@ export const CombatTurnDock: React.FC = () => {
   ) as ConditionTag[];
 
   const getAttackBonus = (atk: CharacterAttack): number => {
-    const profile = resolveWeaponAttackProfile5e(character, atk);
+    const profile = resolveWeaponAttackProfile5e(character, atk, { powerAttack: powerAttackOn });
     const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
     const sacredBonus =
       isWeapon && activeCombatBuffs.sacredWeaponActive
@@ -2152,7 +2153,7 @@ export const CombatTurnDock: React.FC = () => {
   };
 
   const getAttackDamage = (atk: CharacterAttack, isCrit: boolean): string => {
-    const profile = resolveWeaponAttackProfile5e(character, atk);
+    const profile = resolveWeaponAttackProfile5e(character, atk, { powerAttack: powerAttackOn });
     let base = isCrit
       ? doubleDamageDiceExpression(profile.effectiveDamageDiceExpr)
       : profile.effectiveDamageDiceExpr;
@@ -2284,7 +2285,9 @@ export const CombatTurnDock: React.FC = () => {
     }
 
     const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
-    const weaponProfile = resolveWeaponAttackProfile5e(character, atk);
+    const weaponProfile = resolveWeaponAttackProfile5e(character, atk, {
+      powerAttack: powerAttackOn,
+    });
     if (!tryConsumeMyAction(atk.actionCost || 'action', { isWeaponAttack: isWeapon })) {
       return;
     }
@@ -2316,16 +2319,24 @@ export const CombatTurnDock: React.FC = () => {
     if (targetRecklessAdv) buffAdvReasons.push('目标鲁莽攻击优势');
 
     const exhDis = (character.exhaustion || 0) >= 3;
+    const rangeDisReason =
+      rangeCheck.status === 'disadvantage' &&
+      !(weaponProfile.ignoreLongRangeDisadv && /长射程|远射程/.test(rangeCheck.reason || ''))
+        ? rangeCheck.reason
+        : '';
     const condEval = computeAttackAdvantage5e({
       attackerConditions: activeConditions,
       targetConditions: primaryTarget?.conditions,
+      attackerSensesText: character.featuresAndNotes,
+      targetSensesText: primaryTarget?.statBlock?.senses,
       isMelee: atk.attackType === 'melee',
       distanceFt: rangeCheck.distanceFt,
       rangeDisadvantageReason:
         [
-          rangeCheck.status === 'disadvantage' ? rangeCheck.reason : '',
+          rangeDisReason,
           exhDis ? '力竭 3+ 级攻击劣势' : '',
           weaponProfile.heavySmallDisadvantage ? weaponProfile.heavySmallReason || '' : '',
+          myPcCombatant?.nextAttackDisadvantage ? '恶意嘲讽下击劣势' : '',
         ]
           .filter(Boolean)
           .join('；') || undefined,
@@ -2360,12 +2371,14 @@ export const CombatTurnDock: React.FC = () => {
       senderOverride: character.name,
       meta: {
         isAttack: true,
+        attackerCombatantId: myPcCombatant?.id,
         attackId: atk.id,
         targetCombatantId: selectedTargetId || undefined,
         critThreshold: isWeapon ? champCritThreshold : undefined,
         attackAutoCrit: condEval.autoCritOnHit,
         attackIsMelee: atk.attackType === 'melee',
         attackIsRanged: atk.attackType === 'ranged',
+        ignoreCover: weaponProfile.ignoreCover || undefined,
         isMagicalOrSilvered: isAttackMagicalOrSilvered5e(atk.name, atk.damageType),
         rangeNote:
           [
@@ -2533,6 +2546,8 @@ export const CombatTurnDock: React.FC = () => {
     const condEval = computeAttackAdvantage5e({
       attackerConditions: activeConditions,
       targetConditions: primaryTarget?.conditions,
+      attackerSensesText: character.featuresAndNotes,
+      targetSensesText: primaryTarget?.statBlock?.senses,
       isMelee: isMeleeStrike,
       distanceFt: rangeCheck.distanceFt,
       rangeDisadvantageReason: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
@@ -2686,7 +2701,7 @@ export const CombatTurnDock: React.FC = () => {
       .filter((c): c is Combatant => Boolean(c));
 
     // Helper that actually consumes slot (or scroll) + action + applies spell effect on finalized targetIds
-    const executeCast = async (finalTargetIds: string[]) => {
+    const executeCast = async (finalTargetIds: string[], aoeGeom?: AoeTemplateGeometry) => {
       if (!tryConsumeMyAction(spell.actionCost)) {
         return;
       }
@@ -2822,10 +2837,18 @@ export const CombatTurnDock: React.FC = () => {
       }
 
       // ---- B. MULTI-BEAM / MULTI-DART STRIKE QUEUE (Eldritch Blast Lv.5+, Scorching Ray, Magic Missile) ----
+      const charFeats = getCharacterFeatsAndInvocations5e(character);
+      const isEldritchBlast = spell.id === 'sp-eldritch-blast' || /魔能爆/.test(spell.name);
+      const ebAgonizingDmg =
+        isEldritchBlast && charFeats.agonizingBlast && spellMod !== 0
+          ? `${effectiveDmgExpr || '1d10'}${formatSigned(spellMod)}`
+          : effectiveDmgExpr || '1d10';
+      const ebRangeFt = isEldritchBlast && charFeats.eldritchSpear ? 300 : meta5e.castRangeFt || 120;
+
       if (
         spell.id === 'sp-magic-missile' ||
         spell.id === 'sp-scorching-ray' ||
-        (spell.id === 'sp-eldritch-blast' && meta5e.strikeCount > 1)
+        (isEldritchBlast && meta5e.strikeCount > 1)
       ) {
         const isAutoHit = spell.id === 'sp-magic-missile';
         setActiveStrikeQueue({
@@ -2836,14 +2859,14 @@ export const CombatTurnDock: React.FC = () => {
               : spell.id === 'sp-scorching-ray'
                 ? 'scorching_ray'
                 : 'eldritch_blast',
-          label: `${spell.name}${castTag}`,
+          label: `${spell.name}${castTag}${isEldritchBlast && charFeats.agonizingBlast ? '·苦痛' : ''}`,
           remaining: meta5e.strikeCount,
           total: meta5e.strikeCount,
           isAutoHit,
           attackBonus: effectiveSpellAtkBonus,
-          damageExpr: effectiveDmgExpr || '1d10',
+          damageExpr: isEldritchBlast ? ebAgonizingDmg : effectiveDmgExpr || '1d10',
           damageType: spell.damageType || '力场',
-          range: { kind: 'ranged', normalFt: meta5e.castRangeFt || 120 },
+          range: { kind: 'ranged', normalFt: ebRangeFt },
           isMelee: false,
           isWeaponAttack: false,
         });
@@ -2851,14 +2874,48 @@ export const CombatTurnDock: React.FC = () => {
           title: `施放多段法术 · ${spell.name}${castTag}`,
           content: `${character.name} 施放【${spell.name}${castTag}】，激活 ${meta5e.strikeCount} ${
             isAutoHit ? '发必中飞弹' : '道独立法术攻击'
-          }（可在队列中逐发指定或切换目标）！`,
+          }${isEldritchBlast && charFeats.agonizingBlast ? `（苦痛魔爆每束 ${formatSigned(spellMod)} 伤）` : ''}${
+            isEldritchBlast && charFeats.repellingBlast ? '（斥力魔爆命中击退 10 尺）' : ''
+          }！`,
         });
         pushToast(`✨ 【${spell.name}】已激活 ${meta5e.strikeCount} 次发射队列，请在上方逐发结算！`, 'gold');
         return;
       }
 
-      // ---- C0. V21 TELEPORTATION SPELL (Misty Step 30ft!) ----
-      if (spell.id === 'sp-misty-step' || spell.name.includes('迷踪步')) {
+      // ---- B2. V24 5e SLEEP SPELL (5d8 + 2d8/slot HP Pool, Ascending HP, Elf Immunity, Wake-on-Damage!) ----
+      if (spell.id === 'sp-sleep' || spell.name.includes('睡眠术')) {
+        socket.emit(
+          'combat:cast-sleep',
+          {
+            casterName: character.name,
+            castLevel: Math.max(1, chosenLevel),
+            targetCombatantIds: finalTargetIds,
+            aoeGeometry: aoeGeom,
+            aoeExcludeCasterId: myPcCombatant?.id,
+          },
+          (res: { ok: boolean; poolTotal?: number; sleptNames?: string[] }) => {
+            if (res?.ok) {
+              pushToast(
+                `💤 睡眠术生命池 ${res.poolTotal}：${
+                  res.sleptNames?.length ? `催眠 ${res.sleptNames.join('、')}` : '无人入睡'
+                }`,
+                'gold'
+              );
+            }
+          }
+        );
+        return;
+      }
+
+      // ---- C0. V21+V24 TELEPORTATION SPELLS (Misty Step 30ft & Dimension Door 500ft!) ----
+      if (
+        spell.id === 'sp-misty-step' ||
+        spell.name.includes('迷踪步') ||
+        spell.id === 'sp-dimension-door' ||
+        spell.name.includes('次元门')
+      ) {
+        const isDimDoor = spell.id === 'sp-dimension-door' || spell.name.includes('次元门');
+        const teleportMaxFt = isDimDoor ? 500 : 30;
         const myTok =
           (myPcCombatant && battleMap
             ? findTokenForCombatant(myPcCombatant, battleMap.tokens)
@@ -2890,12 +2947,12 @@ export const CombatTurnDock: React.FC = () => {
           if (myPcCombatant && (spell.actionCost === 'bonus' || spell.actionCost === 'action')) {
             spendTurnEconomy(myPcCombatant.id, spell.actionCost, 1);
           }
-          pushToast('⚠️ 战棋地图上尚未放置你的角色棋子，请先在地图放置棋子后再施放迷踪步（消耗已退回）！', 'warn');
+          pushToast(`⚠️ 战棋地图上尚未放置你的角色棋子，请先放置棋子后再施放${spell.name}（消耗已退回）！`, 'warn');
           return;
         }
         setPendingTeleport({
           sourceSpellName: `${spell.name}${scrollOverride ? '（卷轴）' : ''}`,
-          maxDistanceFt: 30,
+          maxDistanceFt: teleportMaxFt,
           tokenId: myTok.id,
           combatantId: myPcCombatant?.id,
           refundSlotLevel: spentRegularSlotLvl,
@@ -2907,7 +2964,7 @@ export const CombatTurnDock: React.FC = () => {
               : undefined,
         });
         setActiveTab('map');
-        pushToast('✨ 迷踪步就绪！请在战棋地图紫色 30 尺范围内左键点击任意空地瞬间传送！', 'gold');
+        pushToast(`✨ ${spell.name}就绪！请在战棋地图 ${teleportMaxFt} 尺范围内左键点击任意空地瞬间传送！`, 'gold');
         return;
       }
 
@@ -2985,7 +3042,17 @@ export const CombatTurnDock: React.FC = () => {
           ...prev,
           hp: { ...prev.hp, temp: Math.max(prev.hp.temp, tempGain) },
         }));
-        pushToast(`❄️ 艾嘉西斯之铠(${chosenLevel}环)生效：自动获得 ${tempGain} 点临时 HP！`, 'gold');
+        if (myPcCombatant) {
+          socket.emit('combat:apply-target-effect', {
+            targetCombatantId: myPcCombatant.id,
+            kind: 'agathys',
+            amount: tempGain,
+            effectName: `艾嘉西斯之铠(${chosenLevel}环)`,
+            sourceName: character.name,
+          });
+        }
+        pushToast(`❄️ 艾嘉西斯之铠(${chosenLevel}环)生效：获得 ${tempGain} 点临时 HP 与近战 ${tempGain} 寒冷反伤！`, 'gold');
+        return;
       } else if (spell.id === 'sp-invisibility' || spell.id === 'sp-greater-invisibility') {
         const invTargets = finalTargetIds.length > 0 ? finalTargetIds : ([myPcCombatant?.id].filter(Boolean) as string[]);
         if (invTargets.length > 0) {
@@ -2994,16 +3061,51 @@ export const CombatTurnDock: React.FC = () => {
             spellName: `${spell.name}${castTag}`,
             links: invTargets.map((tid) => ({ targetCombatantId: tid, condition: '隐形' as ConditionTag })),
             applyConditionsNow: true,
+            invisibilityKind: spell.id === 'sp-greater-invisibility' ? 'greater' : 'normal',
           });
+          pushToast(
+            spell.id === 'sp-greater-invisibility'
+              ? '👻 高等隐形术生效：攻击或施法也不会现形！'
+              : '👻 隐形术生效：攻击或施法后将自动现形！',
+            'gold'
+          );
         }
+        return;
       } else if (spell.id === 'sp-haste') {
         const hasteTarget = targetCmb || myPcCombatant;
         if (hasteTarget) {
-          const targetMaxMove = hasteTarget.turnEconomy?.maxMovement || eco.maxMovement;
-          spendTurnEconomy(hasteTarget.id, 'action', 1);
-          spendTurnEconomy(hasteTarget.id, 'movement', targetMaxMove);
-          pushToast(`⚡ 加速术生效：【${hasteTarget.name}】标准动作 +1、移动力翻倍！`, 'gold');
+          socket.emit('combat:apply-target-effect', {
+            targetCombatantId: hasteTarget.id,
+            kind: 'haste',
+            effectName: '加速术',
+            sourceName: character.name,
+          });
+          socket.emit('combat:apply-concentration-links', {
+            casterCombatantId: myPcCombatant?.id,
+            spellName: '加速术',
+            links: [{ targetCombatantId: hasteTarget.id, condition: '加速' }],
+            applyConditionsNow: false,
+          });
+          pushToast(`⚡ 加速术生效：【${hasteTarget.name}】AC +2、敏豁优势、移速翻倍、每回合额外 +1 动作！`, 'gold');
         }
+        return;
+      } else if (spell.id === 'sp-shield-of-faith') {
+        const sofTarget = targetCmb || myPcCombatant;
+        if (sofTarget) {
+          socket.emit('combat:apply-target-effect', {
+            targetCombatantId: sofTarget.id,
+            kind: 'condition',
+            condition: '祝福',
+            effectName: '信仰护盾',
+            sourceName: character.name,
+          });
+          socket.emit('log:system-note', {
+            title: '施放法术 · 信仰护盾',
+            content: `🛡️【${character.name}】专注施放【信仰护盾】，【${sofTarget.name}】在持续期间获得 AC +2！`,
+          });
+          pushToast(`🛡️ 信仰护盾已施放于【${sofTarget.name}】（专注期间 AC +2）！`, 'gold');
+        }
+        return;
       }
 
       // ---- D. SINGLE-BEAM SPELL ATTACK -> Two-Step Gated Hit -> Damage Flow! ----
@@ -3023,6 +3125,8 @@ export const CombatTurnDock: React.FC = () => {
         const condEval = computeAttackAdvantage5e({
           attackerConditions: activeConditions,
           targetConditions: targetCmb?.conditions,
+          attackerSensesText: character.featuresAndNotes,
+          targetSensesText: targetCmb?.statBlock?.senses,
           isMelee: parsed.kind === 'melee',
           distanceFt: rc.distanceFt,
           rangeDisadvantageReason: rc.status === 'disadvantage' ? rc.reason : undefined,
@@ -3042,8 +3146,11 @@ export const CombatTurnDock: React.FC = () => {
           senderOverride: character.name,
           meta: {
             isAttack: true,
+            isSpellCast: true,
+            attackerCombatantId: myPcCombatant?.id,
             targetCombatantId: targetId,
             attackAutoCrit: condEval.autoCritOnHit,
+            repellingPushFt: isEldritchBlast && charFeats.repellingBlast ? 10 : undefined,
             rangeNote: rc.status === 'disadvantage' ? rc.reason : undefined,
             conditionAdvNote: condEval.summary || undefined,
           },
@@ -3055,8 +3162,10 @@ export const CombatTurnDock: React.FC = () => {
             : hitEntry.meta?.attackHit
               ? 'hit'
               : 'miss';
+          const shouldAddSpellMod =
+            meta5e.addSpellModToDamage || (isEldritchBlast && charFeats.agonizingBlast);
           const finalDmgExpr =
-            meta5e.addSpellModToDamage && spellMod !== 0
+            shouldAddSpellMod && spellMod !== 0
               ? `${effectiveDmgExpr}${formatSigned(spellMod)}`
               : effectiveDmgExpr;
           const mark = activeCombatBuffs.markedTarget;
@@ -3112,6 +3221,16 @@ export const CombatTurnDock: React.FC = () => {
               effectName: `${spell.name}${castTag}${lifeTag}`,
               sourceName: character.name,
             });
+            // 5e PHB p.250 Heal also ends Blindness/Deafness/Disease!
+            if (targetCmb?.conditions.includes('失明')) {
+              socket.emit('combat:apply-target-effect', {
+                targetCombatantId: targetId,
+                kind: 'remove_condition',
+                condition: '失明',
+                effectName: '医疗术',
+                sourceName: character.name,
+              });
+            }
           } else {
             updateCharacter((prev) => ({
               ...prev,
@@ -3172,26 +3291,45 @@ export const CombatTurnDock: React.FC = () => {
             : spell.id === 'sp-bane' || spell.name.includes('灾祸')
               ? '灾祸'
               : undefined);
-        if (finalTargetIds.length > 0) {
-          socket.emit('combat:initiate-save', {
-            sourceName: character.name,
-            effectName: `${spell.name}${castTag}${scrollOverride ? '（卷轴）' : ''}`,
-            targetCombatantIds: finalTargetIds,
-            saveAbility: spell.saveAbility,
-            saveDc: effectiveSpellSaveDc,
-            damageExpr: effectiveDmgExpr,
-            damageType: spell.damageType,
-            saveHalfOnSuccess: spell.saveHalfOnSuccess,
-            applyConditionOnFail: failCond,
-          });
-          pushToast(
-            `✨ 已对 ${finalTargetIds.length} 个目标发起【${spell.name}${castTag}】豁免（DC ${effectiveSpellSaveDc}）！`,
-            'gold'
+        if (finalTargetIds.length > 0 || aoeGeom) {
+          socket.emit(
+            'combat:initiate-save',
+            {
+              sourceName: character.name,
+              effectName: `${spell.name}${castTag}${scrollOverride ? '（卷轴）' : ''}`,
+              targetCombatantIds: finalTargetIds,
+              saveAbility: spell.saveAbility,
+              saveDc: effectiveSpellSaveDc,
+              damageExpr: effectiveDmgExpr,
+              damageType: spell.damageType,
+              saveHalfOnSuccess: spell.saveHalfOnSuccess,
+              applyConditionOnFail: failCond,
+              aoeGeometry: aoeGeom,
+              aoeExcludeCasterId:
+                meta5e.spec.targetDisposition !== 'ally' ? myPcCombatant?.id : undefined,
+              aoeDispositionFilter: meta5e.spec.targetDisposition,
+            },
+            (res: { ok: boolean; hiddenCaughtCount?: number }) => {
+              if (res?.ok) {
+                const totalCaught = finalTargetIds.length + (res.hiddenCaughtCount || 0);
+                pushToast(
+                  totalCaught > 0
+                    ? `✨ 已对范围内目标发起【${spell.name}${castTag}】豁免（DC ${effectiveSpellSaveDc}）！`
+                    : `✨ 已施放【${spell.name}${castTag}】！`,
+                  'gold'
+                );
+              } else {
+                socket.emit('log:system-note', {
+                  title: `施放法术 · ${spell.name}${castTag}`,
+                  content: `${character.name} 施放【${spell.name}${castTag}】（范围内无目标，豁免 DC ${effectiveSpellSaveDc}）：${spell.summary}`,
+                });
+              }
+            }
           );
         } else {
           socket.emit('log:system-note', {
             title: `施放法术 · ${spell.name}${castTag}`,
-            content: `${character.name} 施放【${spell.name}${castTag}】（范围内无目标，豁免 DC ${spellSaveDc}）：${spell.summary}`,
+            content: `${character.name} 施放【${spell.name}${castTag}】（范围内无目标，豁免 DC ${effectiveSpellSaveDc}）：${spell.summary}`,
           });
         }
         return;
@@ -3240,8 +3378,8 @@ export const CombatTurnDock: React.FC = () => {
           excludeCaster: spell.attackType !== 'heal' && meta5e.spec.targetDisposition !== 'ally',
           dispositionFilter: meta5e.spec.targetDisposition,
           maxTargets: meta5e.spec.maxTargets,
-          onConfirm: (capturedIds) => {
-            void executeCast(capturedIds);
+          onConfirm: (capturedIds, aoeGeom) => {
+            void executeCast(capturedIds, aoeGeom);
           },
         });
         pushToast(`🗺️ 请在战棋地图定位/旋转【${spell.name}】范围模板（左键确认 / Esc 取消）`, 'gold');
@@ -3262,6 +3400,33 @@ export const CombatTurnDock: React.FC = () => {
     if (!targetValidation.ok) {
       pushToast(`🚫 目标不合法：${targetValidation.reason}`, 'error');
       return;
+    }
+
+    // 3.5 PHB p.204 Sight Requirement Check ("a creature/target you can see"): blocks targeting Invisible targets unless pierced by Blindsight/Truesight or lit by Faerie Fire!
+    if (meta5e.spec.mode !== 'aoe' && spellRequiresSight5e(spell) && lockedCombatants.length > 0) {
+      const myTok =
+        myPcCombatant && battleMap
+          ? findTokenForCombatant(myPcCombatant, battleMap.tokens)
+          : undefined;
+      for (const tgt of lockedCombatants) {
+        let distFt: number | undefined;
+        if (myTok && battleMap) {
+          const tTok = findTokenForCombatant(tgt, battleMap.tokens);
+          if (tTok) distFt = calcTokenDistanceFt(myTok, tTok, battleMap.gridSize);
+        }
+        const sight = canCreatureSeeTarget5e({
+          observerId: myPcCombatant?.id,
+          observerConditions: activeConditions,
+          observerSensesText: character.featuresAndNotes,
+          targetId: tgt.id,
+          targetConditions: tgt.conditions,
+          distanceFt: distFt,
+        });
+        if (!sight.canSee) {
+          pushToast(`🚫 【${spell.name}】须指定可见目标：【${tgt.name}】${sight.reason}！`, 'error');
+          return;
+        }
+      }
     }
 
     // 4. Single-target range check (and require target for hostile reaction spells like Counterspell / Hellish Rebuke)
@@ -3362,6 +3527,7 @@ export const CombatTurnDock: React.FC = () => {
     const check = evaluateOpportunityAttack5e({
       attacker: myPcCombatant,
       attackerConditions: activeConditions,
+      attackerSensesText: character.featuresAndNotes,
       attackerHp: character.hp.current,
       attackerReachFt: myReachFt,
       target: targetCmb,
@@ -3408,6 +3574,8 @@ export const CombatTurnDock: React.FC = () => {
     const condEval = computeAttackAdvantage5e({
       attackerConditions: activeConditions,
       targetConditions: targetCmb.conditions,
+      attackerSensesText: character.featuresAndNotes,
+      targetSensesText: targetCmb.statBlock?.senses,
       isMelee: true,
       distanceFt: check.distanceFt ?? check.reachFt,
       userOverride: defaultAdvantage !== 'normal' ? defaultAdvantage : undefined,
@@ -3577,183 +3745,7 @@ export const CombatTurnDock: React.FC = () => {
     }
   };
 
-  // Automated 5e Reaction Spell Banner Trigger (Shield / Absorb Elements / Hellish Rebuke / Counterspell)
-  const handleTriggerReactionSpell = (
-    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell',
-    spell: CharacterSpell
-  ) => {
-    if (!reactionWindow) return;
-    if (!canAffordMyAction('reaction')) {
-      pushToast('🚫 本轮反应已耗尽！', 'error');
-      return;
-    }
-    const availLevels = getAvailableCastLevels(spell);
-    if (availLevels.length === 0) {
-      pushToast(`🚫 施放【${spell.name}】所需的法术位已耗尽！`, 'error');
-      return;
-    }
-    const castLvl = availLevels[0];
-    // Spend slot locally
-    const regularSlot = character.spellSlots[castLvl];
-    if (regularSlot && regularSlot.used < regularSlot.max) {
-      updateCharacter((prev) => ({
-        ...prev,
-        ...(kind === 'shield' ? { tempAcBonus: Math.max(prev.tempAcBonus || 0, 5) } : {}),
-        spellSlots: {
-          ...prev.spellSlots,
-          [castLvl]: { ...prev.spellSlots[castLvl], used: prev.spellSlots[castLvl].used + 1 },
-        },
-      }));
-    } else {
-      updateCharacter((prev) => ({
-        ...prev,
-        ...(kind === 'shield' ? { tempAcBonus: Math.max(prev.tempAcBonus || 0, 5) } : {}),
-        pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
-      }));
-    }
-
-    if (kind === 'absorb_elements') {
-      setAbsorbElementsCharge({
-        damageType: reactionWindow.damageType || '元素',
-        extraDice: `${castLvl}d6`,
-      });
-    }
-
-    socket.emit(
-      'combat:resolve-reaction-spell',
-      {
-        spellKind: kind,
-        casterCombatantId: myPcCombatant?.id,
-        casterName: character.name,
-        castLevel: castLvl,
-        spellSaveDc,
-        spellAbilityMod: spellMod,
-        attackerCombatantId: reactionWindow.attackerCombatantId,
-        attackerName: reactionWindow.attackerName,
-        attackRollTotal: reactionWindow.attackRollTotal,
-        targetAcBefore: reactionWindow.targetAcBefore,
-        damageAmount: reactionWindow.damageAmount,
-        damageType: reactionWindow.damageType,
-        enemySpellLevel: reactionWindow.spellLevel,
-      },
-      (res: { ok: boolean; deflected?: boolean; countered?: boolean; refundedHp?: number }) => {
-        if (res?.ok) {
-          if (kind === 'shield') {
-            pushToast(
-              res.deflected ? '🛡️ 护盾术 (+5 AC) 成功弹开了这次攻击！' : '🛡️ 已施放护盾术 (+5 AC)！',
-              'gold'
-            );
-          } else if (kind === 'absorb_elements') {
-            pushToast(
-              `🌊 吸收元素生效：退回 +${res.refundedHp || 0} HP，下回合首次近战 +${castLvl}d6！`,
-              'gold'
-            );
-          } else if (kind === 'hellish_rebuke') {
-            pushToast('🔥 炼狱叱喝火焰反击已发出！', 'gold');
-          } else if (kind === 'counterspell') {
-            pushToast(
-              res.countered ? '🚫 法术反制成功，彻底打断敌方法术！' : '❌ 法术反制检定未通过',
-              res.countered ? 'gold' : 'info'
-            );
-          }
-        }
-      }
-    );
-    setReactionWindow(null);
-  };
-
-  // V19 Automated 5e Class Reaction Trigger (Uncanny Dodge / Deflect Missiles / Battle Master Parry & Riposte)
-  const handleTriggerClassReaction = (
-    kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'
-  ) => {
-    if (!reactionWindow) return;
-    if (!canAffordMyAction('reaction')) {
-      pushToast('🚫 本轮反应已耗尽！', 'error');
-      return;
-    }
-    const dexMod = calcAbilityMod(character.abilities.dex);
-    const supDie = getSuperiorityDie(character.level);
-    if (kind === 'bm_parry' || kind === 'bm_riposte') {
-      const supRes = (character.resources || []).find((r) => r.name.includes('卓越骰'));
-      if (!supRes || supRes.current <= 0) {
-        pushToast('🚫 卓越骰已耗尽，无法发动战技反应！', 'error');
-        return;
-      }
-      updateCharacter((prev) => ({
-        ...prev,
-        resources: prev.resources.map((r) =>
-          r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
-        ),
-      }));
-    }
-
-    socket.emit(
-      'combat:resolve-reaction-spell',
-      {
-        spellKind: kind,
-        casterCombatantId: myPcCombatant?.id,
-        casterName: character.name,
-        attackerCombatantId: reactionWindow.attackerCombatantId,
-        attackerName: reactionWindow.attackerName,
-        damageAmount: reactionWindow.damageAmount,
-        damageType: reactionWindow.damageType,
-        dexMod,
-        characterLevel: character.level,
-        superiorityDie: supDie,
-      },
-      (res: { ok: boolean; refundedHp?: number; reducedBy?: number }) => {
-        if (res?.ok) {
-          if (kind === 'uncanny_dodge') {
-            pushToast(`💨 直觉闪避生效！已自动退回 +${res.refundedHp || 0} HP（伤害减半）`, 'gold');
-          } else if (kind === 'deflect_missiles') {
-            pushToast(
-              `🥋 拨挡飞箭减伤 ${res.reducedBy || 0}！已退回 +${res.refundedHp || 0} HP`,
-              'gold'
-            );
-          } else if (kind === 'bm_parry') {
-            pushToast(
-              `⚔️ 战技招架减伤 ${res.reducedBy || 0}！已退回 +${res.refundedHp || 0} HP`,
-              'gold'
-            );
-          } else if (kind === 'bm_riposte') {
-            // Queue immediate riposte strike against the attacker!
-            const melee =
-              character.attacks.find((a) => a.attackType === 'melee') || character.attacks[0];
-            if (melee) {
-              const baseAbMod =
-                melee.ability !== 'spell'
-                  ? calcAbilityMod(character.abilities[melee.ability])
-                  : calcAbilityMod(character.abilities.str);
-              const atkBonus =
-                baseAbMod + (melee.proficient !== false ? pb : 0) + (melee.extraAtkBonus || 0);
-              const dmgMod = melee.addAbilityToDamage !== false ? baseAbMod : 0;
-              const dmgExpr = `${melee.damageExpr || '1d8'}${dmgMod !== 0 ? formatSigned(dmgMod) : ''}`;
-              if (reactionWindow.attackerCombatantId) {
-                useVttStore.getState().toggleSelectedTarget(reactionWindow.attackerCombatantId, false);
-              }
-              useVttStore.getState().setActiveStrikeQueue({
-                id: `sq-riposte-${Date.now()}`,
-                kind: 'riposte',
-                label: `反击 · ${melee.name}`,
-                remaining: 1,
-                total: 1,
-                attackBonus: atkBonus,
-                damageExpr: dmgExpr,
-                damageType: melee.damageType || '挥砍',
-                range: inferAttackRangeFt(melee),
-                isMelee: true,
-                isWeaponAttack: true,
-                autoAttachRider: { label: '反击卓越骰', extraDice: `1d${supDie}` },
-              });
-            }
-            pushToast(`⚔️ 战技反击已触发！已锁定【${reactionWindow.attackerName}】，点击上方「掷命中」立即反攻！`, 'gold');
-          }
-        }
-      }
-    );
-    setReactionWindow(null);
-  };
-
+  // Reaction handling moved to global ReactionOverlayBanner.tsx (removed ~175 lines of dead code in V24)
   const handleUseClassResource = async (res: ClassResource) => {
     await triggerClassResource(res);
   };
@@ -4328,7 +4320,9 @@ export const CombatTurnDock: React.FC = () => {
               ) : (
               <div className="flex flex-wrap items-stretch gap-2">
                 {character.attacks.map((atk) => {
-                  const profile = resolveWeaponAttackProfile5e(character, atk);
+                  const profile = resolveWeaponAttackProfile5e(character, atk, {
+                    powerAttack: powerAttackOn,
+                  });
                   const hitBonus = getAttackBonus(atk);
                   const isCrit = Boolean(critAttackIds[atk.id]);
                   const dmg = getAttackDamage(atk, isCrit);
@@ -4422,6 +4416,25 @@ export const CombatTurnDock: React.FC = () => {
                                   {WEAPON_PROPERTY_LABELS[prop]}
                                 </span>
                               ))}
+                            {profile.powerAttackFeat && (
+                              <button
+                                type="button"
+                                onClick={() => setPowerAttackOn((v) => !v)}
+                                title={
+                                  profile.powerAttackFeat === 'gwm'
+                                    ? '巨武器大师 (GWM)：点击切换 -5 命中换 +10 伤害'
+                                    : '神射手 (Sharpshooter)：点击切换 -5 命中换 +10 伤害（自动无视半/四分之三掩体与长射程劣势）'
+                                }
+                                className={`rounded border px-1 py-0.5 text-[9px] font-extrabold transition ${
+                                  powerAttackOn
+                                    ? 'border-rose-400 bg-crimson-700/80 text-white shadow'
+                                    : 'border-rose-500/40 bg-obsidian-950 text-rose-300 hover:bg-crimson-950/60'
+                                }`}
+                              >
+                                💥 {profile.powerAttackFeat === 'gwm' ? 'GWM' : '神射'} -5/+10
+                                {powerAttackOn ? ' ✓' : ''}
+                              </button>
+                            )}
                             {profile.fightingStyleNotes.map((note) => (
                               <span
                                 key={note}

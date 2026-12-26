@@ -71,6 +71,12 @@ export interface LogEntry {
     reliableMinRoll?: number;
     /** 5e Great Weapon Fighting: reroll 1 or 2 once on two-handed melee weapon damage dice */
     gwfReroll12?: boolean;
+    /** V24: Sharpshooter / Sacred Flame ignores Half & Three-Quarters Cover AC/DEX bonuses */
+    ignoreCover?: boolean;
+    /** V24: Repelling Blast pushes target away on hit */
+    repellingPushFt?: number;
+    /** V24: Marks roll as a spellcast (breaks regular Invisibility) */
+    isSpellCast?: boolean;
     pushDistanceFt?: number;
     lifestealActorId?: string;
     reduceMaxHp?: boolean;

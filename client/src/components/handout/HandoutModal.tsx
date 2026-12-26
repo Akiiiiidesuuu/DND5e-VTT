@@ -4,9 +4,11 @@ import {
   calcAbilityMod,
   calcProficiencyBonus,
   computeBlessBaneRollModifier5e,
+  computeEquipmentDerivedStats5e,
   evaluateCustomBuffModifiers5e,
   evaluateRacialSaveAdvantage5e,
   formatSigned,
+  getCharacterFeatsAndInvocations5e,
   getCharacterSaveBonus5e,
   getCharacterSkillBonus5e,
   hasJackOfAllTrades5e,
@@ -46,10 +48,22 @@ export const HandoutAndOverlays: React.FC = () => {
     if (!concentrationPrompt) return;
     const bonus = getCharacterSaveBonus5e(character, 'con').bonus;
     const bb = computeBlessBaneRollModifier5e(character.conditions);
+    const buff = evaluateCustomBuffModifiers5e(character.customBuffs);
+    const feats = getCharacterFeatsAndInvocations5e(character);
+    const hasAdv = feats.warCaster || buff.saveAdvantage === 'advantage';
+    const hasDis = (character.exhaustion || 0) >= 3 || buff.saveAdvantage === 'disadvantage';
+    const advMode: AdvantageMode = hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : 'normal';
+    const notes = [
+      feats.warCaster ? '战地施法者优势' : '',
+      bb.label || '',
+      ...buff.saveLabels,
+      (character.exhaustion || 0) >= 3 ? '力竭3+劣势' : '',
+    ].filter(Boolean);
 
     rollDice({
-      expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}`,
-      label: `专注体质豁免 (DC ${concentrationPrompt.dc})${bb.label ? ` · ${bb.label}` : ''}`,
+      expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}${buff.saveExprSuffix}`,
+      label: `专注体质豁免 (DC ${concentrationPrompt.dc})${notes.length ? ` · ${notes.join(' / ')}` : ''}`,
+      advantage: advMode,
       senderOverride: character.name,
       meta: {
         dcTarget: concentrationPrompt.dc,
@@ -89,12 +103,24 @@ export const HandoutAndOverlays: React.FC = () => {
             : joat > 0
               ? `万事通 +${joat}`
               : '未熟练 +0';
+      const eqDerived = computeEquipmentDerivedStats5e(character);
+      const hasCloak = (character.inventory || []).some(
+        (i) => i.equipped && (!i.requiresAttunement || i.attuned) && /精灵斗篷/.test(i.name)
+      );
+      const hasAdv =
+        (abKey === 'str' && conds.has('狂暴')) ||
+        (effSkill === 'stealth' && hasCloak);
+      const hasDis =
+        (effSkill === 'stealth' && eqDerived.stealthDisadvantage) ||
+        conds.has('中毒') ||
+        conds.has('恐慌') ||
+        (character.exhaustion || 0) >= 1;
       const autoAdv: AdvantageMode | undefined =
-        abKey === 'str' && conds.has('狂暴') ? 'advantage' : undefined;
+        hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : undefined;
       const reliableMinRoll = prof >= 1 && hasReliableTalent5e(character) ? 10 : undefined;
       return {
         bonus,
-        detail: `${sk?.label || ''}：属性 ${formatSigned(abMod)} · ${profText}${reliableMinRoll ? ' · 可靠才能(≥10)' : ''}`,
+        detail: `${sk?.label || ''}：属性 ${formatSigned(abMod)} · ${profText}${reliableMinRoll ? ' · 可靠才能(≥10)' : ''}${autoAdv === 'disadvantage' ? ' · 劣势' : autoAdv === 'advantage' ? ' · 优势' : ''}`,
         autoAdv,
         reliableMinRoll,
       };
@@ -121,7 +147,7 @@ export const HandoutAndOverlays: React.FC = () => {
         (abKey === 'dex' && conds.has('回避')) ||
         (abKey === 'str' && conds.has('狂暴')) ||
         racialAdv.advantage;
-      const hasDis = abKey === 'dex' && conds.has('束缚');
+      const hasDis = (abKey === 'dex' && conds.has('束缚')) || (character.exhaustion || 0) >= 3;
       const autoAdv: AdvantageMode | undefined =
         hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : undefined;
       return {

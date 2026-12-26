@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowUpCircle,
   Check,
@@ -41,6 +41,25 @@ export const LeftSidebar: React.FC = () => {
   const [memberMenuId, setMemberMenuId] = useState<string | null>(null);
   const [kickConfirmClientId, setKickConfirmClientId] = useState<string | null>(null);
   const [kickRemoveAssets, setKickRemoveAssets] = useState(true);
+
+  useEffect(() => {
+    if (!memberMenuId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-member-menu-root]')) {
+        setMemberMenuId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMemberMenuId(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [memberMenuId]);
 
   const copyText = async (text: string, key: 'code' | 'url') => {
     try {
@@ -222,7 +241,7 @@ export const LeftSidebar: React.FC = () => {
                           >
                             <Eye className="h-3.5 w-3.5" />
                           </button>
-                          <div className="relative">
+                          <div className="relative" data-member-menu-root>
                             <button
                               type="button"
                               onClick={() =>

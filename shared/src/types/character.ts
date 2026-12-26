@@ -225,6 +225,8 @@ export interface InventoryItem {
   summary: string;
   armorBaseAc?: number;
   armorCategory?: 'light' | 'medium' | 'heavy' | 'shield';
+  /** Heavy armor STR requirement (PHB p.144: -10ft speed if STR < strengthReq, Dwarf exempt) */
+  strengthReq?: number;
   stealthDisadvantage?: boolean;
   acBonus?: number;
   saveBonus?: number;

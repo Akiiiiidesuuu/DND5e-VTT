@@ -547,9 +547,6 @@ export const LevelUpModal: React.FC<{
         if (pickedInvocations.includes('agonizing-blast') && a.name.includes('魔能爆')) {
           return { ...a, addAbilityToDamage: true };
         }
-        if (styleObj?.id === 'archery' && a.attackType === 'ranged') {
-          return { ...a, extraAtkBonus: (a.extraAtkBonus || 0) + 2 };
-        }
         return a;
       });
 

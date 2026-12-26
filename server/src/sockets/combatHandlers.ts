@@ -2,22 +2,28 @@ import type { Server, Socket } from 'socket.io';
 import {
   applyHalflingLuckyToRoll5e,
   calcTokenDistanceFt,
+  canCreatureSeeTarget5e,
   computeConcentrationDc,
   computeHealthTier,
   createDefaultTurnEconomy,
   findTokenForCombatant,
   getCombatantPassivePerception5e,
+  getDestroyUndeadMaxCr5e,
   getExhaustionEffects5e,
+  getRacialPassives5e,
   INCAPACITATING_CONDITIONS,
   inferMonsterMeleeReachFt,
   inferMonsterSizeInCells,
   initMonsterSpellSlots,
   isCombatantDead,
+  isCreatureUndead5e,
   isTargetAllyOf,
+  parseCrNumber5e,
   resolveMonsterStatBlock,
   rollDiceExpression,
   type AbilityKey,
   type AdvantageMode,
+  type AoeTemplateGeometry,
   type Combatant,
   type ConditionTag,
   type CoverLevel,
@@ -47,6 +53,7 @@ import {
 } from './helpers.js';
 import {
   applyHpDeltaToCombatant,
+  collectAoeCombatantIds,
   getEffectiveAc,
   resolveTargetSavingThrow,
   rollbackRecentDamageForShield,
@@ -67,24 +74,49 @@ function sortCombatantsDesc(combatants: Combatant[], activeId?: string): number 
 function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combatant): void {
   const baseMaxMove = c.turnEconomy?.maxMovement || c.statBlock?.speed || 30;
   const exh = getExhaustionEffects5e(c.exhaustion);
-  const effectiveMove = exh.speedZero
+  const effectiveMoveBase = exh.speedZero
     ? 0
     : exh.speedHalved
       ? Math.max(5, Math.floor(baseMaxMove / 2))
       : baseMaxMove;
+  const effectiveMove = c.hasteActive ? effectiveMoveBase * 2 : effectiveMoveBase;
   const immobilized = c.conditions.some((t) =>
     (['束缚', '麻痹', '昏迷', '眩晕', '被擒抱'] as ConditionTag[]).includes(t)
   );
-  c.turnEconomy = {
-    actions: 1,
-    maxActions: 1,
-    bonusActions: 1,
-    maxBonusActions: 1,
-    reactions: 1,
-    maxReactions: 1,
-    movementRemaining: immobilized ? 0 : effectiveMove,
-    maxMovement: baseMaxMove,
-  };
+  if (c.hasteLethargy) {
+    // 5e PHB p.250 Haste Lethargy: cannot move or take actions until after next turn!
+    c.turnEconomy = {
+      actions: 0,
+      maxActions: 0,
+      bonusActions: 0,
+      maxBonusActions: 0,
+      reactions: 0,
+      maxReactions: 0,
+      movementRemaining: 0,
+      maxMovement: baseMaxMove,
+    };
+    appendLog(io, room, {
+      id: `haste-leth-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: c.isHidden ? 'dm' : 'public',
+      senderName: '加速虚弱',
+      senderRole: 'DM',
+      content: `😮‍💨【${c.name}】受【加速术】结束后的虚弱反噬，本回合无法移动或采取任何动作！`,
+    });
+  } else {
+    const turnActions = c.hasteActive ? 2 : 1;
+    c.turnEconomy = {
+      actions: turnActions,
+      maxActions: turnActions,
+      bonusActions: 1,
+      maxBonusActions: 1,
+      reactions: 1,
+      maxReactions: 1,
+      movementRemaining: immobilized ? 0 : effectiveMove,
+      maxMovement: baseMaxMove,
+    };
+  }
   if (c.legendaryActions && c.legendaryActions.max > 0) {
     c.legendaryActions.current = c.legendaryActions.max;
   }
@@ -93,6 +125,7 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
   c.disengaged = false;
   c.readiedAction = false;
   c.recklessUntilNextTurn = false;
+  c.noHealUntilNextTurn = false;
 
   // 5e Help lasts until the start of the helper's next turn
   for (const other of room.combat.combatants) {
@@ -101,14 +134,13 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
     }
   }
 
+  let pcSynced = false;
   // PHB p.192: Dodge ends at start of your next turn (sync removal back to PC client!)
   if (c.conditions.includes('回避')) {
     c.conditions = c.conditions.filter((t) => t !== '回避');
+    pcSynced = true;
     if (c.type === 'pc' && c.ownerClientId) {
       const member = room.members[c.ownerClientId];
-      if (member?.characterSummary) {
-        member.characterSummary.conditions = c.conditions;
-      }
       if (member?.socketId) {
         io.to(member.socketId).emit('character:condition-delta', {
           add: [],
@@ -122,17 +154,19 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
   // PHB p.275: Shield (+5 temp AC) expires at start of caster's next turn
   if (c.tempAcBonus && c.tempAcBonus !== 0) {
     c.tempAcBonus = 0;
+    pcSynced = true;
     if (c.type === 'pc' && c.ownerClientId) {
       const member = room.members[c.ownerClientId];
-      if (member?.characterSummary) {
-        member.characterSummary.tempAcBonus = 0;
-      }
       if (member?.socketId) {
         io.to(member.socketId).emit('character:temp-ac-cleared', {
           reason: '你的回合开始，护盾术临时 AC (+5) 已自动到期恢复',
         });
       }
     }
+  }
+
+  if (pcSynced && c.type === 'pc' && c.ownerClientId) {
+    syncMemberFromCombatant(io, room, c);
   }
 }
 
@@ -364,6 +398,12 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     const ctx = getAuthorizedRoom(socket);
     if (!ctx) return;
     const { room, session } = ctx;
+
+    // V24: Prevent PLs from endlessly re-rolling initiative once combat has started!
+    if (session.role !== 'DM' && room.combat.activeTurnIndex >= 0) {
+      socket.emit('error:toast', { message: '🚫 战斗已经开始，仅 DM 可调整或重投先攻' });
+      return;
+    }
 
     const targetId = payload?.combatantId;
     const targets = targetId
@@ -648,11 +688,18 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     const idx = room.combat.combatants.findIndex((c) => c.id === payload.combatantId);
     if (idx === -1) return;
 
-    room.combat.combatants.splice(idx, 1);
+    const [removed] = room.combat.combatants.splice(idx, 1);
+    if (removed) {
+      clearConcentrationLinks(io, room, removed, '已离开战场');
+    }
     if (room.combat.combatants.length === 0) {
       room.combat.activeTurnIndex = -1;
-    } else if (room.combat.activeTurnIndex >= room.combat.combatants.length) {
-      room.combat.activeTurnIndex = 0;
+    } else if (room.combat.activeTurnIndex >= 0) {
+      if (idx < room.combat.activeTurnIndex) {
+        room.combat.activeTurnIndex = Math.max(0, room.combat.activeTurnIndex - 1);
+      } else if (room.combat.activeTurnIndex >= room.combat.combatants.length) {
+        room.combat.activeTurnIndex = 0;
+      }
     }
 
     broadcastCombat(io, room);
@@ -663,6 +710,78 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     if (count === 0) return;
 
     const isDeadMonster = (c: Combatant) => c.type === 'monster' && (c.hp ?? 0) <= 0;
+
+    // V24: End-of-Turn Lifecycle for the combatant finishing their turn (Haste Lethargy expiry & End-of-Turn Repeat Saves!)
+    if (room.combat.activeTurnIndex >= 0 && room.combat.activeTurnIndex < count) {
+      const ending = room.combat.combatants[room.combat.activeTurnIndex];
+      if (ending && !isDeadMonster(ending)) {
+        if (ending.hasteLethargy) {
+          ending.hasteLethargy = false;
+        }
+        if (ending.endOfTurnSaves && ending.endOfTurnSaves.length > 0) {
+          const remainingSaves: NonNullable<Combatant['endOfTurnSaves']> = [];
+          for (const sv of ending.endOfTurnSaves) {
+            if (!ending.conditions.includes(sv.condition)) continue;
+            if (ending.type === 'pc' && ending.ownerClientId) {
+              const member = room.members[ending.ownerClientId];
+              if (member?.socketId) {
+                io.to(member.socketId).emit('check:requested', {
+                  id: `eotsave-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  createdAt: Date.now(),
+                  requestedBy: sv.sourceName,
+                  targetClientIds: [ending.ownerClientId],
+                  checkKind: 'save',
+                  abilityKey: sv.saveAbility,
+                  label: `回合末复豁免：摆脱【${sv.condition}】`,
+                  dc: sv.saveDc,
+                  hideDc: false,
+                  reason: `你的回合结束，可再次进行豁免以摆脱【${sv.condition}】（来源：${sv.sourceName}）`,
+                  onSuccessRemoveCondition: sv.condition,
+                  combatantId: ending.id,
+                });
+              }
+              remainingSaves.push(sv);
+            } else {
+              // Monster/NPC automatically rolls end-of-turn repeat saving throw!
+              const sb = resolveMonsterStatBlock(ending);
+              const abMod = Math.floor(((sb.abilities?.[sv.saveAbility] ?? 10) - 10) / 2);
+              const saveBonus = sb.savingThrows?.[sv.saveAbility] ?? abMod;
+              const roll = rollDiceExpression(
+                `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}`,
+                'normal'
+              );
+              const passed = roll.total >= sv.saveDc;
+              appendLog(io, room, {
+                id: `eot-mon-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                timestamp: Date.now(),
+                kind: 'roll',
+                visibility: ending.isHidden ? 'dm' : 'public',
+                senderName: ending.name,
+                senderRole: 'DM',
+                title: `回合末复豁免 · 摆脱【${sv.condition}】`,
+                roll,
+                meta: { dcTarget: sv.saveDc, dcSuccess: passed },
+              });
+              if (passed) {
+                ending.conditions = ending.conditions.filter((t) => t !== sv.condition);
+                appendLog(io, room, {
+                  id: `eot-ok-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  timestamp: Date.now(),
+                  kind: 'system',
+                  visibility: ending.isHidden ? 'dm' : 'public',
+                  senderName: '回合末豁免',
+                  senderRole: 'DM',
+                  content: `🔓【${ending.name}】回合末复豁免通过（${roll.total} ≥ DC ${sv.saveDc}），成功摆脱了【${sv.condition}】！`,
+                });
+              } else {
+                remainingSaves.push(sv);
+              }
+            }
+          }
+          ending.endOfTurnSaves = remainingSaves;
+        }
+      }
+    }
 
     let idx = room.combat.activeTurnIndex;
     let steps = 0;
@@ -1018,54 +1137,98 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     }
   );
 
-  // Stand up from Prone (PHB: costs half of max movement speed)
-  socket.on('combat:stand-up-prone', (payload: { combatantId: string }) => {
+  // Unified 5e Stand Up from Prone helper (used by both combat:stand-up and legacy combat:stand-up-prone!)
+  const handleStandUpFromProne = (
+    payload: { combatantId: string },
+    ack?: (res: { ok: boolean; costFt?: number; remainingFt?: number; error?: string }) => void
+  ) => {
     const ctx = getAuthorizedRoom(socket);
-    if (!ctx || !payload?.combatantId) return;
-    const { room, session } = ctx;
-    const c = room.combat.combatants.find((x) => x.id === payload.combatantId);
-    if (!c) return;
-    if (session.role !== 'DM' && c.ownerClientId !== session.clientId) return;
-    if (!c.conditions.includes('倒地')) return;
-
-    if (!c.turnEconomy) {
-      c.turnEconomy = createDefaultTurnEconomy(c.statBlock?.speed || 30);
-    }
-    const cost = Math.ceil(c.turnEconomy.maxMovement / 2);
-    if (c.turnEconomy.movementRemaining < cost) {
-      socket.emit('error:toast', {
-        message: `起身需要消耗 ${cost} 尺移动力（一半移速），当前仅剩 ${c.turnEconomy.movementRemaining} 尺`,
-      });
+    if (!ctx || !payload?.combatantId) {
+      ack?.({ ok: false, error: '参数无效' });
       return;
     }
+    const { room, session } = ctx;
+    const actor = room.combat.combatants.find((x) => x.id === payload.combatantId);
+    if (!actor) {
+      ack?.({ ok: false, error: '未找到战斗单位' });
+      return;
+    }
+    if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) {
+      ack?.({ ok: false, error: '无权操作该单位' });
+      return;
+    }
+    if (!actor.conditions.includes('倒地')) {
+      ack?.({ ok: false, error: '当前并未处于【倒地】状态' });
+      return;
+    }
+    if (actor.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t))) {
+      ack?.({ ok: false, error: '处于昏迷/麻痹/石化/眩晕状态，无法起身' });
+      return;
+    }
+    if (actor.conditions.includes('被擒抱') || actor.conditions.includes('束缚')) {
+      ack?.({ ok: false, error: '处于被擒抱/束缚状态（移动速度为 0），无法起身！请先挣脱' });
+      return;
+    }
+    const exh = getExhaustionEffects5e(actor.exhaustion);
+    const maxMove = actor.turnEconomy?.maxMovement ?? actor.statBlock?.speed ?? 30;
+    if (exh.speedZero || maxMove <= 0) {
+      ack?.({ ok: false, error: '当前移动速度为 0（如力竭 5 级），无法起身' });
+      return;
+    }
+    const standCost = Math.ceil(maxMove / 2);
+    const inCombat = room.combat.activeTurnIndex >= 0;
 
-    c.turnEconomy.movementRemaining = Math.max(0, c.turnEconomy.movementRemaining - cost);
-    c.conditions = c.conditions.filter((t) => t !== '倒地');
+    if (inCombat && session.role !== 'DM') {
+      const activeCmb = room.combat.combatants[room.combat.activeTurnIndex];
+      if (!activeCmb || activeCmb.id !== actor.id) {
+        ack?.({ ok: false, error: '仅可在自己的回合内消耗移动力起身' });
+        return;
+      }
+    }
+
+    if (inCombat && actor.turnEconomy) {
+      if (actor.turnEconomy.movementRemaining < standCost) {
+        const msg = `剩余移动力不足（起身需 ${standCost} 尺，当前仅剩 ${actor.turnEconomy.movementRemaining} 尺）`;
+        if (!ack) socket.emit('error:toast', { message: msg });
+        ack?.({ ok: false, error: msg });
+        return;
+      }
+      actor.turnEconomy.movementRemaining = Math.max(
+        0,
+        actor.turnEconomy.movementRemaining - standCost
+      );
+    }
+
+    actor.conditions = actor.conditions.filter((t) => t !== '倒地');
+    syncMemberFromCombatant(io, room, actor);
     broadcastCombat(io, room);
 
-    if (c.type === 'pc' && c.ownerClientId) {
-      const member = room.members[c.ownerClientId];
-      if (member?.characterSummary) {
-        member.characterSummary.conditions = c.conditions;
-      }
+    if (actor.type === 'pc' && actor.ownerClientId) {
+      const member = room.members[actor.ownerClientId];
       if (member?.socketId) {
         io.to(member.socketId).emit('character:condition-delta', {
           add: [],
           remove: ['倒地'],
-          conditions: c.conditions,
+          conditions: actor.conditions,
         });
       }
     }
 
+    const remainingFt = actor.turnEconomy?.movementRemaining ?? maxMove;
     appendLog(io, room, {
-      id: `stand-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: `standup-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       timestamp: Date.now(),
       kind: 'system',
-      visibility: c.isHidden ? 'dm' : 'public',
-      senderName: '战斗动作',
+      visibility: actor.isHidden ? 'dm' : 'public',
+      senderName: '战斗移动',
       senderRole: session.role,
-      content: `🧍【${c.name}】消耗 ${cost} 尺移动力从【倒地】状态起身！`,
+      content: `🧍【${actor.name}】消耗一半移动力（${standCost} 尺，剩余 ${remainingFt} 尺），从【倒地】状态站起身！`,
     });
+    ack?.({ ok: true, costFt: standCost, remainingFt });
+  };
+
+  socket.on('combat:stand-up-prone', (payload: { combatantId: string }, ack?: (res: { ok: boolean; costFt?: number; remainingFt?: number; error?: string }) => void) => {
+    handleStandUpFromProne(payload, ack);
   });
 
   // Grant Bardic Inspiration die (1d6/8/10/12) to an ally within 60ft (excluding self)
@@ -1476,19 +1639,29 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       slot.used = Math.max(0, Math.min(slot.max, slot.used + delta));
       broadcastCombat(io, room);
 
-      // 5e Reaction Spell Window: Enemy Monster casts leveled spell -> offer Counterspell to living PCs within 60ft!
+      // 5e Reaction Spell Window: Enemy Monster casts leveled spell -> offer Counterspell to living PCs within 60ft who CAN SEE the caster (PHB p.228)!
       if (delta > 0 && !c.isHidden) {
         const casterTok = findTokenForCombatant(c, room.battleMap.tokens);
         for (const pc of room.combat.combatants) {
           if (pc.type !== 'pc' || !pc.ownerClientId || (pc.hp ?? 0) <= 0) continue;
           if (pc.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t))) continue;
           if ((pc.turnEconomy?.reactions ?? 1) <= 0) continue;
+          let distFt: number | undefined;
           const pcTok = findTokenForCombatant(pc, room.battleMap.tokens);
           if (casterTok && pcTok) {
-            const dist = calcTokenDistanceFt(casterTok, pcTok, room.battleMap.gridSize);
-            if (dist > 60) continue;
+            distFt = calcTokenDistanceFt(casterTok, pcTok, room.battleMap.gridSize);
+            if (distFt > 60) continue;
           }
           const member = room.members[pc.ownerClientId];
+          const sight = canCreatureSeeTarget5e({
+            observerId: pc.id,
+            observerConditions: pc.conditions,
+            observerSensesText: member?.characterSheet?.featuresAndNotes,
+            targetId: c.id,
+            targetConditions: c.conditions,
+            distanceFt: distFt,
+          });
+          if (!sight.canSee) continue;
           if (member?.socketId) {
             const rxWin: ReactionSpellWindow = {
               id: `rx-cs-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1505,6 +1678,21 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             io.to(member.socketId).emit('combat:reaction-window', { window: rxWin });
           }
         }
+      }
+      // PHB p.254: Casting a spell breaks regular Invisibility (but NOT Greater Invisibility!)
+      if (delta > 0 && c.conditions.includes('隐形') && c.invisibilityKind !== 'greater') {
+        c.conditions = c.conditions.filter((t) => t !== '隐形');
+        c.invisibilityKind = undefined;
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `mon-unvis-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: c.isHidden ? 'dm' : 'public',
+          senderName: '隐形解除',
+          senderRole: 'DM',
+          content: `👁️【${c.name}】施放了法术，常规【隐形】状态自动解除并现形！`,
+        });
       }
 
       ack?.({ ok: true, remaining: slot.max - slot.used });
@@ -1794,93 +1982,222 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     }
   );
 
-  // V23: 5e Stand Up from Prone (PHB p.190: costs half of max movement speed; impossible if speed is 0 or incapacitated)
+  // V23+V24: Unified 5e Stand Up from Prone
   socket.on(
     'combat:stand-up',
     (
       payload: { combatantId: string },
       ack?: (res: { ok: boolean; costFt?: number; remainingFt?: number; error?: string }) => void
     ) => {
+      handleStandUpFromProne(payload, ack);
+    }
+  );
+
+  // V24: 5e PHB p.276 Sleep Spell (5d8 + 2d8 per slot above 1st; ascending HP; skips Undead/Construct/Elf Fey Ancestry; wakes on damage!)
+  socket.on(
+    'combat:cast-sleep',
+    (
+      payload: {
+        casterName: string;
+        castLevel: number;
+        targetCombatantIds: string[];
+        aoeGeometry?: AoeTemplateGeometry;
+        aoeExcludeCasterId?: string;
+      },
+      ack?: (res: { ok: boolean; poolTotal?: number; sleptNames?: string[]; skippedReasons?: string[]; error?: string }) => void
+    ) => {
       const ctx = getAuthorizedRoom(socket);
-      if (!ctx || !payload?.combatantId) {
-        ack?.({ ok: false, error: '参数无效' });
+      if (!ctx) {
+        ack?.({ ok: false, error: '未加入房间' });
         return;
       }
       const { room, session } = ctx;
-      const actor = room.combat.combatants.find((x) => x.id === payload.combatantId);
-      if (!actor) {
-        ack?.({ ok: false, error: '未找到战斗单位' });
-        return;
-      }
-      if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) {
-        ack?.({ ok: false, error: '无权操作该单位' });
-        return;
-      }
-      if (!actor.conditions.includes('倒地')) {
-        ack?.({ ok: false, error: '当前并未处于【倒地】状态' });
-        return;
-      }
-      if (actor.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t))) {
-        ack?.({ ok: false, error: '处于昏迷/麻痹/石化/眩晕状态，无法起身' });
-        return;
-      }
-      if (actor.conditions.includes('被擒抱') || actor.conditions.includes('束缚')) {
-        ack?.({ ok: false, error: '处于被擒抱/束缚状态（移动速度为 0），无法起身！请先挣脱' });
-        return;
-      }
+      const lvl = Math.max(1, payload.castLevel || 1);
+      const diceCount = 5 + (lvl - 1) * 2;
+      const poolRoll = rollDiceExpression(`${diceCount}d8`, 'normal');
+      let remainingPool = poolRoll.total;
 
-      const maxMove = actor.turnEconomy?.maxMovement ?? 30;
-      const standCost = Math.ceil(maxMove / 2);
-      const inCombat = room.combat.activeTurnIndex >= 0;
-
-      if (inCombat && session.role !== 'DM') {
-        const activeCmb = room.combat.combatants[room.combat.activeTurnIndex];
-        if (!activeCmb || activeCmb.id !== actor.id) {
-          ack?.({ ok: false, error: '仅可在自己的回合内消耗移动力起身' });
-          return;
-        }
-      }
-
-      if (inCombat && actor.turnEconomy) {
-        if (actor.turnEconomy.movementRemaining < standCost) {
-          ack?.({
-            ok: false,
-            error: `剩余移动力不足（起身需 ${standCost} 尺，当前仅剩 ${actor.turnEconomy.movementRemaining} 尺）`,
-          });
-          return;
-        }
-        actor.turnEconomy.movementRemaining = Math.max(
-          0,
-          actor.turnEconomy.movementRemaining - standCost
-        );
-      }
-
-      actor.conditions = actor.conditions.filter((t) => t !== '倒地');
-      syncMemberFromCombatant(io, room, actor);
-      broadcastCombat(io, room);
-
-      if (actor.type === 'pc' && actor.ownerClientId) {
-        const member = room.members[actor.ownerClientId];
-        if (member?.socketId) {
-          io.to(member.socketId).emit('character:condition-delta', {
-            add: [],
-            remove: ['倒地'],
-            conditions: actor.conditions,
-          });
-        }
-      }
-
-      const remainingFt = actor.turnEconomy?.movementRemaining ?? maxMove;
       appendLog(io, room, {
-        id: `standup-${Date.now()}`,
+        id: `sleep-roll-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'roll',
+        visibility: 'public',
+        senderName: payload.casterName || session.nickname,
+        senderRole: session.role,
+        title: `睡眠术（${lvl} 环 · 催眠生命值池 ${diceCount}d8）`,
+        roll: poolRoll,
+      });
+
+      const merged = collectAoeCombatantIds(
+        room,
+        payload.targetCombatantIds || [],
+        payload.aoeGeometry,
+        { excludeCasterId: payload.aoeExcludeCasterId }
+      );
+      const candidates = merged.targetIds
+        .map((id) => room.combat.combatants.find((c) => c.id === id))
+        .filter((c): c is Combatant => Boolean(c && (c.hp ?? 0) > 0 && !c.conditions.includes('昏迷')))
+        .sort((a, b) => (a.hp ?? 999) - (b.hp ?? 999));
+
+      const sleptNames: string[] = [];
+      const sleptHiddenDmNames: string[] = [];
+      const skippedReasons: string[] = [];
+
+      for (const t of candidates) {
+        // PHB p.276: Undead, Constructs, Charm-immune, and Elf/Half-Elf (Fey Ancestry) are immune to Sleep!
+        const ownerMember = t.type === 'pc' && t.ownerClientId ? room.members[t.ownerClientId] : undefined;
+        const pcRace = ownerMember?.characterSheet?.race || ownerMember?.characterSummary?.race;
+        if (t.type === 'pc' && getRacialPassives5e(pcRace).feyAncestry) {
+          skippedReasons.push(`${t.name}(精类血统免疫魔法睡眠)`);
+          continue;
+        }
+        const typeStr = `${t.statBlock?.sizeAndType || ''} ${t.statBlock?.category || ''}`;
+        if (isCreatureUndead5e(t) || /构装|construct|魔像|golem/i.test(typeStr)) {
+          if (!t.isHidden) skippedReasons.push(`${t.name}(不死/构装免疫)`);
+          continue;
+        }
+        const condImm = new Set([...(t.conditionImmunities || []), ...(t.statBlock?.conditionImmunities || [])]);
+        if (condImm.has('魅惑') || condImm.has('昏迷')) {
+          if (!t.isHidden) skippedReasons.push(`${t.name}(免疫魅惑/睡眠)`);
+          continue;
+        }
+        const curHp = t.hp ?? 0;
+        if (curHp <= remainingPool) {
+          remainingPool -= curHp;
+          const nextConds = new Set<ConditionTag>(t.conditions);
+          nextConds.add('昏迷');
+          nextConds.add('倒地');
+          const brokeConc = nextConds.delete('专注');
+          t.conditions = Array.from(nextConds);
+          t.wakeOnDamage = true;
+          if (brokeConc) clearConcentrationLinks(io, room, t, '陷入睡眠昏迷专注中断');
+          syncMemberFromCombatant(io, room, t, { broadcast: false });
+          if (t.type === 'pc' && t.ownerClientId) {
+            const m = room.members[t.ownerClientId];
+            if (m?.socketId) {
+              io.to(m.socketId).emit('character:condition-delta', {
+                add: ['昏迷', '倒地'],
+                remove: brokeConc ? ['专注'] : [],
+                conditions: t.conditions,
+              });
+            }
+          }
+          if (t.isHidden) {
+            sleptHiddenDmNames.push(t.name);
+            sleptNames.push(session.role === 'DM' ? t.name : '未知隐藏目标');
+          } else {
+            sleptNames.push(t.name);
+          }
+        }
+      }
+      if (sleptHiddenDmNames.length > 0) {
+        appendLog(io, room, {
+          id: `sleep-hid-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'dm',
+          senderName: '睡眠术盲打暗记',
+          senderRole: 'DM',
+          content: `💤【睡眠术】范围波及并催眠了隐藏单位：${sleptHiddenDmNames.join('、')}！`,
+        });
+      }
+
+      broadcastCombat(io, room);
+      broadcastMembers(io, room);
+      appendLog(io, room, {
+        id: `sleep-res-${Date.now()}`,
         timestamp: Date.now(),
         kind: 'system',
-        visibility: actor.isHidden ? 'dm' : 'public',
-        senderName: '战斗移动',
+        visibility: 'public',
+        senderName: '睡眠术结算',
         senderRole: session.role,
-        content: `🧍【${actor.name}】消耗一半移动力（${standCost} 尺，剩余 ${remainingFt} 尺），从【倒地】状态站起身！`,
+        content: `💤【${payload.casterName || session.nickname}】的【睡眠术】生命值池总计 ${poolRoll.total}：${
+          sleptNames.length > 0
+            ? `令 ${sleptNames.map((n) => `【${n}】`).join('、')} 陷入昏迷倒地（受击立即惊醒）！`
+            : '未能令范围内任何目标陷入睡眠。'
+        }${skippedReasons.length > 0 ? `（免疫跳过：${skippedReasons.join('、')}）` : ''}`,
       });
-      ack?.({ ok: true, costFt: standCost, remainingFt });
+      ack?.({ ok: true, poolTotal: poolRoll.total, sleptNames, skippedReasons });
+    }
+  );
+
+  // V24: 5e Cleric Channel Divinity: Turn Undead + Lv.5+ Destroy Undead!
+  socket.on(
+    'combat:turn-undead',
+    (
+      payload: {
+        casterName: string;
+        clericLevel: number;
+        saveDc: number;
+        targetCombatantIds: string[];
+      },
+      ack?: (res: { ok: boolean; turned?: string[]; destroyed?: string[]; ignored?: string[]; error?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx) {
+        ack?.({ ok: false, error: '未加入房间' });
+        return;
+      }
+      const { room, session } = ctx;
+      const destroyMaxCr = getDestroyUndeadMaxCr5e(payload.clericLevel || 1);
+      const turned: string[] = [];
+      const destroyed: string[] = [];
+      const ignored: string[] = [];
+
+      for (const id of payload.targetCombatantIds || []) {
+        const target = room.combat.combatants.find((c) => c.id === id);
+        if (!target || (target.hp ?? 0) <= 0) continue;
+        if (!isCreatureUndead5e(target)) {
+          ignored.push(target.name);
+          continue;
+        }
+        const sb = resolveMonsterStatBlock(target);
+        const wisMod = Math.floor(((sb.abilities?.wis ?? 10) - 10) / 2);
+        const wisSave = sb.savingThrows?.wis ?? wisMod;
+        const roll = rollDiceExpression(`1d20${wisSave >= 0 ? `+${wisSave}` : wisSave}`, 'normal');
+        const passed = roll.total >= payload.saveDc;
+        appendLog(io, room, {
+          id: `turn-sv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: target.name,
+          senderRole: 'DM',
+          title: `感知豁免（对抗驱散不死生物 DC ${payload.saveDc}）`,
+          roll,
+          meta: { dcTarget: payload.saveDc, dcSuccess: passed },
+        });
+        if (!passed) {
+          const targetCr = parseCrNumber5e(sb.cr);
+          if (destroyMaxCr >= 0 && targetCr <= destroyMaxCr) {
+            target.hp = 0;
+            target.healthTier = 'dead';
+            target.conditions = Array.from(new Set([...target.conditions, '昏迷', '倒地']));
+            destroyed.push(`${target.name}(CR ${sb.cr})`);
+          } else {
+            if (!target.conditions.includes('恐慌')) {
+              target.conditions = [...target.conditions, '恐慌'];
+            }
+            turned.push(target.name);
+          }
+        }
+      }
+
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `turn-res-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '驱散不死生物',
+        senderRole: session.role,
+        content: `☀️【${payload.casterName}】高举圣徽施展【驱散不死生物】（DC ${payload.saveDc}）：${
+          destroyed.length > 0 ? `💥 直接摧毁（Lv.${payload.clericLevel} 摧毁不死）：${destroyed.join('、')}！` : ''
+        }${turned.length > 0 ? `😱 成功驱散（陷入恐慌逃离）：${turned.join('、')}！` : ''}${
+          destroyed.length === 0 && turned.length === 0 ? '范围内没有不死生物豁免失败。' : ''
+        }${ignored.length > 0 ? `（非不死生物免疫跳过：${ignored.join('、')}）` : ''}`,
+      });
+      ack?.({ ok: true, turned, destroyed, ignored });
     }
   );
 
@@ -3158,7 +3475,13 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const c = payload.combatantId
         ? room.combat.combatants.find((x) => x.id === payload.combatantId)
         : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
-      const member = room.members[session.clientId];
+      // V24 Security: Verify ownership on combat:wild-shape!
+      if (c && session.role !== 'DM' && c.ownerClientId !== session.clientId) {
+        ack?.({ ok: false, error: '无权操作他人角色的荒野形态' });
+        return;
+      }
+      const ownerClientId = c?.ownerClientId || session.clientId;
+      const member = room.members[ownerClientId];
       const actorName = c?.name || member?.characterSummary?.name || session.nickname;
 
       if (payload.action === 'enter' && payload.form) {
@@ -3177,10 +3500,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           }
           syncMemberFromCombatant(io, room, c);
           broadcastCombat(io, room);
-        } else if (member?.characterSummary) {
-          member.characterSummary.wildShapeName = ws.name;
-          member.characterSummary.wildShapeHp = ws.hp;
-          member.characterSummary.wildShapeMaxHp = ws.maxHp;
+        } else if (member) {
+          if (member.characterSummary) {
+            member.characterSummary.wildShapeName = ws.name;
+            member.characterSummary.wildShapeHp = ws.hp;
+            member.characterSummary.wildShapeMaxHp = ws.maxHp;
+          }
+          if (member.characterSheet) {
+            member.characterSheet.wildShapeForm = { ...ws };
+          }
+          const pcTok = room.battleMap.tokens.find(
+            (t) => t.kind === 'PC' && t.ownerClientId === ownerClientId
+          );
+          if (pcTok && pcTok.sizeInCells !== ws.sizeInCells) {
+            pcTok.sizeInCells = ws.sizeInCells;
+            broadcastMap(io, room);
+          }
           broadcastMembers(io, room);
         }
         appendLog(io, room, {
@@ -3251,15 +3586,16 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     }
   );
 
-  // V20: Concentration-Linked Spell Effects (Bless / Invisibility / Faerie Fire / Bane auto-cleanup!)
+  // V20+V24: Concentration-Linked Spell Effects (Bless / Invisibility / Greater Invisibility / Haste / Faerie Fire / Bane auto-cleanup!)
   socket.on(
     'combat:apply-concentration-links',
     (
       payload: {
         casterCombatantId?: string;
         spellName: string;
-        links: Array<{ targetCombatantId: string; condition: ConditionTag }>;
+        links: Array<{ targetCombatantId: string; condition: ConditionTag | '加速' }>;
         applyConditionsNow?: boolean;
+        invisibilityKind?: 'normal' | 'greater';
       },
       ack?: (res: { ok: boolean }) => void
     ) => {
@@ -3276,6 +3612,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         ack?.({ ok: false });
         return;
       }
+      if (session.role !== 'DM' && caster.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
       // Replace any previous concentration spell's linked effects first (PHB p.203)!
       clearConcentrationLinks(io, room, caster, `改施新专注法术【${payload.spellName}】`);
       caster.concentrationLinks = [...(payload.links || [])];
@@ -3289,11 +3629,16 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         for (const link of payload.links || []) {
           const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
           if (!tgt) continue;
+          if (link.condition === '加速') continue;
           if (!tgt.conditions.includes(link.condition)) {
             tgt.conditions = [...tgt.conditions, link.condition];
           }
+          if (link.condition === '隐形') {
+            tgt.invisibilityKind = payload.invisibilityKind || (/高等/.test(payload.spellName) ? 'greater' : 'normal');
+          }
           if (link.condition === '妖火') {
             tgt.conditions = tgt.conditions.filter((x) => x !== '隐形');
+            tgt.invisibilityKind = undefined;
           }
           syncMemberFromCombatant(io, room, tgt, { broadcast: false });
           if (tgt.type === 'pc' && tgt.ownerClientId) {

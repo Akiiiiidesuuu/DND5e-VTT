@@ -1,5 +1,5 @@
 import type { Server, Socket } from 'socket.io';
-import type { Combatant, LogEntry, MemberRole, ServerRoomState } from '@dnd-vtt/shared';
+import type { Combatant, ConditionTag, LogEntry, MemberRole, ServerRoomState } from '@dnd-vtt/shared';
 import {
   sanitizeCombatForRole,
   sanitizeMapForRole,
@@ -159,6 +159,9 @@ export function syncMemberFromCombatant(
     if (combatant.hp !== undefined) member.characterSheet.hp.current = combatant.hp;
     if (combatant.maxHp !== undefined) member.characterSheet.hp.max = combatant.maxHp;
     if (combatant.tempHp !== undefined) member.characterSheet.hp.temp = combatant.tempHp;
+    if (combatant.ac !== undefined) member.characterSheet.ac = combatant.ac;
+    if (combatant.tempAcBonus !== undefined) member.characterSheet.tempAcBonus = combatant.tempAcBonus;
+    if (combatant.exhaustion !== undefined) member.characterSheet.exhaustion = combatant.exhaustion;
     member.characterSheet.conditions = [...combatant.conditions];
     member.characterSheet.concentrating = combatant.conditions.includes('专注');
     member.characterSheet.wildShapeForm = combatant.wildShapeForm
@@ -170,7 +173,6 @@ export function syncMemberFromCombatant(
     if (combatant.deathSaves !== undefined) {
       member.characterSheet.deathSaves = { ...combatant.deathSaves };
     }
-    member.characterSheet.wildShapeForm = combatant.wildShapeForm ?? null;
   }
 
   if (opts?.broadcast !== false) {
@@ -198,8 +200,22 @@ export function clearConcentrationLinks(
   for (const link of links) {
     const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
     if (!tgt) continue;
-    if (!tgt.conditions.includes(link.condition)) continue;
+    // V24: Haste concentration break -> remove hasteActive & trigger 1-turn Lethargy (PHB p.250)!
+    if (link.condition === '加速' && tgt.hasteActive) {
+      tgt.hasteActive = false;
+      tgt.hasteLethargy = true;
+      tgt.customBuffs = (tgt.customBuffs || []).filter((b) => !/加速术/.test(b.name));
+      clearedDescriptions.push(`${tgt.name}【加速术结束→陷入1回合加速虚弱】`);
+      if (tgt.type === 'pc' && tgt.ownerClientId) {
+        syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+        membersTouched = true;
+      }
+      continue;
+    }
+    if (!tgt.conditions.includes(link.condition as ConditionTag)) continue;
     tgt.conditions = tgt.conditions.filter((c) => c !== link.condition);
+    if (link.condition === '隐形') tgt.invisibilityKind = undefined;
+    if (link.condition === '魅惑' || link.condition === '昏迷') tgt.wakeOnDamage = false;
     clearedDescriptions.push(`${tgt.name}【${link.condition}】`);
     if (tgt.type === 'pc' && tgt.ownerClientId) {
       syncMemberFromCombatant(io, room, tgt, { broadcast: false });
@@ -208,7 +224,7 @@ export function clearConcentrationLinks(
       if (m?.socketId) {
         io.to(m.socketId).emit('character:condition-delta', {
           add: [],
-          remove: [link.condition],
+          remove: [link.condition as ConditionTag],
           conditions: tgt.conditions,
         });
       }

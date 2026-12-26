@@ -321,6 +321,115 @@ export function evaluateActionRange5e(params: {
 // 3. D&D 5e Condition Advantage / Disadvantage & Auto-Crit Engine (PHB p.173, p.290)
 // ============================================================================
 
+export interface CreatureSenses5e {
+  blindsightFt: number;
+  truesightFt: number;
+  tremorsenseFt: number;
+  darkvisionFt: number;
+}
+
+/** Parses Chinese & English D&D 5e sense strings (e.g. "盲视 30 尺，真视 120 尺", "盲斗", "blindsight 60 ft."). */
+export function parseCreatureSenses5e(sensesText?: string): CreatureSenses5e {
+  const txt = sensesText || '';
+  const matchMax = (re: RegExp): number => {
+    let max = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(txt)) !== null) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > max) max = n;
+    }
+    return max;
+  };
+  let blindsightFt = matchMax(/(?:盲视|blindsight)\s*(\d+)/gi);
+  // 5e TCoE Blind Fighting fighting style grants 10ft blindsight
+  if (blindsightFt < 10 && /盲斗|blind\s*fighting/i.test(txt)) {
+    blindsightFt = 10;
+  }
+  const truesightFt = matchMax(/(?:真视|真实视觉|truesight)\s*(\d+)/gi);
+  const tremorsenseFt = matchMax(/(?:震颤感知|tremorsense)\s*(\d+)/gi);
+  const darkvisionFt = matchMax(/(?:黑暗视觉|darkvision)\s*(\d+)/gi);
+  return { blindsightFt, truesightFt, tremorsenseFt, darkvisionFt };
+}
+
+export function canCreatureSeeTarget5e(params: {
+  observerId?: string;
+  observerConditions?: string[];
+  observerSensesText?: string;
+  targetId?: string;
+  targetConditions?: string[];
+  distanceFt?: number;
+}): { canSee: boolean; piercedInvisibility?: boolean; senseUsed?: string; reason?: string } {
+  if (params.observerId && params.targetId && params.observerId === params.targetId) {
+    return { canSee: true };
+  }
+  const obsConds = new Set(params.observerConditions || []);
+  const tgtConds = new Set(params.targetConditions || []);
+  const senses = parseCreatureSenses5e(params.observerSensesText);
+  const dist = params.distanceFt;
+
+  const hasBlindsightInRange =
+    senses.blindsightFt > 0 && (dist === undefined ? true : dist <= senses.blindsightFt);
+  const hasTruesightInRange =
+    senses.truesightFt > 0 && (dist === undefined ? true : dist <= senses.truesightFt);
+
+  // Blinded observer cannot see unless Blindsight covers the target's distance
+  if (obsConds.has('失明')) {
+    if (hasBlindsightInRange) {
+      return { canSee: true, piercedInvisibility: tgtConds.has('隐形'), senseUsed: `盲视 ${senses.blindsightFt} 尺` };
+    }
+    return { canSee: false, reason: '处于【失明】状态，无法看见目标' };
+  }
+
+  // Invisible target (without Faerie Fire glow) cannot be seen unless pierced by Truesight or Blindsight
+  if (tgtConds.has('隐形') && !tgtConds.has('妖火')) {
+    if (hasTruesightInRange) {
+      return { canSee: true, piercedInvisibility: true, senseUsed: `真视 ${senses.truesightFt} 尺` };
+    }
+    if (hasBlindsightInRange) {
+      return { canSee: true, piercedInvisibility: true, senseUsed: `盲视 ${senses.blindsightFt} 尺` };
+    }
+    return { canSee: false, reason: '目标处于【隐形】状态且未被【妖火】照亮，无法被常规视觉看见' };
+  }
+
+  return { canSee: true };
+}
+
+const SIGHT_REQUIRED_SPELL_IDS = new Set([
+  'sp-magic-missile',
+  'sp-hold-person',
+  'sp-hold-monster',
+  'sp-healing-word',
+  'sp-vicious-mockery',
+  'sp-sacred-flame',
+  'sp-blight',
+  'sp-banishment',
+  'sp-polymorph',
+  'sp-counterspell',
+  'sp-hellish-rebuke',
+  'sp-hex',
+  'sp-hunters-mark',
+  'sp-heal',
+  'sp-haste',
+  'sp-shield-of-faith',
+  'sp-charm-person',
+  'sp-suggestion',
+  'sp-command',
+  'sp-disintegrate',
+  'sp-blindness-deafness',
+  'sp-dissonant-whispers',
+  'sp-toll-the-dead',
+]);
+
+/** PHB p.204: Spells that explicitly require "a creature/target you can see" cannot target invisible creatures unless seen. */
+export function spellRequiresSight5e(
+  spell: Pick<CharacterSpell, 'id' | 'name' | 'attackType' | 'summary'>
+): boolean {
+  if (SIGHT_REQUIRED_SPELL_IDS.has(spell.id)) return true;
+  // Attack-roll spells (Fire Bolt, Eldritch Blast, Scorching Ray, Guiding Bolt, etc.) can fire blind at Disadvantage
+  if (spell.attackType === 'spell') return false;
+  return /可见目标|可见生物|能看见的|视野内(?:一名|一个|的)/.test(spell.summary || '');
+}
+
 export interface ConditionAttackEval {
   mode: AdvantageMode;
   advSources: string[];
@@ -332,6 +441,8 @@ export interface ConditionAttackEval {
 export function computeAttackAdvantage5e(params: {
   attackerConditions?: string[];
   targetConditions?: string[];
+  attackerSensesText?: string;
+  targetSensesText?: string;
   isMelee: boolean;
   distanceFt?: number;
   rangeDisadvantageReason?: string;
@@ -345,10 +456,25 @@ export function computeAttackAdvantage5e(params: {
   const tgtConds = new Set(params.targetConditions || []);
   const within5ft = params.distanceFt !== undefined ? params.distanceFt <= 5 : params.isMelee;
 
-  // Attacker conditions
-  if (atkConds.has('隐形') && !atkConds.has('妖火')) advSources.push('攻击者【隐形】');
+  const atkSight = canCreatureSeeTarget5e({
+    observerConditions: params.attackerConditions,
+    observerSensesText: params.attackerSensesText,
+    targetConditions: params.targetConditions,
+    distanceFt: params.distanceFt,
+  });
+  const tgtSight = canCreatureSeeTarget5e({
+    observerConditions: params.targetConditions,
+    observerSensesText: params.targetSensesText,
+    targetConditions: params.attackerConditions,
+    distanceFt: params.distanceFt,
+  });
+
+  // Attacker conditions (PHB p.194 Unseen Attackers: advantage only if target CANNOT see attacker!)
+  if (atkConds.has('隐形') && !atkConds.has('妖火') && !tgtSight.canSee) {
+    advSources.push('攻击者【隐形】');
+  }
   if (atkConds.has('中毒')) disSources.push('攻击者【中毒】');
-  if (atkConds.has('失明')) disSources.push('攻击者【失明】');
+  if (atkConds.has('失明') && !atkSight.canSee) disSources.push('攻击者【失明】');
   if (atkConds.has('恐慌')) disSources.push('攻击者【恐慌】');
   if (atkConds.has('束缚')) disSources.push('攻击者【束缚】');
   if (atkConds.has('倒地')) disSources.push('攻击者【倒地】');
@@ -357,7 +483,7 @@ export function computeAttackAdvantage5e(params: {
   if (tgtConds.has('妖火')) advSources.push('目标【妖火】发光造优');
   if (tgtConds.has('曳光')) advSources.push('目标【曳光】下击优势');
   if (tgtConds.has('束缚')) advSources.push('目标【束缚】');
-  if (tgtConds.has('失明')) advSources.push('目标【失明】');
+  if (tgtConds.has('失明') && !tgtSight.canSee) advSources.push('目标【失明】');
   if (tgtConds.has('眩晕')) advSources.push('目标【眩晕】');
   if (tgtConds.has('麻痹')) {
     advSources.push('目标【麻痹】');
@@ -371,8 +497,10 @@ export function computeAttackAdvantage5e(params: {
     if (within5ft) advSources.push('目标【倒地】(5尺内优势)');
     else disSources.push('目标【倒地】(5尺外劣势)');
   }
-  if (tgtConds.has('隐形') && !tgtConds.has('妖火')) disSources.push('目标【隐形】');
-  if (tgtConds.has('回避')) disSources.push('目标【回避】');
+  if (tgtConds.has('隐形') && !tgtConds.has('妖火') && !atkSight.canSee) {
+    disSources.push('目标【隐形】');
+  }
+  if (tgtConds.has('回避') && tgtSight.canSee) disSources.push('目标【回避】');
 
   if (params.rangeDisadvantageReason) {
     disSources.push(params.rangeDisadvantageReason);
@@ -502,7 +630,7 @@ export function applyDamageModifiers5e(
   damageType: string | undefined,
   target: Pick<
     Combatant,
-    'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock' | 'customBuffs'
+    'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock' | 'customBuffs' | 'bearTotemRage'
   >,
   opts?: { isMagicalOrSilvered?: boolean }
 ): {
@@ -551,9 +679,16 @@ export function applyDamageModifiers5e(
   ]);
 
   if ((target.conditions || []).includes('狂暴')) {
-    resistances.add('钝击');
-    resistances.add('穿刺');
-    resistances.add('挥砍');
+    if (target.bearTotemRage) {
+      // 5e PHB p.50 Totem Warrior (Bear): Resistance to ALL damage except Psychic while raging!
+      if (!/心灵|psychic/i.test(dtype)) {
+        resistances.add(dtype);
+      }
+    } else {
+      resistances.add('钝击');
+      resistances.add('穿刺');
+      resistances.add('挥砍');
+    }
   }
 
   const matches = (set: Set<string>, checkMagicBypass = false) =>
@@ -1182,8 +1317,9 @@ export function findOpportunityAttackThreateners(params: {
   toY: number;
   battleMap: BattleMapState;
   combatants: Combatant[];
+  getObserverSenses?: (c: Combatant) => string | undefined;
 }): Combatant[] {
-  const { mover, moverToken, fromX, fromY, toX, toY, battleMap, combatants } = params;
+  const { mover, moverToken, fromX, fromY, toX, toY, battleMap, combatants, getObserverSenses } = params;
   if (mover.disengaged) return [];
   const startTok: MapToken = { ...moverToken, x: fromX, y: fromY };
   const endTok: MapToken = { ...moverToken, x: toX, y: toY };
@@ -1193,7 +1329,7 @@ export function findOpportunityAttackThreateners(params: {
   for (const other of combatants) {
     if (other.id === mover.id) continue;
     if ((other.hp ?? 1) <= 0) continue;
-    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕' || c === '失明')) continue;
+    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕')) continue;
     const isHostile =
       (mover.type === 'pc' && other.type === 'monster') ||
       (mover.type === 'npc' && other.type === 'monster') ||
@@ -1208,6 +1344,19 @@ export function findOpportunityAttackThreateners(params: {
     const startDist = calcTokenDistanceFt(startTok, otherTok, g);
     const endDist = calcTokenDistanceFt(endTok, otherTok, g);
     if (startDist <= reachFt && endDist > reachFt) {
+      // PHB p.195: Opportunity Attacks require SEEING the creature leaving your reach!
+      const obsSenses = [other.statBlock?.senses || '', getObserverSenses?.(other) || '']
+        .filter(Boolean)
+        .join(' ');
+      const sight = canCreatureSeeTarget5e({
+        observerId: other.id,
+        observerConditions: other.conditions,
+        observerSensesText: obsSenses,
+        targetId: mover.id,
+        targetConditions: mover.conditions,
+        distanceFt: startDist,
+      });
+      if (!sight.canSee) continue;
       threateners.push(other);
     }
   }
@@ -1442,6 +1591,7 @@ export interface OpportunityAttackEval {
 export function evaluateOpportunityAttack5e(params: {
   attacker?: Combatant;
   attackerConditions: string[];
+  attackerSensesText?: string;
   attackerHp: number;
   attackerReachFt: number;
   target?: Combatant;
@@ -1451,6 +1601,7 @@ export function evaluateOpportunityAttack5e(params: {
   const {
     attacker,
     attackerConditions,
+    attackerSensesText,
     attackerHp,
     attackerReachFt,
     target,
@@ -1463,11 +1614,30 @@ export function evaluateOpportunityAttack5e(params: {
   if (incap.incapacitated) {
     return { ok: false, reason: incap.reason, reachFt };
   }
-  if (attackerConditions.includes('失明')) {
-    return { ok: false, reason: '处于【失明】状态无法看见目标离开触及，不能发动借机攻击', reachFt };
-  }
   if (!target) {
     return { ok: false, reason: '请先锁定 1 名处于近战触及内（或刚离开触及）的敌对目标', reachFt };
+  }
+  const obsSenses = [attacker?.statBlock?.senses || '', attackerSensesText || ''].filter(Boolean).join(' ');
+  let liveDistFt: number | undefined;
+  if (battleMap && attacker) {
+    const aTok = findTokenForCombatant(attacker, battleMap.tokens);
+    const tTok = findTokenForCombatant(target, battleMap.tokens);
+    if (aTok && tTok) liveDistFt = calcTokenDistanceFt(aTok, tTok, battleMap.gridSize);
+  }
+  const sightCheck = canCreatureSeeTarget5e({
+    observerId: attacker?.id,
+    observerConditions: attackerConditions,
+    observerSensesText: obsSenses,
+    targetId: target.id,
+    targetConditions: target.conditions,
+    distanceFt: liveDistFt ?? reachFt,
+  });
+  if (!sightCheck.canSee) {
+    return {
+      ok: false,
+      reason: `${sightCheck.reason}，无法发动借机攻击（PHB p.195 借机攻击须看见目标）`,
+      reachFt,
+    };
   }
   if (attacker) {
     const disp = validateTargetDisposition5e({
@@ -1678,6 +1848,14 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
         armorFormula = `${item.name}(${item.armorBaseAc}+敏捷${capped >= 0 ? `+${capped}` : capped})`;
       } else {
         armorFormula = `${item.name}(${item.armorBaseAc})`;
+        // 5e PHB p.144 Heavy Armor STR requirement: -10ft speed if STR < strengthReq (Dwarf exempt!)
+        if (
+          item.strengthReq &&
+          (character.abilities?.str ?? 10) < item.strengthReq &&
+          !getRacialPassives5e(character.race).dwarvenResilience
+        ) {
+          speedBonus -= 10;
+        }
       }
       armorBase = ac;
       if (item.stealthDisadvantage) stealthDisadvantage = true;
@@ -1712,12 +1890,13 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
     }
   }
 
-  // Merge 5e racial resistances (Dwarf Poison, Tiefling Fire)
-  for (const rr of getRacialResistances5e(character.race)) {
+  // Merge 5e racial resistances (Dwarf Poison, Tiefling Fire, Dragonborn Draconic Ancestry)
+  for (const rr of getRacialResistances5e(character.race, character.featuresAndNotes)) {
     resSet.add(rr);
   }
 
   const fightingStyles = getCharacterFightingStyles5e(character);
+  const featInv = getCharacterFeatsAndInvocations5e(character);
 
   let computedAc: number | null = null;
   if (armorBase !== null) {
@@ -1726,16 +1905,21 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
     if (defenseBonus > 0) {
       armorFormula = `${armorFormula}+防御(+1)`;
     }
-  } else if (flatAcBonus > 0) {
+  } else if (flatAcBonus > 0 || featInv.draconicResilience) {
     const cls = character.className || '';
     let baseUnarmored = 10 + dexMod;
+    if (featInv.draconicResilience) {
+      baseUnarmored = Math.max(baseUnarmored, 13 + dexMod);
+    }
     if (cls.includes('野蛮人')) {
       baseUnarmored = Math.max(baseUnarmored, 10 + dexMod + calcAbilityMod(character.abilities.con));
     } else if (cls.includes('武僧') && !inv.some((i) => i.equipped && i.kind === 'shield')) {
       baseUnarmored = Math.max(baseUnarmored, 10 + dexMod + calcAbilityMod(character.abilities.wis));
     }
     computedAc = baseUnarmored + flatAcBonus;
-    armorFormula = `无甲(${baseUnarmored})+装备(${flatAcBonus})`;
+    armorFormula = featInv.draconicResilience
+      ? `龙脉鳞甲(${baseUnarmored})${flatAcBonus > 0 ? `+装备(${flatAcBonus})` : ''}`
+      : `无甲(${baseUnarmored})+装备(${flatAcBonus})`;
   }
 
   return {
@@ -2465,12 +2649,98 @@ export const WEAPON_PROPERTY_LABELS: Record<WeaponProperty, string> = {
   loading: '装填',
 };
 
-export function getRacialResistances5e(race?: string): string[] {
+export function getDragonbornElement5e(featuresAndNotes?: string): string {
+  const txt = featuresAndNotes || '';
+  if (/冰|寒冷|白龙|银龙|cold/i.test(txt)) return '寒冷';
+  if (/闪电|雷电|蓝龙|青铜龙|lightning/i.test(txt)) return '闪电';
+  if (/强酸|黑龙|红铜龙|acid/i.test(txt)) return '强酸';
+  if (/毒素|绿龙|poison/i.test(txt)) return '毒素';
+  return '火焰';
+}
+
+export function getRacialResistances5e(race?: string, featuresAndNotes?: string): string[] {
   const passives = getRacialPassives5e(race);
   const res: string[] = [];
   if (passives.dwarvenResilience) res.push('毒素');
   if (passives.hellishResistance) res.push('火焰');
-  return res;
+  if (/龙裔|dragonborn/i.test(race || '')) {
+    res.push(getDragonbornElement5e(featuresAndNotes));
+  }
+  return Array.from(new Set(res));
+}
+
+export interface CharacterFeatsAndInvocations5e {
+  warCaster: boolean;
+  gwm: boolean;
+  sharpshooter: boolean;
+  sentinel: boolean;
+  pam: boolean;
+  agonizingBlast: boolean;
+  repellingBlast: boolean;
+  eldritchSpear: boolean;
+  bearTotem: boolean;
+  draconicResilience: boolean;
+}
+
+export function getCharacterFeatsAndInvocations5e(
+  character: Pick<CharacterSheet, 'className' | 'subclass' | 'featuresAndNotes' | 'featureActions'>
+): CharacterFeatsAndInvocations5e {
+  const text = `${character.subclass || ''}\n${character.featuresAndNotes || ''}\n${(
+    character.featureActions || []
+  )
+    .map((f) => `${f.name} ${f.summary}`)
+    .join('\n')}`;
+  const isSorcerer = /术士|sorcerer/i.test(character.className || '');
+  const isBarbarian = /野蛮人|barbarian/i.test(character.className || '');
+  return {
+    warCaster: /战地施法者|War Caster/i.test(text),
+    gwm: /巨武器大师|Great Weapon Master/i.test(text),
+    sharpshooter: /神射手|Sharpshooter/i.test(text),
+    sentinel: /哨兵|Sentinel/i.test(text),
+    pam: /长柄武器大师|Polearm Master/i.test(text),
+    agonizingBlast: /苦痛魔爆|Agonizing Blast/i.test(text),
+    repellingBlast: /斥力魔爆|Repelling Blast/i.test(text),
+    eldritchSpear: /魔能长枪|Eldritch Spear/i.test(text),
+    bearTotem: isBarbarian && /图腾|熊图腾|totem|bear/i.test(text),
+    draconicResilience: isSorcerer && /龙脉|龙族|draconic/i.test(text),
+  };
+}
+
+export function isCreatureUndead5e(target?: Pick<Combatant, 'name' | 'statBlock'>): boolean {
+  if (!target) return false;
+  const hay = `${target.name || ''} ${target.statBlock?.sizeAndType || ''} ${target.statBlock?.category || ''}`;
+  return /不死|亡灵|undead|骷髅|僵尸|吸血鬼|巫妖|幽灵|怨灵|尸妖|木乃伊|食尸鬼|暗影|skeleton|zombie|vampire|lich|ghost|wraith|wight|mummy|ghoul|shadow/i.test(
+    hay
+  );
+}
+
+export function isCreatureUndeadOrFiend5e(target?: Pick<Combatant, 'name' | 'statBlock'>): boolean {
+  if (!target) return false;
+  if (isCreatureUndead5e(target)) return true;
+  const hay = `${target.name || ''} ${target.statBlock?.sizeAndType || ''} ${target.statBlock?.category || ''}`;
+  return /邪魔|恶魔|魔鬼|炼狱|炎魔|小恶魔|fiend|demon|devil|balor|imp|succubus|incubus|pit fiend/i.test(
+    hay
+  );
+}
+
+export function parseCrNumber5e(cr?: string): number {
+  if (!cr) return 0;
+  const s = cr.trim();
+  if (s.includes('/')) {
+    const [a, b] = s.split('/').map(Number);
+    return b ? a / b : 0;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function getDestroyUndeadMaxCr5e(clericLevel: number): number {
+  if (clericLevel >= 17) return 4;
+  if (clericLevel >= 14) return 3;
+  if (clericLevel >= 11) return 2;
+  if (clericLevel >= 8) return 1;
+  if (clericLevel >= 5) return 0.5;
+  return -1;
 }
 
 export function getCharacterSize5e(race?: string): 'Small' | 'Medium' {
@@ -2506,7 +2776,7 @@ export function getCharacterFightingStyles5e(
     twf: /战斗风格[：:]\s*双武器战斗|双武器战斗（Two-Weapon Fighting）|Two-Weapon Fighting/i.test(
       text
     ),
-    protection: /战斗风格[：:]\s*保护|保护（Protection）|Fighting Style.*Protection/i.test(text),
+    protection: /战斗风格[：:]\s*(?:保护|护卫)|(?:保护|护卫)（Protection）|Fighting Style.*Protection/i.test(text),
   };
 }
 
@@ -2749,6 +3019,11 @@ export interface ResolvedWeaponAttackProfile5e {
   gwfEligible: boolean;
   fightingStyleNotes: string[];
   isDualWielding: boolean;
+  /** V24: Available -5 hit / +10 dmg power attack feat for this weapon */
+  powerAttackFeat?: 'gwm' | 'sharpshooter';
+  /** V24: Sharpshooter ignores Half & Three-Quarters Cover + Long Range disadvantage */
+  ignoreCover: boolean;
+  ignoreLongRangeDisadv: boolean;
 }
 
 /**
@@ -2757,10 +3032,12 @@ export interface ResolvedWeaponAttackProfile5e {
  * - Versatile: switches 1d8 <-> 1d10 when gripMode === 'two-handed' and no shield/offhand weapon
  * - Heavy + Small creature (Halfling/Gnome): flags Disadvantage
  * - Fighting Styles: Archery (+2 ranged hit), Dueling (+2 1H melee damage w/ no 2nd weapon), GWF (reroll 1-2 on 2H melee), TWF (offhand adds mod)
+ * - Feats: Great Weapon Master & Sharpshooter (-5 hit / +10 damage toggle + Sharpshooter ignore cover & long range)
  */
 export function resolveWeaponAttackProfile5e(
   character: CharacterSheet,
-  attack: CharacterAttack
+  attack: CharacterAttack,
+  opts?: { powerAttack?: boolean }
 ): ResolvedWeaponAttackProfile5e {
   const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
   const strMod = calcAbilityMod(character.abilities.str);
@@ -2876,9 +3153,28 @@ export function resolveWeaponAttackProfile5e(
     }
   }
 
-  const effectiveAttackBonus =
+  const effectiveAttackBonusBase =
     effectiveAbilityMod + (proficient ? pb : 0) + (attack.extraAtkBonus || 0) + styleAtkBonus;
-  const effectiveDamageBonus = abilityDmgPart + styleDmgBonus;
+  const effectiveDamageBonusBase = abilityDmgPart + styleDmgBonus;
+
+  // V24: Great Weapon Master & Sharpshooter Feats
+  const feats = getCharacterFeatsAndInvocations5e(character);
+  const powerAttackFeat: 'gwm' | 'sharpshooter' | undefined =
+    !isSpell && feats.gwm && attack.attackType === 'melee' && properties.includes('heavy')
+      ? 'gwm'
+      : !isSpell && feats.sharpshooter && attack.attackType === 'ranged'
+        ? 'sharpshooter'
+        : undefined;
+  const ignoreCover = !isSpell && feats.sharpshooter && attack.attackType === 'ranged';
+  const ignoreLongRangeDisadv = !isSpell && feats.sharpshooter && attack.attackType === 'ranged';
+
+  let powerAtkDelta = 0;
+  let powerDmgDelta = 0;
+  if (powerAttackFeat && opts?.powerAttack) {
+    powerAtkDelta = -5;
+    powerDmgDelta = 10;
+    fightingStyleNotes.push(powerAttackFeat === 'gwm' ? '巨武器大师(-5/+10)' : '神射手(-5/+10)');
+  }
 
   return {
     properties,
@@ -2890,14 +3186,17 @@ export function resolveWeaponAttackProfile5e(
     canSwitchToTwoHanded,
     gripMode,
     effectiveDamageDiceExpr,
-    effectiveDamageBonus,
-    effectiveAttackBonus,
+    effectiveDamageBonus: effectiveDamageBonusBase + powerDmgDelta,
+    effectiveAttackBonus: effectiveAttackBonusBase + powerAtkDelta,
     proficient,
     heavySmallDisadvantage,
     heavySmallReason,
     gwfEligible,
     fightingStyleNotes,
     isDualWielding,
+    powerAttackFeat,
+    ignoreCover,
+    ignoreLongRangeDisadv,
   };
 }
 

@@ -148,9 +148,16 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         if (summary.tempAcBonus !== undefined) c.tempAcBonus = summary.tempAcBonus;
         if (summary.hasEvasion !== undefined) c.hasEvasion = summary.hasEvasion;
         if (summary.meleeReachFt !== undefined) c.meleeReachFt = summary.meleeReachFt;
-        if (summary.resistances !== undefined) c.resistances = summary.resistances;
-        if (summary.immunities !== undefined) c.immunities = summary.immunities;
-        if (summary.vulnerabilities !== undefined) c.vulnerabilities = summary.vulnerabilities;
+        if (summary.resistances !== undefined) {
+          // V24: Preserve DM-granted resistances on live combatant instead of wiping them
+          c.resistances = Array.from(new Set([...(c.resistances || []), ...summary.resistances]));
+        }
+        if (summary.immunities !== undefined) {
+          c.immunities = Array.from(new Set([...(c.immunities || []), ...summary.immunities]));
+        }
+        if (summary.vulnerabilities !== undefined) {
+          c.vulnerabilities = Array.from(new Set([...(c.vulnerabilities || []), ...summary.vulnerabilities]));
+        }
         if (summary.exhaustion !== undefined) c.exhaustion = summary.exhaustion;
         if (summary.cover !== undefined) c.cover = summary.cover;
         if (summary.concentrationSpell !== undefined) c.concentrationSpell = summary.concentrationSpell;
@@ -434,7 +441,8 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         tempHp: next.hp.temp,
         ac: next.ac,
         tempAcBonus: next.tempAcBonus,
-        speed: next.speed + eqDerived.speedBonus,
+        // V24: next.speed already includes client equipment speed deltas -> do NOT double-add eqDerived.speedBonus!
+        speed: next.speed,
         initBonus,
         passivePerception,
         hasEvasion: hasEvasion5e(next),
@@ -455,17 +463,32 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         (c) => c.type === 'pc' && c.ownerClientId === member.clientId
       );
       if (pcCombatant) {
+        const prevHp = pcCombatant.hp ?? next.hp.current;
         pcCombatant.name = next.name;
         pcCombatant.hp = next.hp.current;
         pcCombatant.maxHp = next.hp.max;
         pcCombatant.tempHp = next.hp.temp;
         pcCombatant.ac = next.ac;
         pcCombatant.initBonus = initBonus;
-        pcCombatant.resistances = eqDerived.resistances;
+        pcCombatant.resistances = Array.from(
+          new Set([...(pcCombatant.resistances || []), ...eqDerived.resistances])
+        );
         pcCombatant.meleeReachFt = maxReach;
         pcCombatant.healthTier = computeHealthTier(next.hp.current, next.hp.max);
-        if (pcCombatant.turnEconomy) {
-          pcCombatant.turnEconomy.maxMovement = next.speed + eqDerived.speedBonus;
+        // V24: Sync 0 HP / Wakeup conditions & deathSaves cleanly
+        if (prevHp > 0 && next.hp.current === 0) {
+          const cs = new Set<ConditionTag>(pcCombatant.conditions);
+          cs.add('昏迷');
+          cs.add('倒地');
+          cs.delete('专注');
+          pcCombatant.conditions = Array.from(cs);
+        } else if (prevHp === 0 && next.hp.current > 0) {
+          pcCombatant.conditions = pcCombatant.conditions.filter((t) => t !== '昏迷');
+          pcCombatant.deathSaves = { successes: 0, failures: 0, stable: false };
+        }
+        // Do NOT overwrite Wild Shape Beast speed!
+        if (pcCombatant.turnEconomy && !pcCombatant.wildShapeForm) {
+          pcCombatant.turnEconomy.maxMovement = next.speed;
         }
         combatDirty = true;
       }

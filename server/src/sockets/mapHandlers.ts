@@ -216,6 +216,10 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
             toY: targetY,
             battleMap: room.battleMap,
             combatants: room.combat.combatants,
+            getObserverSenses: (c) =>
+              c.type === 'pc' && c.ownerClientId
+                ? room.members[c.ownerClientId]?.characterSheet?.featuresAndNotes
+                : c.statBlock?.senses,
           });
           if (threateners.length > 0) {
             const names = threateners.map((t) => `【${t.name}】`).join('、');
@@ -362,6 +366,10 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
             toY: targetY,
             battleMap: room.battleMap,
             combatants: room.combat.combatants,
+            getObserverSenses: (c) =>
+              c.type === 'pc' && c.ownerClientId
+                ? room.members[c.ownerClientId]?.characterSheet?.featuresAndNotes
+                : c.statBlock?.senses,
           });
           if (threateners.length > 0) {
             const oaWindow = {
@@ -420,7 +428,16 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         return;
       }
 
-      Object.assign(token, payload.patch);
+      if (session.role === 'DM') {
+        Object.assign(token, payload.patch);
+      } else {
+        // V24 Security: PL token:update may only edit safe cosmetic fields (blocks teleport/resize/hide bypass!)
+        const p = payload.patch || {};
+        if (p.name !== undefined) token.name = p.name;
+        if (p.label !== undefined) token.label = p.label;
+        if (p.color !== undefined) token.color = p.color;
+        if (p.avatarUrl !== undefined) token.avatarUrl = p.avatarUrl;
+      }
       if (token.isHidden) {
         io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
       } else {

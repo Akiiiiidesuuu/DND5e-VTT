@@ -5,25 +5,33 @@ import {
   buildInjuryNarrative,
   calcAbilityMod,
   calcTokenDistanceFt,
+  canCreatureSeeTarget5e,
   computeBlessBaneRollModifier5e,
   computeConcentrationDc,
   computeCoverBonus5e,
   computeHealthTier,
   evaluateCustomBuffModifiers5e,
+  findCombatantForToken,
   findTokenForCombatant,
   getExhaustionEffects5e,
+  getCharacterFeatsAndInvocations5e,
   getRacialPassives5e,
   getRacialResistances5e,
   HEALTH_TIER_META,
   INCAPACITATING_CONDITIONS,
   isAttackMagicalOrSilvered5e,
+  isCombatantDead,
+  isTargetAllyOf,
+  isTokenInsideAoeTemplate,
   resolveMonsterStatBlock,
   rollDiceExpression,
   type AbilityKey,
   type AdvantageMode,
+  type AoeTemplateGeometry,
   type CheckRequestPayload,
   type Combatant,
   type ConditionTag,
+  type DeathSavesState,
   type ReactionSpellKind,
   type ReactionSpellWindow,
   type ServerRoomState,
@@ -49,7 +57,10 @@ export interface UndoSnapshot {
   prevMaxHp: number;
   prevTempHp: number;
   prevConditions: ConditionTag[];
+  prevDeathSaves?: DeathSavesState;
   prevWildShapeForm?: WildShapeFormState | null;
+  prevMaxMovement?: number;
+  prevTokenSize?: number;
   createdAt: number;
 }
 
@@ -123,10 +134,12 @@ function pruneStores(): void {
   }
 }
 
-export function getEffectiveAc(c: Combatant): number {
+export function getEffectiveAc(c: Combatant, opts?: { ignoreCover?: boolean }): number {
   const baseAc = c.wildShapeForm ? c.wildShapeForm.ac : (c.ac ?? 10);
   const buffAc = evaluateCustomBuffModifiers5e(c.customBuffs).acBonus;
-  return baseAc + (c.tempAcBonus ?? 0) + buffAc + computeCoverBonus5e(c.cover);
+  const hasteAc = c.hasteActive && !(c.customBuffs || []).some((b) => /加速术/.test(b.name)) ? 2 : 0;
+  const coverBonus = opts?.ignoreCover ? 0 : computeCoverBonus5e(c.cover);
+  return baseAc + (c.tempAcBonus ?? 0) + buffAc + hasteAc + coverBonus;
 }
 
 /** Checks creature conditionImmunities before automatically applying a condition. */
@@ -151,8 +164,8 @@ export function releaseGrapplesHeldBy(
       if (other.conditions.includes('被擒抱')) {
         other.conditions = other.conditions.filter((c) => c !== '被擒抱');
         if (other.type === 'pc' && other.ownerClientId) {
+          syncMemberFromCombatant(io, room, other);
           const member = room.members[other.ownerClientId];
-          if (member?.characterSummary) member.characterSummary.conditions = other.conditions;
           if (member?.socketId) {
             io.to(member.socketId).emit('character:condition-delta', {
               add: [],
@@ -327,6 +340,7 @@ export function applyHpDeltaToCombatant(
     reduceMaxHp?: boolean;
     isMagicalOrSilvered?: boolean;
     attackIsRanged?: boolean;
+    attackIsMelee?: boolean;
     attackerCombatantId?: string;
     attackerName?: string;
     isRevive?: boolean;
@@ -338,7 +352,11 @@ export function applyHpDeltaToCombatant(
   const maxHp = target.maxHp ?? oldHp;
   const oldTemp = target.tempHp ?? 0;
   const prevConditions = [...target.conditions];
+  const prevDeathSaves = target.deathSaves ? { ...target.deathSaves } : undefined;
   const prevWildShapeForm = target.wildShapeForm ? { ...target.wildShapeForm } : null;
+  const prevMaxMovement = target.turnEconomy?.maxMovement;
+  const prevTok = findTokenForCombatant(target, room.battleMap.tokens);
+  const prevTokenSize = prevTok?.sizeInCells;
 
   let effectiveDelta = delta;
   let modTag: 'resistant' | 'immune' | 'vulnerable' | 'absorb' | undefined;
@@ -347,16 +365,26 @@ export function applyHpDeltaToCombatant(
   if (delta < 0 && !opts?.ignoreModifiers) {
     const isMagOrSilv =
       opts?.isMagicalOrSilvered ?? isAttackMagicalOrSilvered5e(reasonLabel, opts?.damageType);
-    // V23: Automatically merge PC racial resistances (Dwarf Poison, Tiefling Fire)
+    // V23+V24: Automatically merge PC racial resistances (Dwarf Poison, Tiefling Fire, Dragonborn Ancestry) & Bear Totem Rage!
     const ownerMember =
       target.type === 'pc' && target.ownerClientId ? room.members[target.ownerClientId] : undefined;
     const racialRes = ownerMember
-      ? getRacialResistances5e(ownerMember.characterSheet?.race || ownerMember.characterSummary?.race)
+      ? getRacialResistances5e(
+          ownerMember.characterSheet?.race || ownerMember.characterSummary?.race,
+          ownerMember.characterSheet?.featuresAndNotes
+        )
       : [];
+    const bearTotemRage =
+      Boolean(target.bearTotemRage) ||
+      Boolean(
+        ownerMember?.characterSheet &&
+          getCharacterFeatsAndInvocations5e(ownerMember.characterSheet).bearTotem
+      );
     const effectiveTarget =
-      racialRes.length > 0
+      racialRes.length > 0 || bearTotemRage
         ? {
             ...target,
+            bearTotemRage,
             resistances: Array.from(new Set([...(target.resistances || []), ...racialRes])),
           }
         : target;
@@ -388,10 +416,27 @@ export function applyHpDeltaToCombatant(
 
   let massiveDamageKill = false;
   let relentlessEnduranceTriggered = false;
+  let totalDamageTakenForConc = 0;
+  let wokeFromSleepOrHypnotic = false;
+  let agathysRecoilDmg = 0;
   const prevTier = target.healthTier;
 
   if (effectiveDelta < 0) {
     let dmgAmt = Math.abs(effectiveDelta);
+    totalDamageTakenForConc = dmgAmt;
+
+    // V24: Armor of Agathys — if melee hit lands while Temp HP > 0, recoil Cold damage to attacker!
+    if (opts?.attackIsMelee && target.armorOfAgathys && oldTemp > 0 && dmgAmt > 0) {
+      agathysRecoilDmg = target.armorOfAgathys.coldDamage;
+    }
+
+    // V24: Wake-on-Damage (Sleep / Hypnotic Pattern): taking any damage immediately wakes/frees the target!
+    if (target.wakeOnDamage && dmgAmt > 0 && (condSet.has('昏迷') || condSet.has('魅惑'))) {
+      condSet.delete('昏迷');
+      condSet.delete('魅惑');
+      target.wakeOnDamage = false;
+      wokeFromSleepOrHypnotic = true;
+    }
 
     // 5e PHB p.67 Druid Wild Shape Beast HP Pool & Overflow Damage Carryover!
     if (target.wildShapeForm && dmgAmt > 0) {
@@ -486,6 +531,32 @@ export function applyHpDeltaToCombatant(
         io.to(ownerMember.socketId).emit('character:wild-shape-updated', { form: null });
       }
       const revLogId = `ws-rev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const revUndoToken =
+        overflow <= 0 ? `undo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` : undefined;
+      if (revUndoToken) {
+        undoStore.set(revUndoToken, {
+          token: revUndoToken,
+          roomCode: room.roomCode,
+          logId: revLogId,
+          combatantId: target.id,
+          combatantName: target.name,
+          prevHp: oldHp,
+          prevMaxHp: maxHp,
+          prevTempHp: oldTemp,
+          prevConditions,
+          prevDeathSaves,
+          prevWildShapeForm,
+          prevMaxMovement,
+          prevTokenSize,
+          createdAt: Date.now(),
+        });
+        recentHitDamageUndo.set(`${room.roomCode}:${target.id}`, {
+          undoToken: revUndoToken,
+          damage: dmgAmt,
+          createdAt: Date.now(),
+        });
+        pruneStores();
+      }
       appendLog(io, room, {
         id: revLogId,
         timestamp: Date.now(),
@@ -497,28 +568,9 @@ export function applyHpDeltaToCombatant(
           overflow > 0
             ? `💥【${target.name}】的【${revertedBeastName}】形态生命值归 0 强制恢复人形！溢出 ${overflow} 点伤害转移至德鲁伊本体！`
             : `🐾【${target.name}】的【${revertedBeastName}】形态生命值归 0，自动恢复人形（无溢出伤害，本体保留 ${oldHp}/${maxHp} HP）！`,
+        meta: revUndoToken ? { undoToken: revUndoToken, targetCombatantId: target.id, targetName: target.name } : undefined,
       });
       if (overflow <= 0) {
-        const revUndoToken = `undo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        undoStore.set(revUndoToken, {
-          token: revUndoToken,
-          roomCode: room.roomCode,
-          logId: revLogId,
-          combatantId: target.id,
-          combatantName: target.name,
-          prevHp: oldHp,
-          prevMaxHp: maxHp,
-          prevTempHp: oldTemp,
-          prevConditions,
-          prevWildShapeForm,
-          createdAt: Date.now(),
-        });
-        recentHitDamageUndo.set(`${room.roomCode}:${target.id}`, {
-          undoToken: revUndoToken,
-          damage: dmgAmt,
-          createdAt: Date.now(),
-        });
-        pruneStores();
         broadcastCombat(io, room);
         syncMemberFromCombatant(io, room, target);
         if (wasConcentrating) {
@@ -583,6 +635,9 @@ export function applyHpDeltaToCombatant(
       ) {
         nextHp = 1;
         pcSummary.relentlessEnduranceUsed = true;
+        if (pcMember?.characterSheet) {
+          pcMember.characterSheet.relentlessEnduranceUsed = true;
+        }
         relentlessEnduranceTriggered = true;
       }
     }
@@ -637,6 +692,19 @@ export function applyHpDeltaToCombatant(
       });
       return { appliedDelta: 0 };
     }
+    // V24: Chill Touch prevents HP healing until target's next turn!
+    if (target.noHealUntilNextTurn && !opts?.isRevive) {
+      appendLog(io, room, {
+        id: `noheal-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: target.isHidden ? 'dm' : 'public',
+        senderName: '颤栗之触禁疗',
+        senderRole: 'DM',
+        content: `💀【${target.name}】正受【颤栗之触】幽灵之手压制，本回合前无法通过【${reasonLabel}】恢复生命值！`,
+      });
+      return { appliedDelta: 0 };
+    }
     nextHp = Math.min(maxHp, oldHp + effectiveDelta);
     if (oldHp === 0 && nextHp > 0) {
       condSet.delete('昏迷');
@@ -657,6 +725,10 @@ export function applyHpDeltaToCombatant(
     }
   }
 
+  if (nextTemp <= 0 && target.armorOfAgathys) {
+    target.armorOfAgathys = undefined;
+  }
+
   target.hp = nextHp;
   target.maxHp = nextMaxHp;
   target.tempHp = nextTemp;
@@ -664,6 +736,37 @@ export function applyHpDeltaToCombatant(
   target.healthTier = computeHealthTier(nextHp, nextMaxHp);
 
   broadcastCombat(io, room);
+
+  if (wokeFromSleepOrHypnotic) {
+    appendLog(io, room, {
+      id: `wake-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: target.isHidden ? 'dm' : 'public',
+      senderName: '受击惊醒',
+      senderRole: 'DM',
+      content: `👁️【${target.name}】受到伤害，立即从【睡眠/催眠图纹】状态中惊醒！`,
+    });
+  }
+
+  // V24: Armor of Agathys Cold Recoil to Melee Attacker!
+  if (agathysRecoilDmg > 0 && opts?.attackerCombatantId) {
+    const attacker = room.combat.combatants.find((c) => c.id === opts.attackerCombatantId);
+    if (attacker && attacker.id !== target.id && (attacker.hp ?? 0) > 0) {
+      appendLog(io, room, {
+        id: `agathys-recoil-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '艾嘉西斯之铠',
+        senderRole: 'DM',
+        content: `❄️【${attacker.name}】近战击中了披挂【艾嘉西斯之铠】的【${target.name}】，遭到 ${agathysRecoilDmg} 点寒冷反伤！`,
+      });
+      applyHpDeltaToCombatant(io, room, attacker, -agathysRecoilDmg, '艾嘉西斯之铠反伤', {
+        damageType: '寒冷',
+      });
+    }
+  }
 
   if (oldHp > 0 && nextHp === 0) {
     releaseGrapplesHeldBy(io, room, target);
@@ -717,7 +820,10 @@ export function applyHpDeltaToCombatant(
     prevMaxHp: maxHp,
     prevTempHp: oldTemp,
     prevConditions,
+    prevDeathSaves,
     prevWildShapeForm,
+    prevMaxMovement,
+    prevTokenSize,
     createdAt: Date.now(),
   });
   if (effectiveDelta < 0) {
@@ -827,15 +933,6 @@ export function applyHpDeltaToCombatant(
     ) {
       const pcMember = room.members[target.ownerClientId];
       if (pcMember?.socketId) {
-        const isElemental = Boolean(
-          opts?.damageType && /强酸|寒冷|火焰|闪电|雷鸣/.test(opts.damageType)
-        );
-        const eligible: ReactionSpellKind[] = [];
-        if (isElemental) eligible.push('absorb_elements');
-        eligible.push('hellish_rebuke', 'uncanny_dodge', 'bm_parry');
-        if (opts?.attackIsRanged || /箭|弓|弩|远程|投掷/.test(reasonLabel)) {
-          eligible.push('deflect_missiles');
-        }
         const explicitAttacker = opts?.attackerCombatantId
           ? room.combat.combatants.find((c) => c.id === opts.attackerCombatantId)
           : opts?.attackerName
@@ -853,6 +950,39 @@ export function applyHpDeltaToCombatant(
             : activeAttacker && activeAttacker.id !== target.id
               ? activeAttacker
               : undefined;
+
+        // 5e Sight Check: Hellish Rebuke (PHB p.250) & Uncanny Dodge (PHB p.96) require SEEING the attacker!
+        let attackerDistFt: number | undefined;
+        if (resolvedAttacker) {
+          const tTok = findTokenForCombatant(target, room.battleMap.tokens);
+          const aTok = findTokenForCombatant(resolvedAttacker, room.battleMap.tokens);
+          if (tTok && aTok) {
+            attackerDistFt = calcTokenDistanceFt(tTok, aTok, room.battleMap.gridSize);
+          }
+        }
+        const canSeeAttacker = resolvedAttacker
+          ? canCreatureSeeTarget5e({
+              observerId: target.id,
+              observerConditions: target.conditions,
+              observerSensesText: pcMember.characterSheet?.featuresAndNotes,
+              targetId: resolvedAttacker.id,
+              targetConditions: resolvedAttacker.conditions,
+              distanceFt: attackerDistFt,
+            }).canSee
+          : true;
+
+        const isElemental = Boolean(
+          opts?.damageType && /强酸|寒冷|火焰|闪电|雷鸣/.test(opts.damageType)
+        );
+        const eligible: ReactionSpellKind[] = [];
+        if (isElemental) eligible.push('absorb_elements');
+        if (canSeeAttacker) {
+          eligible.push('hellish_rebuke', 'uncanny_dodge');
+        }
+        eligible.push('bm_parry');
+        if (opts?.attackIsRanged || /箭|弓|弩|远程|投掷/.test(reasonLabel)) {
+          eligible.push('deflect_missiles');
+        }
         const rxWin: ReactionSpellWindow = {
           id: `rx-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           triggerKind: isElemental ? 'elemental_damage' : 'damage_taken',
@@ -979,7 +1109,7 @@ export function applyHpDeltaToCombatant(
         content: `【${target.name}】生命值归 0 陷入【昏迷】【倒地】，【专注】已自动中断！`,
       });
     } else if (nextHp > 0) {
-      const dmg = Math.abs(effectiveDelta);
+      const dmg = totalDamageTakenForConc > 0 ? totalDamageTakenForConc : Math.abs(effectiveDelta);
       const dc = computeConcentrationDc(dmg);
       // Item 9 Fix: ONLY send concentration prompt to the owning PL socket (or DM if a monster is concentrating!)
       const promptPayload = {
@@ -1034,8 +1164,21 @@ export function undoCombatEffect(
   target.maxHp = snap.prevMaxHp;
   target.tempHp = snap.prevTempHp;
   target.conditions = [...snap.prevConditions];
+  if (snap.prevDeathSaves !== undefined) {
+    target.deathSaves = { ...snap.prevDeathSaves };
+  }
   if (snap.prevWildShapeForm !== undefined) {
     target.wildShapeForm = snap.prevWildShapeForm ? { ...snap.prevWildShapeForm } : null;
+  }
+  if (snap.prevMaxMovement !== undefined && target.turnEconomy) {
+    target.turnEconomy.maxMovement = snap.prevMaxMovement;
+  }
+  if (snap.prevTokenSize !== undefined) {
+    const tok = findTokenForCombatant(target, room.battleMap.tokens);
+    if (tok && tok.sizeInCells !== snap.prevTokenSize) {
+      tok.sizeInCells = snap.prevTokenSize;
+      broadcastMap(io, room);
+    }
   }
   target.healthTier = computeHealthTier(target.hp, target.maxHp);
   undoStore.delete(undoToken);
@@ -1093,19 +1236,74 @@ function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
     (saveAbility === 'str' || saveAbility === 'dex') &&
     (conds.has('麻痹') || conds.has('昏迷') || conds.has('眩晕'))
   ) {
-    const culprit = conds.has('麻痹') ? '麻痹' : conds.has('昏迷') ? '昏迷' : '眩晕';
+    const culprit = conds.has('麻痹')
+      ? '麻痹'
+      : conds.has('昏迷')
+        ? '昏迷'
+        : '眩晕';
     return { autoFail: `陷入【${culprit}】，力/敏豁免自动失败`, adv: 'normal' };
   }
   const hasMagicRes = Boolean(target.magicResistance || target.statBlock?.magicResistance);
   const hasAdv =
     hasMagicRes ||
-    (saveAbility === 'dex' && conds.has('回避')) ||
+    (saveAbility === 'dex' && (conds.has('回避') || Boolean(target.hasteActive))) ||
     (saveAbility === 'str' && conds.has('狂暴'));
   const hasDis =
     (saveAbility === 'dex' && conds.has('束缚')) || (target.exhaustion || 0) >= 3;
   if (hasAdv && !hasDis) return { adv: 'advantage', magicResistanceAdv: hasMagicRes };
   if (hasDis && !hasAdv) return { adv: 'disadvantage' };
   return { adv: 'normal' };
+}
+
+/**
+ * Server-authoritative AoE footprint resolver: merges any hidden (`isHidden`) or invisible
+ * tokens on the battle map that fall inside a placed AoE template so PL AoE spells
+ * (Fireball, Burning Hands, Sleep, Faerie Fire, etc.) hit unseen enemies without spoiling positions.
+ */
+export function collectAoeCombatantIds(
+  room: ServerRoomState,
+  baseTargetIds: string[],
+  aoeGeometry?: AoeTemplateGeometry,
+  opts?: {
+    excludeCasterId?: string;
+    dispositionFilter?: 'enemy' | 'ally' | 'ally_other' | 'any';
+  }
+): { targetIds: string[]; hiddenCaughtCount: number } {
+  const idSet = new Set<string>(baseTargetIds || []);
+  let hiddenCaughtCount = 0;
+  if (!aoeGeometry || !room.battleMap?.tokens?.length) {
+    return { targetIds: Array.from(idSet), hiddenCaughtCount };
+  }
+  const actorCmb = opts?.excludeCasterId
+    ? room.combat.combatants.find((c) => c.id === opts.excludeCasterId)
+    : undefined;
+  const gridSize = room.battleMap.gridSize || 64;
+
+  for (const tok of room.battleMap.tokens) {
+    const cmb = findCombatantForToken(tok, room.combat.combatants);
+    if (!cmb) continue;
+    if (opts?.excludeCasterId && cmb.id === opts.excludeCasterId) continue;
+    if (actorCmb && opts?.dispositionFilter) {
+      if (opts.dispositionFilter === 'enemy' && isTargetAllyOf(actorCmb, cmb)) continue;
+      if (opts.dispositionFilter === 'ally' && !isTargetAllyOf(actorCmb, cmb)) continue;
+      if (
+        opts.dispositionFilter === 'ally_other' &&
+        (cmb.id === actorCmb.id || !isTargetAllyOf(actorCmb, cmb))
+      ) {
+        continue;
+      }
+    }
+    if (opts?.dispositionFilter !== 'ally' && cmb.type === 'monster' && isCombatantDead(cmb)) {
+      continue;
+    }
+    if (isTokenInsideAoeTemplate(tok, aoeGeometry, gridSize)) {
+      if (!idSet.has(cmb.id)) {
+        idSet.add(cmb.id);
+        if (tok.isHidden || cmb.isHidden) hiddenCaughtCount += 1;
+      }
+    }
+  }
+  return { targetIds: Array.from(idSet), hiddenCaughtCount };
 }
 
 function emitSaveBatchUpdate(io: Server, room: ServerRoomState, batch: SaveBatchState): void {
@@ -1126,7 +1324,22 @@ function emitSaveBatchUpdate(io: Server, room: ServerRoomState, batch: SaveBatch
     targets: batch.targets,
   };
   if (batch.casterSocketId) {
-    io.to(batch.casterSocketId).emit('combat:save-batch-updated', payload);
+    const casterIsDm = Object.values(room.members).some(
+      (m) => m.socketId === batch.casterSocketId && m.role === 'DM'
+    );
+    const casterPayload = casterIsDm
+      ? payload
+      : {
+          ...payload,
+          targets: batch.targets.map((t) => {
+            const cmb = room.combat.combatants.find((c) => c.id === t.combatantId);
+            if (cmb?.isHidden) {
+              return { ...t, name: '隐藏目标（范围波及）', rollTotal: undefined };
+            }
+            return t;
+          }),
+        };
+    io.to(batch.casterSocketId).emit('combat:save-batch-updated', casterPayload);
   }
   io.to(dmChannel(room.roomCode)).emit('combat:save-batch-updated', payload);
 }
@@ -1345,6 +1558,18 @@ export function initiateSaveBatch(
               ];
             }
           }
+          // V24: Auto-register End-of-Turn repeat saves (Hold Person / Hold Monster) & Wake-on-Damage (Hypnotic Pattern)
+          if (opts.applyConditionOnFail === '麻痹' && /定身/.test(opts.effectName)) {
+            target.endOfTurnSaves = [
+              ...(target.endOfTurnSaves || []).filter((e) => e.condition !== '麻痹'),
+              { condition: '麻痹', saveAbility: 'wis', saveDc: opts.saveDc, sourceName: opts.effectName },
+            ];
+            broadcastCombat(io, room);
+          }
+          if (/催眠图纹/.test(opts.effectName)) {
+            target.wakeOnDamage = true;
+            broadcastCombat(io, room);
+          }
           appendLog(io, room, {
             id: `moncond-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             timestamp: Date.now(),
@@ -1437,6 +1662,32 @@ export function recordPcSaveResultInBatch(
           escapeDc: batch.saveDc,
         };
         broadcastCombat(io, room);
+      }
+      if (batch.applyConditionOnFail) {
+        if (
+          batch.applyConditionOnFail === '妖火' ||
+          batch.applyConditionOnFail === '灾祸' ||
+          /妖火|灾祸|定身|催眠/.test(batch.effectName)
+        ) {
+          const srcCmb = room.combat.combatants.find((c) => c.name === batch.sourceName);
+          if (srcCmb) {
+            srcCmb.concentrationLinks = [
+              ...(srcCmb.concentrationLinks || []),
+              { targetCombatantId: pcTarget.id, condition: batch.applyConditionOnFail },
+            ];
+          }
+        }
+        if (batch.applyConditionOnFail === '麻痹' && /定身/.test(batch.effectName)) {
+          pcTarget.endOfTurnSaves = [
+            ...(pcTarget.endOfTurnSaves || []).filter((e) => e.condition !== '麻痹'),
+            { condition: '麻痹', saveAbility: 'wis', saveDc: batch.saveDc, sourceName: batch.effectName },
+          ];
+          broadcastCombat(io, room);
+        }
+        if (/催眠图纹/.test(batch.effectName)) {
+          pcTarget.wakeOnDamage = true;
+          broadcastCombat(io, room);
+        }
       }
       if (batch.reduceMaxHpAmount && batch.reduceMaxHpAmount > 0) {
         const oldMax = pcTarget.maxHp ?? pcTarget.hp ?? 10;

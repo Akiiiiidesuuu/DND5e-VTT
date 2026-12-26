@@ -510,7 +510,7 @@ export function buildClassFeatureKit(
     }
     if (level >= 3) {
       featureActions.push({
-        id: 'monk-deflect',
+        id: 'monk-deflect-missiles',
         name: '拨挡飞箭（远程减伤）',
         actionCost: 'reaction',
         triggerMode: 'utility',
