@@ -19,10 +19,12 @@ import { CharacterDrawer } from '../components/character/CharacterDrawer';
 import { WildShapeModal } from '../components/character/WildShapeModal';
 import { DmConsole } from '../components/dm/DmConsole';
 import { BestiaryPickerModal } from '../components/dm/BestiaryPickerModal';
+import { DmBuffModal } from '../components/dm/DmBuffModal';
 import { DmOverrideModal } from '../components/dm/DmOverrideModal';
 import { DmPlayerSheetModal } from '../components/dm/DmPlayerSheetModal';
 import { RoomSettingsModal } from '../components/dm/RoomSettingsModal';
 import { CombatTurnDock } from '../components/combat/CombatTurnDock';
+import { ReactionOverlayBanner } from '../components/combat/ReactionOverlayBanner';
 import { HandoutAndOverlays } from '../components/handout/HandoutModal';
 
 export const TablePage: React.FC = () => {
@@ -212,12 +214,14 @@ export const TablePage: React.FC = () => {
         </>
       )}
 
-      {/* Overlays: Floating Character Drawer, Handout Modal, Concentration Alert, Toasts */}
+      {/* Overlays: Floating Character Drawer, Handout Modal, Concentration Alert, Reaction Banner, Toasts */}
+      <ReactionOverlayBanner />
       <CharacterDrawer />
       <WildShapeModal />
       <HandoutAndOverlays />
       <BestiaryPickerModal />
       <DmOverrideModal />
+      <DmBuffModal />
       <DmPlayerSheetModal />
       <RoomSettingsModal />
     </div>

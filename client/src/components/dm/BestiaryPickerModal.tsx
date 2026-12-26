@@ -73,7 +73,7 @@ export const BestiaryPickerModal: React.FC = () => {
   const [spawnSize, setSpawnSize] = useState(1);
   const [spawnCount, setSpawnCount] = useState(1);
   const [spawnColor, setSpawnColor] = useState('#b91c1c');
-  const [spawnHidden, setSpawnHidden] = useState(true);
+  const [spawnHidden, setSpawnHidden] = useState(false);
   const [addToMap, setAddToMap] = useState(true);
   const [addToInitiative, setAddToInitiative] = useState(true);
 
@@ -122,7 +122,7 @@ export const BestiaryPickerModal: React.FC = () => {
     setSpawnSpeed(sb.speed || 30);
     setSpawnSize(inferMonsterSizeInCells(sb.sizeAndType, sb.sizeInCells));
     setSpawnColor(kind === 'NPC' ? '#0284c7' : '#b91c1c');
-    setSpawnHidden(kind === 'Monster');
+    setSpawnHidden(false);
   };
 
   const handleSelectSrd = (m: MonsterStatBlock) => {
@@ -154,7 +154,7 @@ export const BestiaryPickerModal: React.FC = () => {
       setSpawnSpeed(30);
       setSpawnSize(1);
       setSpawnColor('#b91c1c');
-      setSpawnHidden(true);
+      setSpawnHidden(false);
     }
   };
 

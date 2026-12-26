@@ -150,6 +150,9 @@ export function syncMemberFromCombatant(
       member.characterSummary.wildShapeHp = undefined;
       member.characterSummary.wildShapeMaxHp = undefined;
     }
+    member.characterSummary.customBuffs = combatant.customBuffs
+      ? combatant.customBuffs.map((b) => ({ ...b }))
+      : [];
   }
 
   if (member.characterSheet) {
@@ -158,6 +161,12 @@ export function syncMemberFromCombatant(
     if (combatant.tempHp !== undefined) member.characterSheet.hp.temp = combatant.tempHp;
     member.characterSheet.conditions = [...combatant.conditions];
     member.characterSheet.concentrating = combatant.conditions.includes('专注');
+    member.characterSheet.wildShapeForm = combatant.wildShapeForm
+      ? { ...combatant.wildShapeForm }
+      : null;
+    member.characterSheet.customBuffs = combatant.customBuffs
+      ? combatant.customBuffs.map((b) => ({ ...b }))
+      : [];
     if (combatant.deathSaves !== undefined) {
       member.characterSheet.deathSaves = { ...combatant.deathSaves };
     }

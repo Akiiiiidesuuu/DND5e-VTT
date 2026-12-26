@@ -178,6 +178,56 @@ export const RoomSettingsModal: React.FC = () => {
                 {houseRules.deathSaveThreeSuccessHeal ? '房规·回 1 HP 苏醒' : '标准 5e·仅稳定'}
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-obsidian-800 bg-obsidian-950/80 px-3 py-2.5">
+              <div>
+                <div className="font-bold text-slate-100">📜 魔法卷轴职业限制 (DMG p.200)</div>
+                <div className="text-[11px] text-slate-400">
+                  标准 DMG 仅限法术在职业法术列表内的角色阅读；开启房规后任意职业均可阅读魔法卷轴
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!isDm}
+                onClick={() =>
+                  updateHouseRules({
+                    anyClassCanUseScrolls: !houseRules.anyClassCanUseScrolls,
+                  })
+                }
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  houseRules.anyClassCanUseScrolls
+                    ? 'border-purple-400/70 bg-purple-500/20 text-purple-200'
+                    : 'border-obsidian-700 bg-obsidian-900 text-slate-300'
+                }`}
+              >
+                {houseRules.anyClassCanUseScrolls ? '房规·任意职业可读' : '标准 DMG·限职业'}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-obsidian-800 bg-obsidian-950/80 px-3 py-2.5">
+              <div>
+                <div className="font-bold text-slate-100">🤝 5 尺扶起濒死倒地队友 (BG3 房规)</div>
+                <div className="text-[11px] text-slate-400">
+                  标准 5e 须医药 DC 10 稳伤（0 HP）或治疗唤醒；开启后 5 尺内耗 1 动作可直接拉起 0 HP 队友恢复 1 HP（不适用于 3 败阵亡）
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!isDm}
+                onClick={() =>
+                  updateHouseRules({
+                    bg3HelpUpEnabled: !houseRules.bg3HelpUpEnabled,
+                  })
+                }
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  houseRules.bg3HelpUpEnabled
+                    ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                    : 'border-obsidian-700 bg-obsidian-900 text-slate-300'
+                }`}
+              >
+                {houseRules.bg3HelpUpEnabled ? 'BG3 房规·1HP拉起' : '标准 5e·仅稳伤/治疗'}
+              </button>
+            </div>
           </div>
 
           {/* Section 2: PL Character Sheet DIY Permission Control */}

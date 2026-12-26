@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { Gift, Plus, Sliders, Sparkles, Trash2, X } from 'lucide-react';
 import {
   CONDITION_TAGS,
+  createSpellScrollItem5e,
   resolveMonsterStatBlock,
   SRD_EQUIPMENT_CATALOG,
+  SRD_SPELLS,
   type ActionCostType,
   type ConditionTag,
   type CoverLevel,
@@ -13,7 +15,8 @@ import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 
 export const DmOverrideModal: React.FC = () => {
-  const { role, combat, dmOverrideTargetId, setDmOverrideTargetId, pushToast } = useVttStore();
+  const { role, combat, dmOverrideTargetId, setDmOverrideTargetId, setDmBuffTarget, pushToast } =
+    useVttStore();
   const target =
     role === 'DM' && dmOverrideTargetId
       ? combat.combatants.find((c) => c.id === dmOverrideTargetId)
@@ -42,6 +45,7 @@ export const DmOverrideModal: React.FC = () => {
   const [legActMax, setLegActMax] = useState(0);
   const [grantInspiration, setGrantInspiration] = useState(false);
   const [giftItemName, setGiftItemName] = useState('');
+  const [giftScrollSpellId, setGiftScrollSpellId] = useState('');
   const [giftQty, setGiftQty] = useState(1);
   const [note, setNote] = useState('');
   const [customActions, setCustomActions] = useState<MonsterAction[]>([]);
@@ -71,6 +75,7 @@ export const DmOverrideModal: React.FC = () => {
     setLegActMax(target.legendaryActions?.max ?? 0);
     setGrantInspiration(false);
     setGiftItemName('');
+    setGiftScrollSpellId('');
     setGiftQty(1);
     setNote('');
     if (target.type === 'monster' || target.type === 'npc') {
@@ -90,9 +95,14 @@ export const DmOverrideModal: React.FC = () => {
       .filter(Boolean);
 
   const handleSave = () => {
-    const giftPreset = giftItemName
-      ? SRD_EQUIPMENT_CATALOG.find((x) => x.name === giftItemName)
+    const giftScrollSpell = giftScrollSpellId
+      ? SRD_SPELLS.find((sp) => sp.id === giftScrollSpellId)
       : undefined;
+    const giftPreset = giftScrollSpell
+      ? createSpellScrollItem5e(giftScrollSpell, Math.max(1, giftQty))
+      : giftItemName
+        ? SRD_EQUIPMENT_CATALOG.find((x) => x.name === giftItemName)
+        : undefined;
 
     getSocket().emit(
       'combat:dm-override',
@@ -401,9 +411,27 @@ export const DmOverrideModal: React.FC = () => {
             </label>
           </div>
 
-          {/* Conditions */}
+          {/* Conditions + Quick Link to DIY Buff Console */}
           <div className="space-y-1.5">
-            <div className="text-[11px] font-semibold text-slate-400">状态标签（点击增减）</div>
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-slate-400">状态标签（点击增减）</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const snap = target;
+                  setDmOverrideTargetId(null);
+                  setDmBuffTarget({
+                    combatantId: snap.id,
+                    targetClientId: snap.ownerClientId,
+                    name: snap.name,
+                  });
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-950/50 px-2.5 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-900/60"
+              >
+                <Sparkles className="h-3 w-3" />
+                管理预设 / DIY Buff 与持续轮数 ({target.customBuffs?.length || 0})
+              </button>
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {CONDITION_TAGS.map((tag) => {
                 const active = conditions.includes(tag);
@@ -451,17 +479,35 @@ export const DmOverrideModal: React.FC = () => {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <select
                     value={giftItemName}
-                    onChange={(e) => setGiftItemName(e.target.value)}
+                    onChange={(e) => {
+                      setGiftItemName(e.target.value);
+                      if (e.target.value) setGiftScrollSpellId('');
+                    }}
                     className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1.5 text-xs text-slate-100"
                   >
-                    <option value="">不发放道具</option>
+                    <option value="">不发放常规道具</option>
                     {SRD_EQUIPMENT_CATALOG.map((it) => (
                       <option key={it.name} value={it.name}>
                         {it.name}
                       </option>
                     ))}
                   </select>
-                  {giftItemName && (
+                  <select
+                    value={giftScrollSpellId}
+                    onChange={(e) => {
+                      setGiftScrollSpellId(e.target.value);
+                      if (e.target.value) setGiftItemName('');
+                    }}
+                    className="rounded-lg border border-purple-500/45 bg-obsidian-900 px-2.5 py-1.5 text-xs text-purple-200"
+                  >
+                    <option value="">📜 或赐予任意 5e 魔法卷轴...</option>
+                    {SRD_SPELLS.map((sp) => (
+                      <option key={sp.id} value={sp.id}>
+                        📜 {sp.name}（{sp.level === 0 ? '戏法' : `${sp.level}环`}）
+                      </option>
+                    ))}
+                  </select>
+                  {(giftItemName || giftScrollSpellId) && (
                     <input
                       type="number"
                       min={1}

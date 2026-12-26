@@ -607,16 +607,21 @@ export function resolveMonsterStatBlock(input: {
   hp?: number;
   maxHp?: number;
   ac?: number;
-  initBonus: number;
+  initBonus?: number;
   statBlock?: MonsterStatBlock;
 }): MonsterStatBlock {
   if (input.statBlock && input.statBlock.actions && input.statBlock.actions.length > 0) {
     return input.statBlock;
   }
 
+  const strippedName = input.name.replace(/\s*#?\d+\s*$/, '').trim();
+  const lowerName = strippedName.toLowerCase();
   // Prefer longest matching monster name first (e.g. "哥布林头目" before "哥布林")
   const sorted = [...SRD_MONSTERS].sort((a, b) => b.name.length - a.name.length);
-  const matched = sorted.find((m) => input.name.includes(m.name));
+  const matched =
+    sorted.find((m) => strippedName === m.name || input.name === m.name) ||
+    sorted.find((m) => strippedName.includes(m.name) || input.name.includes(m.name)) ||
+    sorted.find((m) => m.englishName && lowerName.includes(m.englishName.toLowerCase()));
   if (matched) {
     return {
       ...matched,
@@ -624,11 +629,12 @@ export function resolveMonsterStatBlock(input: {
       name: input.name,
       hp: input.maxHp ?? input.hp ?? matched.hp,
       ac: input.ac ?? matched.ac,
-      initBonus: input.initBonus,
+      initBonus: input.initBonus ?? matched.initBonus,
     };
   }
 
-  const dexScore = Math.max(6, Math.min(20, 10 + input.initBonus * 2));
+  const fallbackInit = input.initBonus ?? 1;
+  const dexScore = Math.max(6, Math.min(20, 10 + fallbackInit * 2));
   return {
     id: input.id,
     name: input.name,
@@ -637,7 +643,7 @@ export function resolveMonsterStatBlock(input: {
     ac: input.ac ?? 13,
     hp: input.maxHp ?? input.hp ?? 15,
     speed: 30,
-    initBonus: input.initBonus,
+    initBonus: fallbackInit,
     abilities: { str: 14, dex: dexScore, con: 12, int: 8, wis: 10, cha: 8 },
     traits: [{ name: '通用怪物模板', description: '可直接在下方点击标准 5e 战斗动作或追加自定义动作。' }],
     actions: [

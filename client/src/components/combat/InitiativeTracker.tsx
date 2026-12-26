@@ -3,13 +3,17 @@ import {
   BookOpen,
   Crosshair,
   Dices,
+  Eye,
+  EyeOff,
   Heart,
+  MoreHorizontal,
   Plus,
   RotateCcw,
   Shield,
   SkipForward,
   Skull,
   Sliders,
+  Sparkles,
   Swords,
   Tag,
   Trash2,
@@ -18,6 +22,7 @@ import {
 import {
   CONDITION_RULES,
   CONDITION_TAGS,
+  evaluateCustomBuffModifiers5e,
   getCharacterInitBonus5e,
   HEALTH_TIER_META,
   type Combatant,
@@ -38,9 +43,11 @@ export const InitiativeTracker: React.FC = () => {
     toggleSelectedTarget,
     setBestiaryModalOpen,
     setDmOverrideTargetId,
+    setDmBuffTarget,
     pushToast,
   } = useVttStore();
   const [conditionMenuId, setConditionMenuId] = useState<string | null>(null);
+  const [actionMenuId, setActionMenuId] = useState<string | null>(null);
 
   const socket = getSocket();
 
@@ -57,7 +64,8 @@ export const InitiativeTracker: React.FC = () => {
       hp: character.hp.current,
       maxHp: character.hp.max,
       ac: character.ac,
-      speed: character.speed,
+      speed: character.wildShapeForm?.speed ?? character.speed,
+      wildShapeForm: character.wildShapeForm ?? null,
       rollNow: true,
     });
   };
@@ -278,6 +286,14 @@ export const InitiativeTracker: React.FC = () => {
                             阵亡
                           </span>
                         )}
+                      {role === 'DM' && c.isHidden && (
+                        <span
+                          title="当前对玩家隐藏（先攻表与地图均不可见），点击右侧眼睛按钮可一键显形"
+                          className="rounded border border-purple-500/50 bg-purple-950/75 px-1 py-0.5 text-[9px] font-bold text-purple-200"
+                        >
+                          隐藏中
+                        </span>
+                      )}
                       {c.cover && c.cover !== 'none' && (
                         <span
                           title={c.cover === 'three_quarters' ? '四分之三掩体 (+5 AC/敏豁)' : '半掩体 (+2 AC/敏豁)'}
@@ -324,44 +340,24 @@ export const InitiativeTracker: React.FC = () => {
                   >
                     <Crosshair className="h-3 w-3" />
                   </button>
-                  {role === 'DM' && (
-                    <button
-                      type="button"
-                      onClick={() => setDmOverrideTargetId(c.id)}
-                      title="DM 自由裁决与改数（HP/AC/掩体/力竭/奖励/DIY动作）"
-                      className="rounded p-1 text-gold-300/80 transition hover:bg-obsidian-700 hover:text-gold-200"
-                    >
-                      <Sliders className="h-3 w-3" />
-                    </button>
-                  )}
-                  {role === 'DM' && (c.type === 'monster' || c.type === 'npc') && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id)
-                      }
-                      title="展开怪物/NPC 完整属性、豁免、技能与动作数据卡"
-                      className={`rounded p-1 transition ${
-                        inspectedMonsterId === c.id
-                          ? 'bg-crimson-700 text-rose-100'
-                          : 'text-rose-300 hover:bg-obsidian-700 hover:text-gold-300'
-                      }`}
-                    >
-                      <BookOpen className="h-3 w-3" />
-                    </button>
-                  )}
-                  {!isMaskedMonster && c.ac !== undefined && (
-                    <span
-                      title={c.tempAcBonus ? `基础 AC ${c.ac} + 临时 AC ${c.tempAcBonus}` : `护甲等级 AC ${c.ac}`}
-                      className="inline-flex items-center gap-0.5 rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
-                    >
-                      <Shield className="h-2.5 w-2.5 text-sky-400" />
-                      {c.ac + (c.tempAcBonus || 0)}
-                      {c.tempAcBonus ? (
-                        <span className="text-gold-300">(+{c.tempAcBonus})</span>
-                      ) : null}
-                    </span>
-                  )}
+                  {!isMaskedMonster && c.ac !== undefined && (() => {
+                    const buffAc = evaluateCustomBuffModifiers5e(c.customBuffs).acBonus;
+                    const totalTempAc = (c.tempAcBonus || 0) + buffAc;
+                    return (
+                      <span
+                        title={totalTempAc ? `基础 AC ${c.ac} ${totalTempAc >= 0 ? `+${totalTempAc}` : totalTempAc}` : `护甲等级 AC ${c.ac}`}
+                        className="inline-flex items-center gap-0.5 rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                      >
+                        <Shield className="h-2.5 w-2.5 text-sky-400" />
+                        {c.ac + totalTempAc}
+                        {totalTempAc !== 0 ? (
+                          <span className="text-gold-300">
+                            ({totalTempAc > 0 ? `+${totalTempAc}` : totalTempAc})
+                          </span>
+                        ) : null}
+                      </span>
+                    );
+                  })()}
                   {canEdit && (
                     <button
                       type="button"
@@ -375,14 +371,95 @@ export const InitiativeTracker: React.FC = () => {
                     </button>
                   )}
                   {role === 'DM' && (
-                    <button
-                      type="button"
-                      onClick={() => socket.emit('combat:remove-combatant', { combatantId: c.id })}
-                      title="移除"
-                      className="rounded p-1 text-slate-500 hover:bg-obsidian-700 hover:text-rose-400"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setActionMenuId(actionMenuId === c.id ? null : c.id)}
+                        title="更多 DM 场控操作（隐身/Buff/裁决/怪物卡/移除）"
+                        className={`rounded p-1 transition ${
+                          actionMenuId === c.id
+                            ? 'bg-gold-500/25 text-gold-200'
+                            : 'text-slate-400 hover:bg-obsidian-700 hover:text-gold-300'
+                        }`}
+                      >
+                        <MoreHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                      {actionMenuId === c.id && (
+                        <div className="absolute right-0 top-7 z-30 w-40 rounded-xl border border-gold-500/40 bg-obsidian-950 p-1 text-[11px] shadow-2xl">
+                          {(c.type === 'monster' || c.type === 'npc') && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  socket.emit('combat:update-combatant', {
+                                    combatantId: c.id,
+                                    patch: { isHidden: !c.isHidden },
+                                  });
+                                  setActionMenuId(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
+                              >
+                                {c.isHidden ? (
+                                  <Eye className="h-3.5 w-3.5 text-sky-300" />
+                                ) : (
+                                  <EyeOff className="h-3.5 w-3.5 text-purple-300" />
+                                )}
+                                {c.isHidden ? '对玩家显形' : '对玩家隐藏'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id);
+                                  setActionMenuId(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-200 hover:bg-obsidian-800"
+                              >
+                                <BookOpen className="h-3.5 w-3.5 text-rose-300" />
+                                怪物数据卡
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDmBuffTarget({
+                                combatantId: c.id,
+                                targetClientId: c.ownerClientId,
+                                name: c.name,
+                              });
+                              setActionMenuId(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                            施加预设 / DIY Buff
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDmOverrideTargetId(c.id);
+                              setActionMenuId(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-gold-200 hover:bg-obsidian-800"
+                          >
+                            <Sliders className="h-3.5 w-3.5 text-gold-300" />
+                            DM 自由裁决 / 改数
+                          </button>
+                          <div className="my-1 border-t border-obsidian-800" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              socket.emit('combat:remove-combatant', { combatantId: c.id });
+                              setActionMenuId(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            移出先攻表
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -432,7 +509,8 @@ export const InitiativeTracker: React.FC = () => {
                               : `💀 ✓${c.deathSaves.successes}/✗${c.deathSaves.failures}`}
                         </span>
                       )}
-                      {canEdit && (
+                      {/* V23 Security: Strictly ONLY DM can adjust HP directly on InitiativeTracker! */}
+                      {role === 'DM' && (
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -477,8 +555,8 @@ export const InitiativeTracker: React.FC = () => {
                 )}
               </div>
 
-              {/* Active Condition Tags */}
-              {c.conditions.length > 0 && (
+              {/* Active Condition Tags & Custom DIY Buffs */}
+              {(c.conditions.length > 0 || (c.customBuffs && c.customBuffs.length > 0)) && (
                 <div className="mt-2 flex flex-wrap gap-1">
                   {c.conditions.map((tag) => (
                     <span
@@ -494,6 +572,43 @@ export const InitiativeTracker: React.FC = () => {
                       {tag}
                     </span>
                   ))}
+                  {(c.customBuffs || []).map((b) => {
+                    const desc = [
+                      b.attackBonusExpr ? `攻${b.attackBonusExpr}` : '',
+                      b.saveBonusExpr ? `豁${b.saveBonusExpr}` : '',
+                      b.checkBonusExpr ? `检${b.checkBonusExpr}` : '',
+                      b.acBonus ? `AC${b.acBonus > 0 ? `+${b.acBonus}` : b.acBonus}` : '',
+                      b.resistances?.length ? `抗性:${b.resistances.join('/')}` : '',
+                      b.note || '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <span
+                        key={b.id}
+                        title={`${b.name}${desc ? `：${desc}` : ''}${role === 'DM' ? '（点击移除）' : ''}`}
+                        onClick={() => {
+                          if (role === 'DM') {
+                            socket.emit('combat:manage-buff', {
+                              action: 'remove',
+                              combatantId: c.id,
+                              buffId: b.id,
+                            });
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          b.polarity === 'debuff'
+                            ? 'border-purple-500/50 bg-purple-950/60 text-purple-200'
+                            : 'border-emerald-500/50 bg-emerald-950/55 text-emerald-200'
+                        } ${role === 'DM' ? 'cursor-pointer hover:line-through' : ''}`}
+                      >
+                        ✨{b.name}
+                        {b.durationMode === 'rounds' && b.durationRounds ? (
+                          <span className="font-mono text-[9px] text-gold-300">{b.durationRounds}轮</span>
+                        ) : null}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
 

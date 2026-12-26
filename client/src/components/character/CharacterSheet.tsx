@@ -7,6 +7,7 @@ import {
   Flame,
   Heart,
   Moon,
+  MoreHorizontal,
   Plus,
   Shield,
   Skull,
@@ -30,6 +31,7 @@ import {
   CONDITION_TAGS,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  evaluateCustomBuffModifiers5e,
   evaluateSneakAttack5e,
   extractSingleWeaponDie5e,
   formatSigned,
@@ -50,6 +52,7 @@ import {
   isCombatantDead,
   isCombatantIncapacitated,
   resolveClassIdByName,
+  resolveWeaponAttackProfile5e,
   SKILL_LIST,
   SRD_ALIGNMENTS,
   SRD_ATTACK_PRESETS,
@@ -109,6 +112,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     canAffordFeatureAction,
     triggerFeatureAction,
     syncClassFeatureKit,
+    revertWildShape,
+    setWildShapeModalOpen,
     selectedTargetId,
     combat,
     battleMap,
@@ -127,6 +132,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   const [shortRestOpen, setShortRestOpen] = useState(false);
   const [showAddAttack, setShowAddAttack] = useState(false);
   const [showAddResource, setShowAddResource] = useState(false);
+  const [sheetSection, setSheetSection] = useState<'combat' | 'magic' | 'gear' | 'all'>('combat');
+  const [sheetMoreOpen, setSheetMoreOpen] = useState(false);
   const [hpInputAmt, setHpInputAmt] = useState('');
   const [conditionPickerOpen, setConditionPickerOpen] = useState(false);
   const [activeCondAction, setActiveCondAction] = useState<{ tag: ConditionTag; dc: number } | null>(
@@ -178,6 +185,40 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
     if (delta < 0) {
       let remainingDamage = Math.abs(delta);
+      // V21: Client-side Druid Wild Shape HP Pool guard (mirrors 5e PHB p.67 server rule)
+      if (character.wildShapeForm && remainingDamage > 0) {
+        const ws = character.wildShapeForm;
+        const absorbed = Math.min(ws.hp, remainingDamage);
+        const nextWsHp = Math.max(0, ws.hp - absorbed);
+        const overflow = remainingDamage - absorbed;
+        if (nextWsHp > 0) {
+          const nextForm = { ...ws, hp: nextWsHp };
+          updateCharacter((prev) => ({ ...prev, wildShapeForm: nextForm }));
+          if (nextConcentrating) {
+            const dc = computeConcentrationDc(remainingDamage);
+            setConcentrationPrompt({
+              targetClientId: clientId,
+              characterName: character.name,
+              damage: remainingDamage,
+              dc,
+            });
+          }
+          pushToast(`🐾 【${ws.name}形态】吸收 ${absorbed} 点伤害（野兽 HP ${ws.hp} → ${nextWsHp}/${ws.maxHp}）`, 'info');
+          return;
+        }
+        // Beast HP reached 0 -> Revert to humanoid and carry over ONLY overflow damage!
+        const myCmbId = combat.combatants.find(
+          (c) => c.type === 'pc' && c.ownerClientId === clientId
+        )?.id;
+        getSocket().emit('combat:wild-shape', { action: 'revert', combatantId: myCmbId });
+        if (overflow <= 0) {
+          updateCharacter((prev) => ({ ...prev, wildShapeForm: null }));
+          pushToast(`🐾 【${ws.name}形态】HP 归 0，自动恢复人形（无溢出伤害）！`, 'warn');
+          return;
+        }
+        remainingDamage = overflow;
+        pushToast(`💥 【${ws.name}形态】HP 归 0 强制恢复人形，溢出 ${overflow} 点伤害转扣本体！`, 'warn');
+      }
       if (nextTemp > 0) {
         const absorbed = Math.min(nextTemp, remainingDamage);
         nextTemp -= absorbed;
@@ -213,6 +254,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
     updateCharacter((prev) => ({
       ...prev,
+      wildShapeForm: delta < 0 && prev.wildShapeForm ? null : prev.wildShapeForm,
       hp: { ...prev.hp, current: nextHp, temp: nextTemp },
       concentrating: nextConcentrating,
       concentrationSpell: nextConcentrating ? prev.concentrationSpell : '',
@@ -304,15 +346,17 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
     const auraBonus = getPaladinAuraBonus5e(character);
     const bb = computeBlessBaneRollModifier5e(character.conditions);
-    const expr = `1d20${auraBonus > 0 ? `+${auraBonus}` : ''}${bb.exprSuffix}`;
+    const customBuffMod = evaluateCustomBuffModifiers5e(character.customBuffs);
+    const expr = `1d20${auraBonus > 0 ? `+${auraBonus}` : ''}${bb.exprSuffix}${customBuffMod.saveExprSuffix}`;
     const labelParts = ['死亡豁免检定'];
     if (auraBonus > 0) labelParts.push(`守护灵光+${auraBonus}`);
     if (bb.label) labelParts.push(bb.label);
+    customBuffMod.saveLabels.forEach((l) => labelParts.push(l));
 
     const entry = await rollDice({
       expression: expr,
       label: labelParts.join(' · '),
-      advantage: 'normal',
+      advantage: customBuffMod.saveAdvantage || 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
     });
@@ -449,34 +493,23 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   const racialPassives = getRacialPassives5e(character.race);
 
   const getAttackBonus = (atk: CharacterAttack): number => {
-    const abilityMod =
-      atk.ability === 'spell'
-        ? spellMod ?? 0
-        : calcAbilityMod(character.abilities[atk.ability]);
-    const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
-    const isProf = isWeapon
-      ? atk.proficient && isCharacterProficientWithWeapon5e(character, atk.name).proficient
-      : atk.proficient;
-    return abilityMod + (isProf ? pb : 0) + (atk.extraAtkBonus || 0);
+    return resolveWeaponAttackProfile5e(character, atk).effectiveAttackBonus;
   };
 
   const getDamageFormula = (atk: CharacterAttack, isCrit: boolean): string => {
-    let baseDice = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    const profile = resolveWeaponAttackProfile5e(character, atk);
+    let baseDice = isCrit
+      ? doubleDamageDiceExpression(profile.effectiveDamageDiceExpr)
+      : profile.effectiveDamageDiceExpr;
     if (isCrit && atk.attackType === 'melee' && racialPassives.savageAttacks) {
-      const extraDie = extractSingleWeaponDie5e(atk.damageExpr);
+      const extraDie = extractSingleWeaponDie5e(profile.effectiveDamageDiceExpr);
       if (extraDie) baseDice = `${baseDice}+${extraDie}`;
     }
-    let totalMod = 0;
-    if (atk.addAbilityToDamage) {
-      totalMod +=
-        atk.ability === 'spell'
-          ? spellMod ?? 0
-          : calcAbilityMod(character.abilities[atk.ability]);
-    }
+    let totalMod = profile.effectiveDamageBonus;
     if (
       (character.conditions || []).includes('狂暴') &&
       atk.attackType === 'melee' &&
-      atk.ability === 'str'
+      profile.effectiveAbility === 'str'
     ) {
       totalMod += getBarbarianRageDamageBonus(character.level);
     }
@@ -530,10 +563,14 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     });
     const bonus = getAttackBonus(atk);
     const atkBb = computeBlessBaneRollModifier5e(character.conditions);
+    const atkBuff = evaluateCustomBuffModifiers5e(character.customBuffs);
+    const atkLabels = [atkBb.label || '', ...atkBuff.attackLabels].filter(Boolean);
+    const atkAdvMode =
+      condEval.mode !== 'normal' ? condEval.mode : atkBuff.attackAdvantage || 'normal';
     const entry = await rollDice({
-      expression: `1d20${formatSigned(bonus)}${atkBb.exprSuffix}`,
-      label: `${atk.name} · 命中检定${atkBb.label ? ` (${atkBb.label})` : ''}`,
-      advantage: condEval.mode,
+      expression: `1d20${formatSigned(bonus)}${atkBb.exprSuffix}${atkBuff.attackExprSuffix}`,
+      label: `${atk.name} · 命中检定${atkLabels.length ? ` (${atkLabels.join(' / ')})` : ''}`,
+      advantage: atkAdvMode,
       senderOverride: character.name,
       meta: {
         isAttack: true,
@@ -784,6 +821,45 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               状态 ({Array.from(new Set([...(character.conditions || []), ...(character.concentrating ? ['专注'] : [])])).length})
             </button>
 
+            {(character.customBuffs || []).map((b) => (
+              <RichTooltip
+                key={b.id}
+                title={b.name}
+                meta={
+                  b.durationMode === 'rounds' && b.durationRounds
+                    ? `剩余 ${b.durationRounds} 轮`
+                    : b.durationMode === 'concentration'
+                      ? '专注维持'
+                      : '永久/DM手动移除'
+                }
+                content={
+                  [
+                    b.attackBonusExpr ? `攻击 ${b.attackBonusExpr}` : '',
+                    b.saveBonusExpr ? `豁免 ${b.saveBonusExpr}` : '',
+                    b.checkBonusExpr ? `检定 ${b.checkBonusExpr}` : '',
+                    b.acBonus ? `AC ${b.acBonus > 0 ? `+${b.acBonus}` : b.acBonus}` : '',
+                    b.resistances?.length ? `抗性：${b.resistances.join('、')}` : '',
+                    b.note || '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || b.name
+                }
+              >
+                <span
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2 py-1 text-[11px] font-bold ${
+                    b.polarity === 'debuff'
+                      ? 'border-purple-500/50 bg-purple-950/60 text-purple-200'
+                      : 'border-emerald-500/50 bg-emerald-950/55 text-emerald-200'
+                  }`}
+                >
+                  ✨{b.name}
+                  {b.durationMode === 'rounds' && b.durationRounds ? (
+                    <span className="font-mono text-[10px] text-gold-300">{b.durationRounds}轮</span>
+                  ) : null}
+                </span>
+              </RichTooltip>
+            ))}
+
             <RichTooltip
               content={
                 freeEditAllowed
@@ -803,7 +879,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             </RichTooltip>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="relative flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setShortRestOpen(true)}
@@ -822,20 +898,54 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             </button>
             <button
               type="button"
-              onClick={() => downloadJsonFile(character, `${character.name || 'character'}-5e.json`)}
-              className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2.5 py-1.5 text-slate-300 hover:text-gold-300"
+              onClick={() => setSheetMoreOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-semibold transition ${
+                sheetMoreOpen
+                  ? 'border-gold-400 bg-gold-500/20 text-gold-200'
+                  : 'border-obsidian-700 bg-obsidian-850 text-slate-300 hover:text-gold-300'
+              }`}
             >
-              <Upload className="h-3.5 w-3.5" />
-              导出
+              <MoreHorizontal className="h-3.5 w-3.5" />
+              更多 ▾
             </button>
-            <button
-              type="button"
-              onClick={() => importRef.current?.click()}
-              className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2.5 py-1.5 text-slate-300 hover:text-gold-300"
-            >
-              <Download className="h-3.5 w-3.5" />
-              导入
-            </button>
+            {sheetMoreOpen && (
+              <div className="absolute right-0 top-10 z-30 w-44 rounded-xl border border-gold-500/40 bg-obsidian-950 p-1 text-xs shadow-2xl">
+                <button
+                  type="button"
+                  disabled={Boolean(character.createdLocked && !freeEditAllowed)}
+                  onClick={() => {
+                    setBuilderOpen(true);
+                    setSheetMoreOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-gold-200 hover:bg-obsidian-800 disabled:opacity-45"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  {character.createdLocked && !freeEditAllowed ? '已建卡锁定' : '引导车卡向导'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadJsonFile(character, `${character.name || 'character'}-5e.json`);
+                    setSheetMoreOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  导出人物卡 JSON
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    importRef.current?.click();
+                    setSheetMoreOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导入人物卡 JSON
+                </button>
+              </div>
+            )}
             <input
               ref={importRef}
               type="file"
@@ -845,6 +955,42 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             />
           </div>
         </div>
+
+        {/* V22: Always-visible Druid Wild Shape Banner (works both IN and OUT of combat, even at 0/2 charges!) */}
+        {character.wildShapeForm && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/55 bg-emerald-950/45 px-3.5 py-2.5 text-xs shadow-lg">
+            <div className="flex flex-wrap items-center gap-2 text-emerald-100">
+              <span className="font-fantasy text-sm font-bold text-emerald-200">
+                🐺 当前荒野形态：{character.wildShapeForm.name}（CR {character.wildShapeForm.cr}）
+              </span>
+              <span className="rounded bg-obsidian-950/90 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-300">
+                野兽 HP {character.wildShapeForm.hp}/{character.wildShapeForm.maxHp}
+              </span>
+              <span className="rounded bg-obsidian-950/90 px-2 py-0.5 font-mono text-[11px] text-sky-300">
+                AC {character.wildShapeForm.ac}
+              </span>
+              <span className="rounded bg-obsidian-950/90 px-2 py-0.5 font-mono text-[11px] text-amber-300">
+                移速 {character.wildShapeForm.speed} 尺
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setWildShapeModalOpen(true)}
+                className="rounded-lg border border-emerald-500/45 bg-emerald-900/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-800/50"
+              >
+                查看野兽面板
+              </button>
+              <button
+                type="button"
+                onClick={() => revertWildShape()}
+                className="rounded-lg border border-amber-400/65 bg-amber-500/25 px-3 py-1 text-[11px] font-extrabold text-amber-200 hover:bg-amber-500/40"
+              >
+                🌿 解除变身恢复人形{combat.activeTurnIndex >= 0 ? ' [附赠动作]' : ' [场外自由]'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Active Conditions Strip & 5e Recovery Save Helper */}
         {(() => {
@@ -1706,13 +1852,14 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               >
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                     rollDice({
-                      expression: `1d20${formatSigned(mod)}`,
-                      label: `${ab.label}属性检定`,
+                      expression: `1d20${formatSigned(mod)}${cb.checkExprSuffix}`,
+                      label: `${ab.label}属性检定${cb.checkLabels.length ? ` (${cb.checkLabels.join(' / ')})` : ''}`,
                       senderOverride: character.name,
-                    })
-                  }
+                    });
+                  }}
                   className="text-xs font-bold text-gold-300 hover:underline"
                   title={`点击进行${ab.label}检定`}
                 >
@@ -1720,13 +1867,14 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                     rollDice({
-                      expression: `1d20${formatSigned(mod)}`,
-                      label: `${ab.label}属性检定`,
+                      expression: `1d20${formatSigned(mod)}${cb.checkExprSuffix}`,
+                      label: `${ab.label}属性检定${cb.checkLabels.length ? ` (${cb.checkLabels.join(' / ')})` : ''}`,
                       senderOverride: character.name,
-                    })
-                  }
+                    });
+                  }}
                   className="my-1 font-mono text-xl font-extrabold text-white hover:text-gold-300"
                 >
                   {formatSigned(mod)}
@@ -1751,10 +1899,44 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           })}
         </div>
 
+        {/* Section Filter Bar: Keeps Character Sheet clean and avoids scrolling endlessly */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-obsidian-800 bg-obsidian-900/80 px-2.5 py-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            {(
+              [
+                ['combat', '⚔️ 战斗与技能'],
+                ['magic', '✨ 法术与资源'],
+                ['gear', '🎒 装备与笔记'],
+                ['all', '📑 全部展开'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setSheetSection(k)}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                  sheetSection === k
+                    ? 'border border-gold-400/60 bg-gold-500/20 text-gold-200'
+                    : 'text-slate-400 hover:bg-obsidian-850 hover:text-slate-200'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <span className="text-[10px] text-slate-500">
+            武器 {(character.attacks || []).length} · 装备 {(character.inventory || []).length} · 法术 {(character.knownSpells || []).length}
+          </span>
+        </div>
+
         {/* Main 3-Column Body: Saves & Skills | Attacks & Resources | Spell Slots & Gear */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {/* Column 1: Saving Throws & 18 Skills (3-state Prof/Expertise) */}
-          <div className="space-y-3 lg:col-span-5">
+          <div
+            className={`space-y-3 lg:col-span-5 ${
+              sheetSection === 'combat' || sheetSection === 'all' ? '' : 'hidden'
+            }`}
+          >
             {/* Saving Throws */}
             <div className="fantasy-panel rounded-2xl p-3">
               <div className="mb-2 flex items-center justify-between">
@@ -1793,13 +1975,17 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const bb = computeBlessBaneRollModifier5e(character.conditions);
+                            const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
+                            const lbls = [bb.label || '', ...cb.saveLabels].filter(Boolean);
                             rollDice({
-                              expression: `1d20${formatSigned(bonus)}`,
-                              label: `${ab.label}豁免`,
+                              expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}${cb.saveExprSuffix}`,
+                              label: `${ab.label}豁免${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
+                              advantage: cb.saveAdvantage || undefined,
                               senderOverride: character.name,
-                            })
-                          }
+                            });
+                          }}
                           className="font-medium text-slate-200 hover:text-gold-300"
                         >
                           {ab.label}豁免
@@ -1858,14 +2044,15 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                             rollDice({
-                              expression: `1d20${formatSigned(bonus)}`,
-                              label: `${sk.label}检定${useReliable ? '（可靠才能）' : ''}`,
+                              expression: `1d20${formatSigned(bonus)}${cb.checkExprSuffix}`,
+                              label: `${sk.label}检定${useReliable ? '（可靠才能）' : ''}${cb.checkLabels.length ? ` (${cb.checkLabels.join(' / ')})` : ''}`,
                               senderOverride: character.name,
                               meta: useReliable ? { reliableMinRoll: 10 } : undefined,
-                            })
-                          }
+                            });
+                          }}
                           className="truncate text-left text-slate-200 hover:text-gold-300"
                         >
                           {sk.label}
@@ -1885,25 +2072,39 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           </div>
 
           {/* Column 2 & 3: Attacks, Class Resources, Spell Slots, Currency, Gear */}
-          <div className="space-y-3 lg:col-span-7">
+          <div
+            className={`space-y-3 ${
+              sheetSection === 'combat' || sheetSection === 'all'
+                ? 'lg:col-span-7'
+                : 'lg:col-span-12'
+            }`}
+          >
             {/* Weapon & Spell Quick Actions */}
-            <div className="fantasy-panel rounded-2xl p-3.5">
+            <div
+              className={`fantasy-panel rounded-2xl p-3.5 ${
+                sheetSection === 'combat' || sheetSection === 'all' ? '' : 'hidden'
+              }`}
+            >
               <div className="mb-2.5 flex items-center justify-between">
                 <span className="flex items-center gap-1.5 font-bold text-gold-300">
                   <Swords className="h-4 w-4" />
                   武器与法术快捷动作
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setShowAddAttack((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-gold-500/15 px-2 py-1 text-[11px] font-semibold text-gold-300 hover:bg-gold-500/25"
-                >
-                  <Plus className="h-3 w-3" />
-                  新增动作
-                </button>
+                {freeEditAllowed ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddAttack((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-gold-500/15 px-2 py-1 text-[11px] font-semibold text-gold-300 hover:bg-gold-500/25"
+                  >
+                    <Plus className="h-3 w-3" />
+                    新增动作
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-slate-500">穿戴武器自动同步</span>
+                )}
               </div>
 
-              {showAddAttack && (
+              {freeEditAllowed && showAddAttack && (
                 <form
                   onSubmit={handleAddAttack}
                   className="mb-3 grid grid-cols-2 gap-2 rounded-xl border border-gold-500/30 bg-obsidian-950 p-2.5"
@@ -2085,18 +2286,20 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         >
                           ×2
                         </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateCharacter((p) => ({
-                              ...p,
-                              attacks: p.attacks.filter((a) => a.id !== atk.id),
-                            }))
-                          }
-                          className="p-1 text-slate-500 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        {freeEditAllowed && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateCharacter((p) => ({
+                                ...p,
+                                attacks: p.attacks.filter((a) => a.id !== atk.id),
+                              }))
+                            }
+                            className="p-1 text-slate-500 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -2106,7 +2309,11 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
             {/* Special Class & Subclass Combat Maneuvers / Feature Actions */}
             {(character.featureActions || []).length > 0 && (
-              <div className="fantasy-panel rounded-2xl p-3.5 space-y-2.5">
+              <div
+                className={`fantasy-panel rounded-2xl p-3.5 space-y-2.5 ${
+                  sheetSection === 'combat' || sheetSection === 'all' ? '' : 'hidden'
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <span className="flex items-center gap-1.5 font-bold text-gold-300">
                     <Sparkles className="h-4 w-4" />
@@ -2181,20 +2388,26 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             )}
 
             {/* Class Resources (Short/Long Rest) */}
-            <div className="fantasy-panel rounded-2xl p-3.5">
+            <div
+              className={`fantasy-panel rounded-2xl p-3.5 ${
+                sheetSection === 'magic' || sheetSection === 'all' ? '' : 'hidden'
+              }`}
+            >
               <div className="mb-2 flex items-center justify-between">
                 <span className="font-bold text-gold-300">职业资源与特性次数</span>
-                <button
-                  type="button"
-                  onClick={() => setShowAddResource((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:text-gold-300"
-                >
-                  <Plus className="h-3 w-3" />
-                  添加资源
-                </button>
+                {freeEditAllowed && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddResource((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-300 hover:text-gold-300"
+                  >
+                    <Plus className="h-3 w-3" />
+                    添加资源
+                  </button>
+                )}
               </div>
 
-              {showAddResource && (
+              {freeEditAllowed && showAddResource && (
                 <form
                   onSubmit={handleAddResource}
                   className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-obsidian-700 bg-obsidian-950 p-2"
@@ -2300,33 +2513,37 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         <span className="min-w-[30px] text-center font-mono font-bold text-gold-300">
                           {r.current}/{r.max}
                         </span>
-                        <button
-                          type="button"
-                          title="手动加 1 次"
-                          onClick={() =>
-                            updateCharacter((p) => ({
-                              ...p,
-                              resources: p.resources.map((x) =>
-                                x.id === r.id ? { ...x, current: Math.min(x.max, x.current + 1) } : x
-                              ),
-                            }))
-                          }
-                          className="h-6 w-5 rounded bg-obsidian-800 font-bold text-slate-300 hover:bg-obsidian-700"
-                        >
-                          +
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateCharacter((p) => ({
-                              ...p,
-                              resources: p.resources.filter((x) => x.id !== r.id),
-                            }))
-                          }
-                          className="p-0.5 text-slate-500 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
+                        {freeEditAllowed && (
+                          <button
+                            type="button"
+                            title="手动加 1 次"
+                            onClick={() =>
+                              updateCharacter((p) => ({
+                                ...p,
+                                resources: p.resources.map((x) =>
+                                  x.id === r.id ? { ...x, current: Math.min(x.max, x.current + 1) } : x
+                                ),
+                              }))
+                            }
+                            className="h-6 w-5 rounded bg-obsidian-800 font-bold text-slate-300 hover:bg-obsidian-700"
+                          >
+                            +
+                          </button>
+                        )}
+                        {freeEditAllowed && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateCharacter((p) => ({
+                                ...p,
+                                resources: p.resources.filter((x) => x.id !== r.id),
+                              }))
+                            }
+                            className="p-0.5 text-slate-500 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -2335,7 +2552,11 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             </div>
 
             {/* 1-9 Spell Slots & Warlock Pact Slots */}
-            <div className="fantasy-panel rounded-2xl p-3.5">
+            <div
+              className={`fantasy-panel rounded-2xl p-3.5 ${
+                sheetSection === 'magic' || sheetSection === 'all' ? '' : 'hidden'
+              }`}
+            >
               <div className="mb-2 flex items-center justify-between">
                 <span className="font-bold text-gold-300">1–9 环法术位（勾选消耗）</span>
                 <div className="flex items-center gap-1.5 text-[11px] text-purple-300">
@@ -2519,10 +2740,11 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
             </div>
 
             {/* Structured 5e Equipment & Battle Consumables Backpack */}
-            <EquipmentInventoryPanel />
+            <div className={sheetSection === 'gear' || sheetSection === 'all' ? 'space-y-4' : 'hidden'}>
+              <EquipmentInventoryPanel />
 
-            {/* Currency + Equipment & Notes */}
-            <div className="fantasy-panel rounded-2xl p-3.5 space-y-3">
+              {/* Currency + Equipment & Notes */}
+              <div className="fantasy-panel rounded-2xl p-3.5 space-y-3">
               <div className="grid grid-cols-5 gap-2 text-center">
                 {(
                   [
@@ -2573,6 +2795,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   />
                 </div>
               </div>
+            </div>
             </div>
           </div>
         </div>

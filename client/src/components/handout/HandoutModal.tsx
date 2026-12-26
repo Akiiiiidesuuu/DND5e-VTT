@@ -4,6 +4,7 @@ import {
   calcAbilityMod,
   calcProficiencyBonus,
   computeBlessBaneRollModifier5e,
+  evaluateCustomBuffModifiers5e,
   evaluateRacialSaveAdvantage5e,
   formatSigned,
   getCharacterSaveBonus5e,
@@ -144,6 +145,12 @@ export const HandoutAndOverlays: React.FC = () => {
       req.checkKind === 'save'
         ? computeBlessBaneRollModifier5e(character.conditions)
         : { exprSuffix: '' as const };
+    const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
+    const customSuffix = req.checkKind === 'save' ? cb.saveExprSuffix : cb.checkExprSuffix;
+    const customLabels = req.checkKind === 'save' ? cb.saveLabels : cb.checkLabels;
+    const effectiveAdv: AdvantageMode =
+      adv !== 'normal' ? adv : req.checkKind === 'save' && cb.saveAdvantage ? cb.saveAdvantage : 'normal';
+    const extraTags = [bb.label || '', ...customLabels].filter(Boolean);
     const skillPrefix =
       overrideSkill === 'acrobatics'
         ? '体操对抗 · '
@@ -151,9 +158,9 @@ export const HandoutAndOverlays: React.FC = () => {
           ? '运动对抗 · '
           : '';
     await rollDice({
-      expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}`,
-      label: `${req.reason ? `${skillPrefix}${req.label}（${req.reason}）` : `${skillPrefix}${req.label}`}${bb.label ? ` · ${bb.label}` : ''}`,
-      advantage: adv,
+      expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}${customSuffix}`,
+      label: `${req.reason ? `${skillPrefix}${req.label}（${req.reason}）` : `${skillPrefix}${req.label}`}${extraTags.length ? ` · ${extraTags.join(' / ')}` : ''}`,
+      advantage: effectiveAdv,
       senderOverride: character.name,
       meta: {
         dcTarget: req.dc,

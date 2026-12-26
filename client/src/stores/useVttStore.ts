@@ -27,6 +27,7 @@ import {
   inferCharacterDamageTraits,
   isCombatantDead,
   isCombatantIncapacitated,
+  validateAndApplyEquipHands5e,
   validateTargetDisposition5e,
   type AbilityKey,
   type ActionCostType,
@@ -41,6 +42,7 @@ import {
   type CombatState,
   type ConcentrationPromptPayload,
   type ConditionTag,
+  type CustomBuff,
   type InventoryItem,
   type LogEntry,
   type MapPingPayload,
@@ -210,6 +212,11 @@ export interface PendingHitAttack {
   riderSaveAbility?: AbilityKey;
   riderSaveDc?: number;
   riderFailCondition?: ConditionTag;
+  /** 5e PHB p.73: Only ONE Battle Master maneuver may be used per attack (including Precision Attack!) */
+  maneuverUsed?: boolean;
+  maneuverName?: string;
+  /** 5e PHB p.72: Great Weapon Fighting — reroll 1 or 2 once on two-handed melee damage dice */
+  gwfEligible?: boolean;
 }
 
 export interface ActiveStrikeQueue {
@@ -247,6 +254,32 @@ export interface ActiveCombatBuffs {
     extraDice: string;
     damageType: string;
   } | null;
+}
+
+export interface DmBuffTarget {
+  combatantId?: string;
+  targetClientId?: string;
+  name: string;
+}
+
+export interface PendingTeleportDraft {
+  sourceSpellName: string;
+  maxDistanceFt: number;
+  tokenId: string;
+  combatantId?: string;
+  refundSlotLevel?: number;
+  refundIsPact?: boolean;
+  refundScrollItemId?: string;
+  refundActionCost?: 'bonus' | 'action';
+}
+
+export interface PendingShieldAlert {
+  targetCombatantId: string;
+  targetName: string;
+  attackRollTotal: number;
+  targetAcBefore: number;
+  willDeflect: boolean;
+  createdAt: number;
 }
 
 export interface AoePlacementDraft {
@@ -289,11 +322,16 @@ interface VttStore {
   requestCheckModalOpen: boolean;
   bestiaryModalOpen: boolean;
   dmOverrideTargetId: string | null;
+  dmBuffTarget: DmBuffTarget | null;
+  pendingTeleport: PendingTeleportDraft | null;
+  pendingShieldAlert: PendingShieldAlert | null;
   roomSettingsOpen: boolean;
   reactionWindow: ReactionSpellWindow | null;
   absorbElementsCharge: { damageType: string; extraDice: string } | null;
   deathSaveRolledThisTurn: boolean;
   sneakAttackUsedThisTurn: boolean;
+  /** V23: True after attacking with a Light melee weapon this turn -> unlocks Two-Weapon Fighting off-hand Bonus Action */
+  usedLightMainhandAttackThisTurn: boolean;
   wildShapeModalOpen: boolean;
   inspectedMonsterId: string | null;
   inspectedPlayerClientId: string | null;
@@ -331,11 +369,18 @@ interface VttStore {
   setRequestCheckModalOpen: (open: boolean) => void;
   setBestiaryModalOpen: (open: boolean) => void;
   setDmOverrideTargetId: (id: string | null) => void;
+  setDmBuffTarget: (target: DmBuffTarget | null) => void;
+  setPendingTeleport: (tp: PendingTeleportDraft | null) => void;
+  cancelPendingTeleport: () => void;
+  setPendingShieldAlert: (alert: PendingShieldAlert | null) => void;
   setRoomSettingsOpen: (open: boolean) => void;
   setReactionWindow: (win: ReactionSpellWindow | null) => void;
   setAbsorbElementsCharge: (c: { damageType: string; extraDice: string } | null) => void;
   setDeathSaveRolledThisTurn: (rolled: boolean) => void;
   setSneakAttackUsedThisTurn: (used: boolean) => void;
+  setUsedLightMainhandAttackThisTurn: (used: boolean) => void;
+  toggleWeaponGrip: (attackIdOrItemId: string) => void;
+  toggleFinesseAbility: (attackIdOrItemId: string) => void;
   setWildShapeModalOpen: (open: boolean) => void;
   revertWildShape: () => void;
   canPlFreeEdit: () => boolean;
@@ -428,11 +473,15 @@ export const useVttStore = create<VttStore>((set, get) => ({
   requestCheckModalOpen: false,
   bestiaryModalOpen: false,
   dmOverrideTargetId: null,
+  dmBuffTarget: null,
+  pendingTeleport: null,
+  pendingShieldAlert: null,
   roomSettingsOpen: false,
   reactionWindow: null,
   absorbElementsCharge: null,
   deathSaveRolledThisTurn: false,
   sneakAttackUsedThisTurn: false,
+  usedLightMainhandAttackThisTurn: false,
   wildShapeModalOpen: false,
   inspectedMonsterId: null,
   inspectedPlayerClientId: null,
@@ -597,6 +646,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
               reactionWindow: null,
               deathSaveRolledThisTurn: false,
               sneakAttackUsedThisTurn: false,
+              usedLightMainhandAttackThisTurn: false,
               bardicInspirationDie: syncedBardDie ?? null,
               activeCombatBuffs: {
                 ...state.activeCombatBuffs,
@@ -656,14 +706,33 @@ export const useVttStore = create<VttStore>((set, get) => ({
           return;
         }
         const st = get();
+        // V21: Support DM-side Monster Reaction Shield (e.g. Mage / Lich)
+        if (rxWin.targetRole === 'DM') {
+          if (st.role === 'DM') {
+            set({ reactionWindow: rxWin });
+            st.pushToast(`⚡ 【${rxWin.targetName || '怪物'}】触发反应时机（护盾术）！`, 'gold');
+          }
+          return;
+        }
         if (st.role !== 'PL') return;
         const known = st.character.knownSpells || [];
         const acts = st.character.featureActions || [];
+        const inv = st.character.inventory || [];
+        const hasShieldScroll = inv.some(
+          (i) =>
+            i.quantity > 0 &&
+            (i.spellScroll?.spellId === 'sp-shield' || i.spellScroll?.spellName?.includes('护盾术'))
+        );
         const hasSupDice = (st.character.resources || []).some(
           (r) => r.name.includes('卓越骰') && r.current > 0
         );
         const hasEligibleReaction = rxWin.eligibleSpells.some((kind) => {
-          if (kind === 'shield') return known.some((s) => s.id === 'sp-shield' || s.name.includes('护盾术'));
+          if (kind === 'shield') {
+            return (
+              known.some((s) => s.id === 'sp-shield' || s.name.includes('护盾术')) ||
+              hasShieldScroll
+            );
+          }
           if (kind === 'absorb_elements') return known.some((s) => s.id === 'sp-absorb-elements' || s.name.includes('吸收元素'));
           if (kind === 'hellish_rebuke') return known.some((s) => s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝'));
           if (kind === 'counterspell') return known.some((s) => s.id === 'sp-counterspell' || s.name.includes('法术反制'));
@@ -689,24 +758,59 @@ export const useVttStore = create<VttStore>((set, get) => ({
         });
         if (hasEligibleReaction) {
           set({ reactionWindow: rxWin });
-          st.pushToast('⚡ 触发反应时机！可在底部快捷栏一键释放反应法术/职业反应！', 'gold');
+          st.pushToast('⚡ 触发反应时机！请在屏幕上方悬浮卡片一键响应！', 'gold');
+        }
+      }
+    );
+
+    socket.on(
+      'combat:target-may-shield',
+      (payload: PendingShieldAlert) => {
+        const st = get();
+        if (st.role === 'DM') {
+          set({ pendingShieldAlert: payload });
+          st.pushToast(
+            `🛡️ 提示：【${payload.targetName}】持有【护盾术】反应${payload.willDeflect ? '（+5 AC 可挡下本次命中）' : ''}，可稍候或直接结算（对方开护盾后将自动回滚伤害）`,
+            'info'
+          );
         }
       }
     );
 
     socket.on(
       'combat:shield-deflected',
-      (payload: { casterName: string; newAc: number; attackRollTotal?: number }) => {
+      (payload: { casterName: string; casterCombatantId?: string; newAc: number; attackRollTotal?: number; rolledBackDmg?: number }) => {
         const st = get();
-        if (st.role === 'DM') {
-          set({ pendingHitAttack: null });
-          st.pushToast(
-            `🛡️ 【${payload.casterName}】施放护盾术（AC → ${payload.newAc}），已挡下本次攻击！`,
-            'gold'
-          );
-        }
+        set((s) => ({
+          pendingShieldAlert: null,
+          pendingHitAttack:
+            s.pendingHitAttack &&
+            (!payload.casterCombatantId || s.pendingHitAttack.targetId === payload.casterCombatantId)
+              ? null
+              : s.pendingHitAttack,
+        }));
+        st.pushToast(
+          `🛡️ 【${payload.casterName}】施放护盾术（AC → ${payload.newAc}），已挡下本次攻击${
+            payload.rolledBackDmg ? `并退回 ${payload.rolledBackDmg} 点伤害` : ''
+          }！`,
+          'gold'
+        );
       }
     );
+
+    socket.on('dm:sheet-updated', (payload: { sheet: CharacterSheet; note?: string }) => {
+      if (!payload?.sheet) return;
+      try {
+        localStorage.setItem(LS_CHARACTER, JSON.stringify(payload.sheet));
+      } catch {
+        // ignore
+      }
+      set({ character: payload.sheet });
+      get().pushToast(
+        `👑 DM 更新了你的角色卡：${payload.note || '属性或物品已同步'}`,
+        'gold'
+      );
+    });
 
     socket.on('character:relentless-endurance', (payload?: { reason?: string }) => {
       set((s) => {
@@ -1113,6 +1217,25 @@ export const useVttStore = create<VttStore>((set, get) => ({
     );
 
     socket.on(
+      'character:buffs-synced',
+      ({ customBuffs }: { customBuffs: CustomBuff[] }) => {
+        set((s) => {
+          const nextChar: CharacterSheet = {
+            ...s.character,
+            customBuffs: customBuffs || [],
+            updatedAt: Date.now(),
+          };
+          try {
+            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
+          } catch {
+            // ignore
+          }
+          return { character: nextChar };
+        });
+      }
+    );
+
+    socket.on(
       'character:wild-shape-updated',
       ({ form }: { form: WildShapeFormState | null }) => {
         set((s) => {
@@ -1147,16 +1270,148 @@ export const useVttStore = create<VttStore>((set, get) => ({
   setRequestCheckModalOpen: (requestCheckModalOpen) => set({ requestCheckModalOpen }),
   setBestiaryModalOpen: (bestiaryModalOpen) => set({ bestiaryModalOpen }),
   setDmOverrideTargetId: (dmOverrideTargetId) => set({ dmOverrideTargetId }),
+  setDmBuffTarget: (dmBuffTarget) => set({ dmBuffTarget }),
+  setPendingTeleport: (pendingTeleport) => set({ pendingTeleport }),
+  cancelPendingTeleport: () => {
+    const st = get();
+    const tp = st.pendingTeleport;
+    if (!tp) return;
+    // Refund spell slot or scroll & action economy if player cancels before teleporting!
+    if (tp.refundScrollItemId) {
+      st.updateCharacter((prev) => ({
+        ...prev,
+        inventory: (prev.inventory || []).map((item) =>
+          item.id === tp.refundScrollItemId ? { ...item, quantity: item.quantity + 1 } : item
+        ),
+      }));
+    } else if (tp.refundIsPact) {
+      st.updateCharacter((prev) => ({
+        ...prev,
+        pactSlots: { ...prev.pactSlots, used: Math.max(0, prev.pactSlots.used - 1) },
+      }));
+    } else if (tp.refundSlotLevel && tp.refundSlotLevel >= 1 && tp.refundSlotLevel <= 9) {
+      const lvl = tp.refundSlotLevel as SpellLevel;
+      st.updateCharacter((prev) => ({
+        ...prev,
+        spellSlots: {
+          ...prev.spellSlots,
+          [lvl]: {
+            ...prev.spellSlots[lvl],
+            used: Math.max(0, (prev.spellSlots[lvl]?.used || 0) - 1),
+          },
+        },
+      }));
+    }
+    if (tp.combatantId && tp.refundActionCost) {
+      st.spendTurnEconomy(tp.combatantId, tp.refundActionCost, 1);
+    }
+    set({ pendingTeleport: null });
+    st.pushToast(`↩️ 已取消【${tp.sourceSpellName}】瞬移，对应消耗已自动退回！`, 'info');
+  },
+  setPendingShieldAlert: (pendingShieldAlert) => set({ pendingShieldAlert }),
   setRoomSettingsOpen: (roomSettingsOpen) => set({ roomSettingsOpen }),
   setReactionWindow: (reactionWindow) => set({ reactionWindow }),
   setAbsorbElementsCharge: (absorbElementsCharge) => set({ absorbElementsCharge }),
   setDeathSaveRolledThisTurn: (deathSaveRolledThisTurn) => set({ deathSaveRolledThisTurn }),
   setSneakAttackUsedThisTurn: (sneakAttackUsedThisTurn) => set({ sneakAttackUsedThisTurn }),
+  setUsedLightMainhandAttackThisTurn: (usedLightMainhandAttackThisTurn) =>
+    set({ usedLightMainhandAttackThisTurn }),
+  toggleWeaponGrip: (attackIdOrItemId) => {
+    const state = get();
+    const inv = state.character.inventory || [];
+    const hasShield = inv.some((i) => i.equipped && i.kind === 'shield');
+    const equippedWeapons = inv.filter((i) => i.equipped && i.kind === 'weapon');
+    if (hasShield) {
+      state.pushToast('🛡️ 副手正持盾牌，无法切换双手持握（请先卸下盾牌）', 'warn');
+      return;
+    }
+    if (equippedWeapons.length > 1) {
+      state.pushToast('🗡️ 当前正处于双持状态，无法切换双手持握（请先卸下副手武器）', 'warn');
+      return;
+    }
+    const rawItemId = attackIdOrItemId.startsWith('eq-')
+      ? attackIdOrItemId.slice(3)
+      : attackIdOrItemId;
+    let nextGrip: 'one-handed' | 'two-handed' = 'two-handed';
+    state.updateCharacter((prev) => {
+      const nextInv = (prev.inventory || []).map((item) => {
+        if (item.id === rawItemId && item.linkedAttack) {
+          nextGrip = item.linkedAttack.gripMode === 'two-handed' ? 'one-handed' : 'two-handed';
+          return {
+            ...item,
+            linkedAttack: { ...item.linkedAttack, gripMode: nextGrip },
+          };
+        }
+        return item;
+      });
+      const nextAttacks = (prev.attacks || []).map((atk) => {
+        if (atk.id === attackIdOrItemId || atk.sourceItemId === rawItemId) {
+          nextGrip = atk.gripMode === 'two-handed' ? 'one-handed' : 'two-handed';
+          return { ...atk, gripMode: nextGrip };
+        }
+        return atk;
+      });
+      const nextChar: CharacterSheet = { ...prev, inventory: nextInv, attacks: nextAttacks };
+      const derived = computeEquipmentDerivedStats5e(nextChar);
+      const manualAttacks = nextAttacks.filter((a) => !a.id.startsWith('eq-'));
+      nextChar.attacks = [...manualAttacks, ...derived.equippedWeaponAttacks];
+      return nextChar;
+    });
+    state.pushToast(
+      nextGrip === 'two-handed' ? '✊ 已切换为【双手持握】（多用高骰面生效）' : '✋ 已切换为【单手持握】',
+      'info'
+    );
+  },
+  toggleFinesseAbility: (attackIdOrItemId) => {
+    const state = get();
+    const strMod = calcAbilityMod(state.character.abilities.str);
+    const dexMod = calcAbilityMod(state.character.abilities.dex);
+    const rawItemId = attackIdOrItemId.startsWith('eq-')
+      ? attackIdOrItemId.slice(3)
+      : attackIdOrItemId;
+    let nextAb: 'str' | 'dex' = dexMod >= strMod ? 'str' : 'dex';
+    state.updateCharacter((prev) => {
+      const resolveNext = (cur?: 'str' | 'dex'): 'str' | 'dex' => {
+        const active = cur || (dexMod >= strMod ? 'dex' : 'str');
+        return active === 'dex' ? 'str' : 'dex';
+      };
+      const nextInv = (prev.inventory || []).map((item) => {
+        if (item.id === rawItemId && item.linkedAttack) {
+          nextAb = resolveNext(item.linkedAttack.finesseAbilityOverride);
+          return {
+            ...item,
+            linkedAttack: { ...item.linkedAttack, finesseAbilityOverride: nextAb },
+          };
+        }
+        return item;
+      });
+      const nextAttacks = (prev.attacks || []).map((atk) => {
+        if (atk.id === attackIdOrItemId || atk.sourceItemId === rawItemId) {
+          nextAb = resolveNext(atk.finesseAbilityOverride);
+          return { ...atk, finesseAbilityOverride: nextAb };
+        }
+        return atk;
+      });
+      const nextChar: CharacterSheet = { ...prev, inventory: nextInv, attacks: nextAttacks };
+      const derived = computeEquipmentDerivedStats5e(nextChar);
+      const manualAttacks = nextAttacks.filter((a) => !a.id.startsWith('eq-'));
+      nextChar.attacks = [...manualAttacks, ...derived.equippedWeaponAttacks];
+      return nextChar;
+    });
+    state.pushToast(
+      `⚖️ 灵巧武器已切换使用【${nextAb === 'dex' ? '敏捷 DEX' : '力量 STR'}】结算命中与伤害`,
+      'info'
+    );
+  },
   setWildShapeModalOpen: (wildShapeModalOpen) => set({ wildShapeModalOpen }),
   revertWildShape: () => {
     const state = get();
     if (!state.character.wildShapeForm) return;
-    if (!state.tryConsumeMyAction('bonus')) return;
+    const inActiveCombat = state.combat.activeTurnIndex >= 0;
+    // In combat, reverting Wild Shape costs a Bonus Action (PHB p.67); out of combat it's free!
+    if (inActiveCombat) {
+      if (!state.tryConsumeMyAction('bonus')) return;
+    }
     const prevName = state.character.wildShapeForm.name;
     state.updateCharacter((prev) => ({
       ...prev,
@@ -1164,7 +1419,12 @@ export const useVttStore = create<VttStore>((set, get) => ({
     }));
     const myId = state.findMyPcCombatantId();
     getSocket().emit('combat:wild-shape', { action: 'revert', combatantId: myId });
-    state.pushToast(`🌿 已消耗附赠动作解除【${prevName}】形态，恢复本体！`, 'gold');
+    state.pushToast(
+      inActiveCombat
+        ? `🌿 已消耗附赠动作解除【${prevName}】形态，恢复本体！`
+        : `🌿 已在场外解除【${prevName}】荒野形态，恢复本体！`,
+      'gold'
+    );
   },
   setInspectedPlayerClientId: (inspectedPlayerClientId) => set({ inspectedPlayerClientId }),
   canPlFreeEdit: () => {
@@ -1232,27 +1492,19 @@ export const useVttStore = create<VttStore>((set, get) => ({
     const target = (state.character.inventory || []).find((i) => i.id === itemId);
     if (!target || target.kind === 'consumable') return;
     const equipping = !target.equipped;
+    let handNotice: string | undefined;
 
     state.updateCharacter((prev) => {
       const prevDerived = computeEquipmentDerivedStats5e(prev);
-      const nextInv = (prev.inventory || []).map((i) => {
-        if (i.id === itemId) {
+      const handRes = validateAndApplyEquipHands5e(prev.inventory || [], itemId);
+      handNotice = handRes.notice;
+
+      const nextInv = handRes.nextInventory.map((i) => {
+        if (i.id === itemId && equipping) {
           return {
             ...i,
-            equipped: equipping,
-            // Auto-attune if equipping a wondrous item and attunement slots < 3
-            attuned:
-              equipping && i.requiresAttunement && prevDerived.attunedCount < 3
-                ? true
-                : i.attuned,
+            attuned: i.requiresAttunement && prevDerived.attunedCount < 3 ? true : i.attuned,
           };
-        }
-        // Only one armor or one shield equipped at a time
-        if (equipping && target.kind === 'armor' && i.kind === 'armor' && i.equipped) {
-          return { ...i, equipped: false };
-        }
-        if (equipping && target.kind === 'shield' && i.kind === 'shield' && i.equipped) {
-          return { ...i, equipped: false };
         }
         return i;
       });
@@ -1260,25 +1512,23 @@ export const useVttStore = create<VttStore>((set, get) => ({
       const nextChar: CharacterSheet = { ...prev, inventory: nextInv };
       const nextDerived = computeEquipmentDerivedStats5e(nextChar);
 
-      // Sync AC if wearing armor/shield/AC wondrous
       if (nextDerived.computedAc !== null) {
         nextChar.ac = nextDerived.computedAc;
       }
 
-      // Sync speed delta from boots/wondrous items
       const speedDelta = nextDerived.speedBonus - prevDerived.speedBonus;
       if (speedDelta !== 0) {
         nextChar.speed = Math.max(5, (prev.speed || 30) + speedDelta);
       }
 
-      // Sync equipped weapon into attacks list cleanly (remove unequipped eq-* items, add equipped ones)
       const manualAttacks = (prev.attacks || []).filter((a) => !a.id.startsWith('eq-'));
       nextChar.attacks = [...manualAttacks, ...nextDerived.equippedWeaponAttacks];
 
       return nextChar;
     });
     state.pushToast(
-      equipping ? `🛡️ 已装备【${target.name}】，属性与动作栏已自动联动！` : `已卸下【${target.name}】`,
+      handNotice ||
+        (equipping ? `🛡️ 已装备【${target.name}】，属性与动作栏已自动联动！` : `已卸下【${target.name}】`),
       equipping ? 'gold' : 'info'
     );
   },
@@ -1364,8 +1614,21 @@ export const useVttStore = create<VttStore>((set, get) => ({
   standUpFromProne: () => {
     const state = get();
     const myId = state.findMyPcCombatantId();
-    if (myId && state.combat.activeTurnIndex >= 0) {
-      getSocket().emit('combat:stand-up-prone', { combatantId: myId });
+    if (myId) {
+      getSocket().emit(
+        'combat:stand-up',
+        { combatantId: myId },
+        (res: { ok: boolean; costFt?: number; remainingFt?: number; error?: string }) => {
+          if (res?.ok) {
+            state.pushToast(
+              `🧍 已起身（消耗 ${res.costFt ?? 15} 尺移动力，剩余 ${res.remainingFt ?? 0} 尺）`,
+              'gold'
+            );
+          } else if (res?.error) {
+            state.pushToast(`🚫 ${res.error}`, 'error');
+          }
+        }
+      );
     } else {
       state.updateCharacter((prev) => ({
         ...prev,
@@ -2653,6 +2916,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       wildShapeName: character.wildShapeForm?.name,
       wildShapeHp: character.wildShapeForm?.hp,
       wildShapeMaxHp: character.wildShapeForm?.maxHp,
+      customBuffs: character.customBuffs || [],
     });
     if (get().role === 'PL') {
       getSocket().emit('character:sync-sheet', { sheet: character });

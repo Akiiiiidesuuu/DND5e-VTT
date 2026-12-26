@@ -131,6 +131,127 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       targetDisposition: 'enemy',
     },
   },
+  // ===================== 精选魔法卷轴 (DMG p.200 Spell Scrolls) =====================
+  {
+    name: '魔法卷轴：治疗真言（1环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[普通] 豁免 DC 13 · 法攻 +5 · 适用职业：吟游诗人/牧师/德鲁伊。附赠动作远程 60 尺治疗目标 1d4+施法调整值。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-healing-word',
+      spellName: '治疗真言',
+      level: 1,
+      saveDc: 13,
+      attackBonus: 5,
+      classes: ['bard', 'cleric', 'druid'],
+    },
+  },
+  {
+    name: '魔法卷轴：护盾术（1环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[普通] 豁免 DC 13 · 法攻 +5 · 适用职业：法师/术士。反应施放：直到你下回合开始 AC 临时 +5，并免疫魔法飞弹。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-shield',
+      spellName: '护盾术',
+      level: 1,
+      saveDc: 13,
+      attackBonus: 5,
+      classes: ['wizard', 'sorcerer'],
+    },
+  },
+  {
+    name: '魔法卷轴：魔法飞弹（1环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[普通] 豁免 DC 13 · 法攻 +5 · 适用职业：法师/术士。发射 3 枚必中力场飞弹，每发造成 1d4+1 力场伤害。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-magic-missile',
+      spellName: '魔法飞弹',
+      level: 1,
+      saveDc: 13,
+      attackBonus: 5,
+      classes: ['wizard', 'sorcerer'],
+    },
+  },
+  {
+    name: '魔法卷轴：祝福术（1环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[普通] 豁免 DC 13 · 法攻 +5 · 适用职业：牧师/圣武士。专注：至多 3 名盟友攻击与豁免检定 +1d4。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-bless',
+      spellName: '祝福术',
+      level: 1,
+      saveDc: 13,
+      attackBonus: 5,
+      classes: ['cleric', 'paladin'],
+    },
+  },
+  {
+    name: '魔法卷轴：迷踪步（2环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[非普通] 豁免 DC 13 · 法攻 +5 · 适用职业：法师/术士/邪术师。附赠动作瞬间传送至 30 尺内可见未占据空间。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-misty-step',
+      spellName: '迷踪步',
+      level: 2,
+      saveDc: 13,
+      attackBonus: 5,
+      classes: ['wizard', 'sorcerer', 'warlock'],
+    },
+  },
+  {
+    name: '魔法卷轴：火球术（3环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[非普通] 豁免 DC 15 · 法攻 +7 · 适用职业：法师/术士。150 尺内 20 尺半径爆裂火焰，敏捷豁免失败受 8d6 火焰伤害（成功减半）。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-fireball',
+      spellName: '火球术',
+      level: 3,
+      saveDc: 15,
+      attackBonus: 7,
+      classes: ['wizard', 'sorcerer'],
+    },
+  },
+  {
+    name: '魔法卷轴：法术反制（3环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[非普通] 豁免 DC 15 · 法攻 +7 · 适用职业：法师/术士/邪术师。反应打断 60 尺内施法者。',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-counterspell',
+      spellName: '法术反制',
+      level: 3,
+      saveDc: 15,
+      attackBonus: 7,
+      classes: ['wizard', 'sorcerer', 'warlock'],
+    },
+  },
+  {
+    name: '魔法卷轴：回生术（3环）',
+    kind: 'consumable',
+    quantity: 1,
+    summary: '[非普通] 豁免 DC 15 · 法攻 +7 · 适用职业：牧师/圣武士。触及 5 尺内阵亡未满 1 分钟的队友，使其以 1 点生命值复活！',
+    consumableEffect: { effectType: 'spell_scroll' },
+    spellScroll: {
+      spellId: 'sp-revivify',
+      spellName: '回生术',
+      level: 3,
+      saveDc: 15,
+      attackBonus: 7,
+      classes: ['cleric', 'paladin'],
+    },
+  },
 
   // ===================== 护甲与盾牌 (Armor & Shield) =====================
   {
@@ -216,7 +337,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '近战 5 尺，1d8 挥砍（力量）。装备后自动加入攻击栏。',
+    summary: '多用近战 5 尺，单手 1d8 / 双手 1d10 挥砍（力量）。',
     linkedAttack: {
       name: '长剑',
       attackType: 'melee',
@@ -224,6 +345,8 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d8',
+      versatileDamageExpr: '1d10',
+      weaponProperties: ['versatile'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -234,7 +357,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '双手近战 5 尺，2d6 挥砍（力量）。装备后自动加入攻击栏。',
+    summary: '双手/重型近战 5 尺，2d6 挥砍（力量）。不可与盾牌同持。',
     linkedAttack: {
       name: '巨剑',
       attackType: 'melee',
@@ -242,6 +365,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '2d6',
+      weaponProperties: ['two-handed', 'heavy'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -252,7 +376,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '双手触及 10 尺，1d10 挥砍（力量）。装备后自动扩展近战触及至 10 尺。',
+    summary: '双手/重型/触及 10 尺，1d10 挥砍（力量）。不可与盾牌同持。',
     linkedAttack: {
       name: '长戟',
       attackType: 'melee',
@@ -260,6 +384,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d10',
+      weaponProperties: ['two-handed', 'heavy', 'reach'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 10,
@@ -270,7 +395,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '灵巧近战 5 尺，1d8 穿刺（敏捷）。装备后自动加入攻击栏。',
+    summary: '单手/灵巧近战 5 尺，1d8 穿刺（力量或敏捷择优）。',
     linkedAttack: {
       name: '刺剑',
       attackType: 'melee',
@@ -278,6 +403,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d8',
+      weaponProperties: ['finesse'],
       addAbilityToDamage: true,
       damageType: '穿刺',
       rangeFt: 5,
@@ -288,7 +414,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '远程 150/600 尺，1d8 穿刺（敏捷）。装备后自动加入攻击栏。',
+    summary: '双手/重型/弹药远程 150/600 尺，1d8 穿刺（敏捷）。小体型劣势。',
     linkedAttack: {
       name: '长弓',
       attackType: 'ranged',
@@ -296,6 +422,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d8',
+      weaponProperties: ['two-handed', 'heavy', 'ammunition'],
       addAbilityToDamage: true,
       damageType: '穿刺',
       rangeFt: 150,
@@ -307,7 +434,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '魔法武器：命中与伤害 +1（1d8+1 挥砍），可击穿非魔法物理免疫。',
+    summary: '魔法多用武器：命中与伤害 +1（单手 1d8+1 / 双手 1d10+1 挥砍），可击穿非魔法物理免疫。',
     linkedAttack: {
       name: '+1 魔法长剑',
       attackType: 'melee',
@@ -315,6 +442,8 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 1,
       damageExpr: '1d8+1',
+      versatileDamageExpr: '1d10+1',
+      weaponProperties: ['versatile'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -325,7 +454,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '镀银武器：1d8 挥砍，可击穿狼人/鼠人等兽化人的非魔法非银器免疫。',
+    summary: '镀银多用武器：单手 1d8 / 双手 1d10 挥砍，可击穿兽化人非魔法非银器免疫。',
     linkedAttack: {
       name: '镀银长剑',
       attackType: 'melee',
@@ -333,6 +462,8 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d8',
+      versatileDamageExpr: '1d10',
+      weaponProperties: ['versatile'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -343,7 +474,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '双手重型近战 5 尺，1d12 挥砍（力量）。',
+    summary: '双手/重型近战 5 尺，1d12 挥砍（力量）。不可与盾牌同持。',
     linkedAttack: {
       name: '巨斧',
       attackType: 'melee',
@@ -351,6 +482,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d12',
+      weaponProperties: ['two-handed', 'heavy'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -361,7 +493,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '轻型灵巧近战 5 尺，1d6 穿刺（敏捷）。',
+    summary: '轻型/灵巧近战 5 尺，1d6 穿刺（力量或敏捷择优，支持双持）。',
     linkedAttack: {
       name: '短剑',
       attackType: 'melee',
@@ -369,6 +501,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d6',
+      weaponProperties: ['finesse', 'light'],
       addAbilityToDamage: true,
       damageType: '穿刺',
       rangeFt: 5,
@@ -379,7 +512,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'offhand',
     quantity: 1,
-    summary: '轻型灵巧近战 5 尺 / 投掷 20/60 尺，1d4 穿刺（敏捷）。',
+    summary: '轻型/灵巧/投掷近战 5 尺（投掷 20/60 尺），1d4 穿刺（支持双持）。',
     linkedAttack: {
       name: '匕首',
       attackType: 'melee',
@@ -387,9 +520,11 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d4',
+      weaponProperties: ['finesse', 'light', 'thrown'],
       addAbilityToDamage: true,
       damageType: '穿刺',
       rangeFt: 5,
+      longRangeFt: 60,
     },
   },
   {
@@ -397,7 +532,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '简易近战 5 尺，1d6 钝击（力量）。',
+    summary: '单手简易近战 5 尺，1d6 钝击（力量）。',
     linkedAttack: {
       name: '硬头锤',
       attackType: 'melee',
@@ -405,6 +540,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d6',
+      weaponProperties: [],
       addAbilityToDamage: true,
       damageType: '钝击',
       rangeFt: 5,
@@ -415,7 +551,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '轻型灵巧近战 5 尺，1d6 挥砍（敏捷）。',
+    summary: '轻型/灵巧近战 5 尺，1d6 挥砍（力量或敏捷择优，支持双持）。',
     linkedAttack: {
       name: '弯刀',
       attackType: 'melee',
@@ -423,6 +559,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d6',
+      weaponProperties: ['finesse', 'light'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
@@ -433,7 +570,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '简易近战 5 尺，1d6 钝击（力量）。',
+    summary: '多用简易近战 5 尺，单手 1d6 / 双手 1d8 钝击（力量）。',
     linkedAttack: {
       name: '长棍',
       attackType: 'melee',
@@ -441,6 +578,28 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d6',
+      versatileDamageExpr: '1d8',
+      weaponProperties: ['versatile'],
+      addAbilityToDamage: true,
+      damageType: '钝击',
+      rangeFt: 5,
+    },
+  },
+  {
+    name: '战锤',
+    kind: 'weapon',
+    slot: 'mainhand',
+    quantity: 1,
+    summary: '多用军用近战 5 尺，单手 1d8 / 双手 1d10 钝击（力量）。',
+    linkedAttack: {
+      name: '战锤',
+      attackType: 'melee',
+      ability: 'str',
+      proficient: true,
+      extraAtkBonus: 0,
+      damageExpr: '1d8',
+      versatileDamageExpr: '1d10',
+      weaponProperties: ['versatile'],
       addAbilityToDamage: true,
       damageType: '钝击',
       rangeFt: 5,
@@ -451,7 +610,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '远程 80/320 尺，1d6 穿刺（敏捷）。',
+    summary: '双手/弹药远程 80/320 尺，1d6 穿刺（敏捷）。小体型可用。',
     linkedAttack: {
       name: '短弓',
       attackType: 'ranged',
@@ -459,6 +618,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d6',
+      weaponProperties: ['two-handed', 'ammunition'],
       addAbilityToDamage: true,
       damageType: '穿刺',
       rangeFt: 80,
@@ -470,7 +630,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'mainhand',
     quantity: 1,
-    summary: '简易远程 80/320 尺，1d8 穿刺（敏捷）。',
+    summary: '双手/弹药/装填简易远程 80/320 尺，1d8 穿刺（敏捷）。',
     linkedAttack: {
       name: '轻弩',
       attackType: 'ranged',
@@ -478,6 +638,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d8',
+      weaponProperties: ['two-handed', 'ammunition', 'loading'],
       addAbilityToDamage: true,
       damageType: '穿刺',
       rangeFt: 80,
@@ -489,7 +650,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     kind: 'weapon',
     slot: 'offhand',
     quantity: 2,
-    summary: '轻型近战 5 尺 / 投掷 20/60 尺，1d6 挥砍（力量）。',
+    summary: '轻型/投掷近战 5 尺（投掷 20/60 尺），1d6 挥砍（力量，支持双持）。',
     linkedAttack: {
       name: '手斧',
       attackType: 'melee',
@@ -497,9 +658,11 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       proficient: true,
       extraAtkBonus: 0,
       damageExpr: '1d6',
+      weaponProperties: ['light', 'thrown'],
       addAbilityToDamage: true,
       damageType: '挥砍',
       rangeFt: 5,
+      longRangeFt: 60,
     },
   },
 
@@ -587,17 +750,17 @@ export function buildStarterInventoryForClass(className: string): InventoryItem[
   const gearNames: Array<[string, number?, boolean?]> = [];
 
   if (cls.includes('战士')) {
-    gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true], ['轻弩', 1, true]);
+    gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true], ['轻弩', 1, false]);
   } else if (cls.includes('圣武士')) {
     gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true]);
   } else if (cls.includes('野蛮人')) {
-    gearNames.push(['巨斧', 1, true], ['手斧', 2, true]);
+    gearNames.push(['巨斧', 1, true], ['手斧', 2, false]);
   } else if (cls.includes('牧师')) {
     gearNames.push(['鳞甲', 1, true], ['盾牌', 1, true], ['硬头锤', 1, true]);
   } else if (cls.includes('游侠')) {
-    gearNames.push(['鳞甲', 1, true], ['长弓', 1, true], ['短剑', 1, true]);
+    gearNames.push(['鳞甲', 1, true], ['长弓', 1, true], ['短剑', 1, false]);
   } else if (cls.includes('游荡者')) {
-    gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['短弓', 1, true], ['匕首', 2, false]);
+    gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['短弓', 1, false], ['匕首', 2, false]);
   } else if (cls.includes('吟游诗人')) {
     gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['匕首', 1, false]);
   } else if (cls.includes('德鲁伊')) {
@@ -605,9 +768,9 @@ export function buildStarterInventoryForClass(className: string): InventoryItem[
   } else if (cls.includes('武僧')) {
     gearNames.push(['短剑', 1, true], ['匕首', 2, false]);
   } else if (cls.includes('邪术师')) {
-    gearNames.push(['皮甲', 1, true], ['轻弩', 1, true], ['匕首', 1, true]);
+    gearNames.push(['皮甲', 1, true], ['轻弩', 1, true], ['匕首', 1, false]);
   } else if (cls.includes('法师') || cls.includes('术士')) {
-    gearNames.push(['长棍', 1, true], ['匕首', 1, true]);
+    gearNames.push(['长棍', 1, true], ['匕首', 1, false]);
   } else {
     gearNames.push(['皮甲', 1, true], ['长剑', 1, true]);
   }

@@ -6,11 +6,14 @@ import type {
   CharacterSpell,
   InventoryItem,
   SkillKey,
+  SpellLevel,
+  SpellScrollData,
   SpellTargetSpec,
   TargetDisposition5e,
+  WeaponProperty,
 } from '../types/character.js';
-import type { Combatant, CoverLevel, OpportunityAttackWindow } from '../types/combat.js';
-import type { AdvantageMode } from '../types/dice.js';
+import type { Combatant, CoverLevel, CustomBuff, OpportunityAttackWindow } from '../types/combat.js';
+import type { AdvantageMode, RollResult } from '../types/dice.js';
 import type { BattleMapState, MapToken } from '../types/map.js';
 import type { MonsterAction } from '../types/monster.js';
 import {
@@ -18,8 +21,15 @@ import {
   getMonkMartialArtsDie,
   resolveClassIdByName,
   SRD_SPELLS,
+  type SrdSpellPreset,
 } from '../constants/srdProgression.js';
-import { calcAbilityMod, calcProficiencyBonus, SKILL_LIST } from '../constants/dnd5e.js';
+import {
+  calcAbilityMod,
+  calcProficiencyBonus,
+  SRD_CLASSES,
+  DMG_SPELL_SCROLL_STATS,
+  SKILL_LIST,
+} from '../constants/dnd5e.js';
 
 // ============================================================================
 // 1. Token <-> Combatant Matching (fixes renamed PC tokens!)
@@ -492,7 +502,7 @@ export function applyDamageModifiers5e(
   damageType: string | undefined,
   target: Pick<
     Combatant,
-    'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock'
+    'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock' | 'customBuffs'
   >,
   opts?: { isMagicalOrSilvered?: boolean }
 ): {
@@ -533,6 +543,7 @@ export function applyDamageModifiers5e(
   const resistances = new Set<string>([
     ...(target.resistances || []),
     ...(target.statBlock?.resistances || []),
+    ...((target.customBuffs || []).flatMap((b) => b.resistances || [])),
   ]);
   const vulnerabilities = new Set<string>([
     ...(target.vulnerabilities || []),
@@ -1686,17 +1697,35 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
     }
     if (item.kind === 'weapon' && item.linkedAttack) {
       const profCheck = isCharacterProficientWithWeapon5e(character, item.linkedAttack.name);
+      const inferredProps = inferWeaponProperties5e(item.linkedAttack);
+      const versatileExpr =
+        item.linkedAttack.versatileDamageExpr ||
+        inferVersatileDamageExpr5e(item.linkedAttack.name, item.linkedAttack.damageExpr);
       equippedWeaponAttacks.push({
         ...item.linkedAttack,
+        weaponProperties: inferredProps,
+        versatileDamageExpr: versatileExpr,
         proficient: profCheck.proficient,
+        sourceItemId: item.id,
         id: `eq-${item.id}`,
       });
     }
   }
 
+  // Merge 5e racial resistances (Dwarf Poison, Tiefling Fire)
+  for (const rr of getRacialResistances5e(character.race)) {
+    resSet.add(rr);
+  }
+
+  const fightingStyles = getCharacterFightingStyles5e(character);
+
   let computedAc: number | null = null;
   if (armorBase !== null) {
-    computedAc = armorBase + flatAcBonus;
+    const defenseBonus = fightingStyles.defense ? 1 : 0;
+    computedAc = armorBase + flatAcBonus + defenseBonus;
+    if (defenseBonus > 0) {
+      armorFormula = `${armorFormula}+防御(+1)`;
+    }
   } else if (flatAcBonus > 0) {
     const cls = character.className || '';
     let baseUnarmored = 10 + dexMod;
@@ -2176,5 +2205,839 @@ export function evaluateSneakAttack5e(params: {
     diceCount,
     diceExpr,
     blockedReason: '本次攻击无优势，且目标 5 尺内无未失能盟友',
+  };
+}
+
+/** Sanitizes a single buff bonus expression like '1d4', '+1d4', '-2', '+3' into '+1d4' / '-2' / '' */
+export function normalizeSignedDiceBonus(raw?: string): string {
+  const s = (raw || '').trim().replace(/\s+/g, '');
+  if (!s) return '';
+  if (/^[+-]/.test(s)) {
+    return /^[+-](\d+d\d+|\d+)$/i.test(s) ? s : '';
+  }
+  return /^(\d+d\d+|\d+)$/i.test(s) ? `+${s}` : '';
+}
+
+export interface CustomBuffAggregate5e {
+  attackExprSuffix: string;
+  saveExprSuffix: string;
+  checkExprSuffix: string;
+  acBonus: number;
+  resistances: string[];
+  attackAdvantage?: AdvantageMode;
+  saveAdvantage?: AdvantageMode;
+  attackLabels: string[];
+  saveLabels: string[];
+  checkLabels: string[];
+}
+
+/**
+ * Aggregates all active DM/spell custom buffs on a combatant or PC so they automatically
+ * apply to attacks, saving throws, skill/ability checks, AC, resistances & advantage!
+ */
+export function evaluateCustomBuffModifiers5e(buffs?: CustomBuff[]): CustomBuffAggregate5e {
+  let attackExprSuffix = '';
+  let saveExprSuffix = '';
+  let checkExprSuffix = '';
+  let acBonus = 0;
+  const resSet = new Set<string>();
+  let hasAtkAdv = false;
+  let hasAtkDis = false;
+  let hasSaveAdv = false;
+  let hasSaveDis = false;
+  const attackLabels: string[] = [];
+  const saveLabels: string[] = [];
+  const checkLabels: string[] = [];
+
+  for (const b of buffs || []) {
+    const atk = normalizeSignedDiceBonus(b.attackBonusExpr);
+    if (atk) {
+      attackExprSuffix += atk;
+      attackLabels.push(`${b.name} ${atk}`);
+    }
+    const sv = normalizeSignedDiceBonus(b.saveBonusExpr);
+    if (sv) {
+      saveExprSuffix += sv;
+      saveLabels.push(`${b.name} ${sv}`);
+    }
+    const chk = normalizeSignedDiceBonus(b.checkBonusExpr);
+    if (chk) {
+      checkExprSuffix += chk;
+      checkLabels.push(`${b.name} ${chk}`);
+    }
+    if (typeof b.acBonus === 'number' && !Number.isNaN(b.acBonus)) {
+      acBonus += b.acBonus;
+    }
+    for (const r of b.resistances || []) {
+      if (r.trim()) resSet.add(r.trim());
+    }
+    if (b.attackAdvantage === 'advantage') hasAtkAdv = true;
+    if (b.attackAdvantage === 'disadvantage') hasAtkDis = true;
+    if (b.saveAdvantage === 'advantage') hasSaveAdv = true;
+    if (b.saveAdvantage === 'disadvantage') hasSaveDis = true;
+  }
+
+  const attackAdvantage: AdvantageMode | undefined =
+    hasAtkAdv && !hasAtkDis ? 'advantage' : hasAtkDis && !hasAtkAdv ? 'disadvantage' : undefined;
+  const saveAdvantage: AdvantageMode | undefined =
+    hasSaveAdv && !hasSaveDis ? 'advantage' : hasSaveDis && !hasSaveAdv ? 'disadvantage' : undefined;
+
+  return {
+    attackExprSuffix,
+    saveExprSuffix,
+    checkExprSuffix,
+    acBonus,
+    resistances: Array.from(resSet),
+    attackAdvantage,
+    saveAdvantage,
+    attackLabels,
+    saveLabels,
+    checkLabels,
+  };
+}
+
+/** Looks up DMG p.200 Spell Scroll fixed Save DC, Spell Attack Bonus & rarity by spell level. */
+export function getSpellScrollStats5e(level: number): {
+  saveDc: number;
+  attackBonus: number;
+  rarity: string;
+} {
+  const clamped = Math.max(0, Math.min(9, Math.floor(level || 0)));
+  return DMG_SPELL_SCROLL_STATS[clamped] || DMG_SPELL_SCROLL_STATS[1];
+}
+
+/** Creates an InventoryItem representing a 5e Spell Scroll from any SRD spell preset. */
+export function createSpellScrollItem5e(
+  spell: SrdSpellPreset,
+  quantity = 1
+): Omit<InventoryItem, 'id' | 'equipped' | 'attuned'> {
+  const stats = getSpellScrollStats5e(spell.level);
+  const lvlText = spell.level === 0 ? '戏法' : `${spell.level}环`;
+  const classLabels = spell.classes
+    .map((cid) => SRD_CLASSES.find((c) => c.id === cid)?.name || cid)
+    .join('/');
+  return {
+    name: `魔法卷轴：${spell.name}（${lvlText}）`,
+    kind: 'consumable',
+    quantity: Math.max(1, quantity),
+    summary: `[${stats.rarity}] 豁免 DC ${stats.saveDc} · 法攻 +${stats.attackBonus} · 适用职业：${classLabels || '施法者'}。${spell.summary}`,
+    consumableEffect: {
+      effectType: 'spell_scroll',
+    },
+    spellScroll: {
+      spellId: spell.id,
+      spellName: spell.name,
+      level: spell.level,
+      saveDc: stats.saveDc,
+      attackBonus: stats.attackBonus,
+      classes: [...spell.classes],
+    },
+  };
+}
+
+/** Maps a character's Chinese/English className (plus Arcane Trickster / Eldritch Knight) to SRD spell list class IDs. */
+export function resolveCharacterSpellListClassIds5e(
+  className: string,
+  subclass?: string
+): string[] {
+  const ids = new Set<string>();
+  const cn = (className || '').toLowerCase();
+  const sub = (subclass || '').toLowerCase();
+  for (const preset of SRD_CLASSES) {
+    if (cn.includes(preset.name.toLowerCase()) || cn.includes(preset.id)) {
+      ids.add(preset.id);
+    }
+  }
+  if (/奥法骑士|eldritch\s*knight|诡术师|arcane\s*trickster/i.test(sub)) {
+    ids.add('wizard');
+  }
+  return Array.from(ids);
+}
+
+/** Returns the highest spell slot level currently available (max > 0) on a CharacterSheet. */
+export function getCharacterMaxSpellSlotLevel5e(
+  character: Pick<CharacterSheet, 'spellSlots' | 'pactSlots'>
+): number {
+  let highest = 0;
+  for (let lvl = 1; lvl <= 9; lvl++) {
+    const slot = character.spellSlots?.[lvl as SpellLevel];
+    if (slot && slot.max > 0) {
+      highest = Math.max(highest, lvl);
+    }
+  }
+  if (character.pactSlots && character.pactSlots.max > 0 && character.pactSlots.level > 0) {
+    highest = Math.max(highest, character.pactSlots.level);
+  }
+  return highest;
+}
+
+export interface SpellScrollCheckResult5e {
+  canUse: boolean;
+  needsAbilityCheck: boolean;
+  checkAbility: AbilityKey;
+  checkDc: number;
+  canCopyToSpellbook: boolean;
+  copyArcanaDc: number;
+  reason?: string;
+  spellPreset?: SrdSpellPreset;
+}
+
+/**
+ * Evaluates 5e DMG p.200 Spell Scroll rules for a character:
+ * 1) Spell must appear on the character's class spell list (unless DM house rule `anyClassCanUseScrolls` is enabled).
+ * 2) If scroll level > character's highest castable spell level (or character has no slots for a >=1st-level scroll),
+ *    an ability check (DC = 10 + spell level) using the spellcasting ability is required; failure destroys the scroll!
+ * 3) Wizards can copy Wizard scrolls (level >= 1) into their spellbook with an Intelligence (Arcana) check (DC = 10 + level).
+ */
+export function evaluateSpellScrollUsability5e(
+  character: Pick<
+    CharacterSheet,
+    'className' | 'subclass' | 'spellcastingAbility' | 'spellSlots' | 'pactSlots' | 'knownSpells'
+  >,
+  scroll: SpellScrollData,
+  anyClassAllowed = false
+): SpellScrollCheckResult5e {
+  const preset =
+    SRD_SPELLS.find((s) => s.id === scroll.spellId) ||
+    SRD_SPELLS.find((s) => s.name === scroll.spellName);
+  const charClassIds = resolveCharacterSpellListClassIds5e(character.className, character.subclass);
+  const scrollClasses = scroll.classes?.length ? scroll.classes : preset?.classes || [];
+  const onClassList =
+    scrollClasses.length === 0 || charClassIds.some((cid) => scrollClasses.includes(cid));
+
+  const isWizard = charClassIds.includes('wizard');
+  const alreadyKnown = (character.knownSpells || []).some(
+    (sp) => sp.id === scroll.spellId || sp.name === scroll.spellName
+  );
+  const canCopyToSpellbook =
+    isWizard &&
+    scroll.level >= 1 &&
+    (scrollClasses.length === 0 || scrollClasses.includes('wizard')) &&
+    !alreadyKnown;
+  const copyArcanaDc = 10 + scroll.level;
+
+  const checkAbility: AbilityKey = character.spellcastingAbility || 'int';
+  const checkDc = 10 + scroll.level;
+
+  if (!onClassList && !anyClassAllowed) {
+    const allowedNames = scrollClasses
+      .map((cid) => SRD_CLASSES.find((c) => c.id === cid)?.name || cid)
+      .join(' / ');
+    return {
+      canUse: false,
+      needsAbilityCheck: false,
+      checkAbility,
+      checkDc,
+      canCopyToSpellbook,
+      copyArcanaDc,
+      spellPreset: preset,
+      reason: `【${scroll.spellName}】不在你的职业法术列表内（适用：${allowedNames || '施法职业'}；DM 可在⚙️设置开启「允许任意职业阅读卷轴」）`,
+    };
+  }
+
+  const maxSlotLevel = getCharacterMaxSpellSlotLevel5e(character);
+  const needsAbilityCheck = scroll.level >= 1 && scroll.level > maxSlotLevel;
+
+  return {
+    canUse: true,
+    needsAbilityCheck,
+    checkAbility,
+    checkDc,
+    canCopyToSpellbook,
+    copyArcanaDc,
+    spellPreset: preset,
+  };
+}
+
+// ============================================================================
+// 11. V23: 5e Weapon Properties, Hand Occupancy, Fighting Styles & Roll Passives
+// ============================================================================
+
+export const WEAPON_PROPERTY_LABELS: Record<WeaponProperty, string> = {
+  finesse: '灵巧',
+  'two-handed': '双手',
+  versatile: '多用',
+  light: '轻型',
+  heavy: '重型',
+  reach: '触及',
+  thrown: '投掷',
+  ammunition: '弹药',
+  loading: '装填',
+};
+
+export function getRacialResistances5e(race?: string): string[] {
+  const passives = getRacialPassives5e(race);
+  const res: string[] = [];
+  if (passives.dwarvenResilience) res.push('毒素');
+  if (passives.hellishResistance) res.push('火焰');
+  return res;
+}
+
+export function getCharacterSize5e(race?: string): 'Small' | 'Medium' {
+  const r = (race || '').trim();
+  if (/半身人|侏儒|地精|狗头人|halfling|gnome|goblin|kobold/i.test(r)) {
+    return 'Small';
+  }
+  return 'Medium';
+}
+
+export interface FightingStyles5e {
+  defense: boolean;
+  archery: boolean;
+  dueling: boolean;
+  gwf: boolean;
+  twf: boolean;
+  protection: boolean;
+}
+
+export function getCharacterFightingStyles5e(
+  character: Pick<CharacterSheet, 'featuresAndNotes' | 'featureActions'>
+): FightingStyles5e {
+  const text = `${character.featuresAndNotes || ''}\n${(character.featureActions || [])
+    .map((f) => `${f.name} ${f.summary}`)
+    .join('\n')}`;
+  return {
+    defense: /战斗风格[：:]\s*防御|防御（Defense）|Fighting Style.*Defense/i.test(text),
+    archery: /战斗风格[：:]\s*箭术|箭术（Archery）|Fighting Style.*Archery/i.test(text),
+    dueling: /战斗风格[：:]\s*对决|对决（Dueling）|Fighting Style.*Dueling/i.test(text),
+    gwf: /战斗风格[：:]\s*巨武器战斗|巨武器战斗（Great Weapon Fighting）|Great Weapon Fighting/i.test(
+      text
+    ),
+    twf: /战斗风格[：:]\s*双武器战斗|双武器战斗（Two-Weapon Fighting）|Two-Weapon Fighting/i.test(
+      text
+    ),
+    protection: /战斗风格[：:]\s*保护|保护（Protection）|Fighting Style.*Protection/i.test(text),
+  };
+}
+
+export function inferVersatileDamageExpr5e(
+  weaponName: string,
+  baseDamageExpr: string
+): string | undefined {
+  const name = (weaponName || '').trim();
+  if (!/长剑|战锤|战斧|长矛|矛|长棍|三叉戟|longsword|warhammer|battleaxe|spear|quarterstaff|trident/i.test(name)) {
+    return undefined;
+  }
+  // Keep flat enhancement bonus e.g. 1d8+1 -> 1d10+1, 1d6 -> 1d8
+  const m = /^(\d+)d(\d+)(.*)$/i.exec((baseDamageExpr || '').trim());
+  if (!m) return undefined;
+  const count = Number(m[1]);
+  const sides = Number(m[2]);
+  const suffix = m[3] || '';
+  if (count === 1 && sides === 8) return `1d10${suffix}`;
+  if (count === 1 && sides === 6) return `1d8${suffix}`;
+  return undefined;
+}
+
+export function inferWeaponProperties5e(
+  attack: Pick<CharacterAttack, 'name' | 'attackType' | 'weaponProperties' | 'rangeFt' | 'versatileDamageExpr'>
+): WeaponProperty[] {
+  if (attack.weaponProperties && attack.weaponProperties.length > 0) {
+    return Array.from(new Set(attack.weaponProperties));
+  }
+  if (attack.attackType === 'spell') return [];
+
+  const n = (attack.name || '').trim();
+  const props = new Set<WeaponProperty>();
+
+  if (/巨剑|巨斧|巨锤|长戟|大砍刀|长矛枪|长弓|重弩|greatsword|greataxe|maul|halberd|glaive|pike|longbow|heavy crossbow/i.test(n)) {
+    props.add('two-handed');
+    props.add('heavy');
+  } else if (/短弓|轻弩|shortbow|light crossbow/i.test(n)) {
+    props.add('two-handed');
+  }
+
+  if (/长剑|战锤|战斧|长棍|三叉戟|短矛|长矛|longsword|warhammer|battleaxe|quarterstaff|trident|spear/i.test(n) && !props.has('two-handed')) {
+    props.add('versatile');
+  }
+  if (attack.versatileDamageExpr) {
+    props.add('versatile');
+  }
+
+  if (/刺剑|细剑|短剑|匕首|弯刀|鞭|飞镖|灵巧|rapier|shortsword|dagger|scimitar|whip|dart/i.test(n)) {
+    props.add('finesse');
+  }
+
+  if (/短剑|匕首|弯刀|手斧|轻锤|木棒|镰刀|手弩|shortsword|dagger|scimitar|handaxe|light hammer|club|sickle|hand crossbow/i.test(n)) {
+    props.add('light');
+  }
+
+  if (/长戟|大砍刀|长矛枪|鞭|骑枪|触及|halberd|glaive|pike|whip|lance/i.test(n) || (attack.attackType === 'melee' && (attack.rangeFt || 5) >= 10)) {
+    props.add('reach');
+  }
+
+  if (/匕首|手斧|标枪|轻锤|矛|三叉戟|飞镖|投掷|dagger|handaxe|javelin|light hammer|spear|trident|dart/i.test(n)) {
+    props.add('thrown');
+  }
+
+  if (/弓|弩|吹箭|投石索|bow|crossbow|sling/i.test(n)) {
+    props.add('ammunition');
+  }
+  if (/弩|crossbow/i.test(n)) {
+    props.add('loading');
+  }
+
+  return Array.from(props);
+}
+
+/**
+ * 5e Hand Occupancy Enforcement when equipping/unequipping items:
+ * - Two-Handed weapon cannot be equipped alongside a Shield or any other weapon.
+ * - Shield cannot be equipped alongside a Two-Handed weapon, or two weapons simultaneously; forces Versatile weapons to one-handed grip.
+ * - Equipping a second Light melee weapon while holding a Light melee weapon (and no Shield) enables Two-Weapon Fighting!
+ * - Equipping a non-Light weapon replaces other equipped weapons.
+ */
+export function validateAndApplyEquipHands5e(
+  inventory: InventoryItem[],
+  itemId: string
+): {
+  nextInventory: InventoryItem[];
+  unequippedNames: string[];
+  notice?: string;
+} {
+  const target = inventory.find((i) => i.id === itemId);
+  if (!target) return { nextInventory: inventory, unequippedNames: [] };
+
+  const willEquip = !target.equipped;
+  if (!willEquip) {
+    return {
+      nextInventory: inventory.map((i) => (i.id === itemId ? { ...i, equipped: false } : i)),
+      unequippedNames: [],
+    };
+  }
+
+  const unequippedNames: string[] = [];
+  const targetProps =
+    target.kind === 'weapon' && target.linkedAttack
+      ? inferWeaponProperties5e(target.linkedAttack)
+      : [];
+  const targetIsTwoHanded = target.kind === 'weapon' && targetProps.includes('two-handed');
+  const targetIsLightMelee =
+    target.kind === 'weapon' &&
+    target.linkedAttack?.attackType === 'melee' &&
+    targetProps.includes('light');
+
+  const equippedWeapons = inventory.filter((i) => i.equipped && i.kind === 'weapon' && i.id !== itemId);
+  const equippedShield = inventory.find((i) => i.equipped && i.kind === 'shield' && i.id !== itemId);
+
+  const nextInventory = inventory.map((item) => {
+    if (item.id === itemId) {
+      // If equipping a versatile weapon while wearing a shield, ensure one-handed grip
+      if (
+        item.kind === 'weapon' &&
+        item.linkedAttack &&
+        equippedShield &&
+        !targetIsTwoHanded &&
+        item.linkedAttack.gripMode === 'two-handed'
+      ) {
+        return {
+          ...item,
+          equipped: true,
+          linkedAttack: { ...item.linkedAttack, gripMode: 'one-handed' as const },
+        };
+      }
+      return { ...item, equipped: true };
+    }
+
+    // Armor slot exclusivity
+    if (target.kind === 'armor' && item.kind === 'armor' && item.equipped) {
+      unequippedNames.push(item.name);
+      return { ...item, equipped: false };
+    }
+
+    // Equipping Shield: unequip two-handed weapons, force versatile to 1H, keep at most 1 one-handed weapon
+    if (target.kind === 'shield') {
+      if (item.kind === 'shield' && item.equipped) {
+        unequippedNames.push(item.name);
+        return { ...item, equipped: false };
+      }
+      if (item.kind === 'weapon' && item.equipped && item.linkedAttack) {
+        const props = inferWeaponProperties5e(item.linkedAttack);
+        if (props.includes('two-handed')) {
+          unequippedNames.push(item.name);
+          return { ...item, equipped: false };
+        }
+        // If already holding 2 light weapons, unequip the 2nd weapon to free shield hand
+        if (equippedWeapons.length > 1 && item.id !== equippedWeapons[0].id) {
+          unequippedNames.push(item.name);
+          return { ...item, equipped: false };
+        }
+        if (item.linkedAttack.gripMode === 'two-handed') {
+          return {
+            ...item,
+            linkedAttack: { ...item.linkedAttack, gripMode: 'one-handed' as const },
+          };
+        }
+      }
+      return item;
+    }
+
+    // Equipping Two-Handed weapon: unequip shield + all other weapons
+    if (targetIsTwoHanded) {
+      if ((item.kind === 'shield' || item.kind === 'weapon') && item.equipped) {
+        unequippedNames.push(item.name);
+        return { ...item, equipped: false };
+      }
+      return item;
+    }
+
+    // Equipping One-Handed / Versatile / Light weapon
+    if (target.kind === 'weapon') {
+      if (item.kind === 'weapon' && item.equipped && item.linkedAttack) {
+        const otherProps = inferWeaponProperties5e(item.linkedAttack);
+        // Always unequip two-handed weapons
+        if (otherProps.includes('two-handed')) {
+          unequippedNames.push(item.name);
+          return { ...item, equipped: false };
+        }
+        // If wearing a shield, only 1 hand is free -> replace existing weapon
+        if (equippedShield) {
+          unequippedNames.push(item.name);
+          return { ...item, equipped: false };
+        }
+        // Dual-wielding allowed ONLY when both weapons are Light melee and at most 1 other weapon is equipped!
+        const otherIsLightMelee =
+          item.linkedAttack.attackType === 'melee' && otherProps.includes('light');
+        if (targetIsLightMelee && otherIsLightMelee && equippedWeapons.length === 1) {
+          return item;
+        }
+        // Otherwise replace previous weapon
+        unequippedNames.push(item.name);
+        return { ...item, equipped: false };
+      }
+    }
+
+    return item;
+  });
+
+  const dualWieldNow =
+    !equippedShield &&
+    targetIsLightMelee &&
+    nextInventory.filter(
+      (i) =>
+        i.equipped &&
+        i.kind === 'weapon' &&
+        i.linkedAttack?.attackType === 'melee' &&
+        inferWeaponProperties5e(i.linkedAttack).includes('light')
+    ).length >= 2;
+
+  let notice: string | undefined;
+  if (unequippedNames.length > 0) {
+    notice = `已装备【${target.name}】（按 5e 双手占用规则自动卸下：${unequippedNames.join('、')}）`;
+  } else if (dualWieldNow) {
+    notice = `🗡️ 已进入双持轻型武器状态（战斗中主手攻击后可使用附赠动作发动副手攻击）！`;
+  }
+
+  return { nextInventory, unequippedNames, notice };
+}
+
+export interface ResolvedWeaponAttackProfile5e {
+  properties: WeaponProperty[];
+  effectiveAbility: AbilityKey | 'spell';
+  effectiveAbilityMod: number;
+  isFinesse: boolean;
+  isTwoHandedNow: boolean;
+  isVersatile: boolean;
+  canSwitchToTwoHanded: boolean;
+  gripMode: 'one-handed' | 'two-handed';
+  effectiveDamageDiceExpr: string;
+  effectiveDamageBonus: number;
+  effectiveAttackBonus: number;
+  proficient: boolean;
+  heavySmallDisadvantage: boolean;
+  heavySmallReason?: string;
+  gwfEligible: boolean;
+  fightingStyleNotes: string[];
+  isDualWielding: boolean;
+}
+
+/**
+ * Resolves full 5e attack math for a weapon or spell attack:
+ * - Finesse: auto-picks max(STR, DEX) or respects manual finesseAbilityOverride
+ * - Versatile: switches 1d8 <-> 1d10 when gripMode === 'two-handed' and no shield/offhand weapon
+ * - Heavy + Small creature (Halfling/Gnome): flags Disadvantage
+ * - Fighting Styles: Archery (+2 ranged hit), Dueling (+2 1H melee damage w/ no 2nd weapon), GWF (reroll 1-2 on 2H melee), TWF (offhand adds mod)
+ */
+export function resolveWeaponAttackProfile5e(
+  character: CharacterSheet,
+  attack: CharacterAttack
+): ResolvedWeaponAttackProfile5e {
+  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+  const strMod = calcAbilityMod(character.abilities.str);
+  const dexMod = calcAbilityMod(character.abilities.dex);
+  const inv = character.inventory || [];
+  const hasShield = inv.some((i) => i.equipped && i.kind === 'shield');
+  const equippedWeapons = inv.filter((i) => i.equipped && i.kind === 'weapon');
+  const styles = getCharacterFightingStyles5e(character);
+
+  const properties = inferWeaponProperties5e(attack);
+  const isSpell = attack.attackType === 'spell' || attack.ability === 'spell';
+  const isFinesse = !isSpell && properties.includes('finesse');
+  const isTwoHandedProp = !isSpell && properties.includes('two-handed');
+  const versatileExpr =
+    attack.versatileDamageExpr ||
+    (!isSpell ? inferVersatileDamageExpr5e(attack.name, attack.damageExpr) : undefined);
+  const isVersatile = !isSpell && (properties.includes('versatile') || Boolean(versatileExpr));
+
+  // Dual-wielding check: 2+ equipped light melee weapons OR single light melee item with qty >= 2 and no shield (when explicitly dual-wielding)
+  const equippedLightMelee = equippedWeapons.filter(
+    (w) => w.linkedAttack?.attackType === 'melee' && inferWeaponProperties5e(w.linkedAttack).includes('light')
+  );
+  const isDualWielding = !hasShield && equippedLightMelee.length >= 2;
+
+  const canSwitchToTwoHanded = isVersatile && !hasShield && equippedWeapons.length <= 1;
+  const gripMode: 'one-handed' | 'two-handed' = isTwoHandedProp
+    ? 'two-handed'
+    : canSwitchToTwoHanded && attack.gripMode === 'two-handed'
+      ? 'two-handed'
+      : 'one-handed';
+  const isTwoHandedNow = gripMode === 'two-handed';
+
+  // Effective ability (Finesse picks higher of STR/DEX unless overridden; Monk Martial Arts uses DEX if higher for unarmed/shortsword/simple melee)
+  let effectiveAbility: AbilityKey | 'spell' = attack.ability;
+  if (!isSpell) {
+    if (isFinesse) {
+      if (attack.finesseAbilityOverride) {
+        effectiveAbility = attack.finesseAbilityOverride;
+      } else {
+        effectiveAbility = dexMod >= strMod ? 'dex' : 'str';
+      }
+    } else if (attack.attackType === 'ranged' && !properties.includes('thrown')) {
+      effectiveAbility = 'dex';
+    }
+  }
+
+  const effectiveAbilityMod =
+    effectiveAbility === 'spell'
+      ? character.spellcastingAbility
+        ? calcAbilityMod(character.abilities[character.spellcastingAbility])
+        : 0
+      : calcAbilityMod(character.abilities[effectiveAbility]);
+
+  const profCheck = isSpell
+    ? { proficient: true }
+    : isCharacterProficientWithWeapon5e(character, attack.name);
+  const proficient = isSpell ? attack.proficient : profCheck.proficient;
+
+  const fightingStyleNotes: string[] = [];
+  let styleAtkBonus = 0;
+  let styleDmgBonus = 0;
+
+  if (!isSpell) {
+    // Archery: +2 to attack rolls with ranged weapons
+    if (styles.archery && attack.attackType === 'ranged') {
+      styleAtkBonus += 2;
+      fightingStyleNotes.push('箭术(+2命中)');
+    }
+    // Dueling: +2 damage when wielding a melee weapon in one hand and no other weapons (shield is allowed!)
+    if (
+      styles.dueling &&
+      attack.attackType === 'melee' &&
+      !isTwoHandedNow &&
+      !attack.isOffhand &&
+      equippedWeapons.length <= 1
+    ) {
+      styleDmgBonus += 2;
+      fightingStyleNotes.push('对决(+2伤害)');
+    }
+  }
+
+  // Great Weapon Fighting: reroll 1 or 2 once on damage dice for two-handed melee weapon
+  const gwfEligible =
+    !isSpell && styles.gwf && attack.attackType === 'melee' && isTwoHandedNow;
+  if (gwfEligible) {
+    fightingStyleNotes.push('巨武器(伤骰1/2重掷)');
+  }
+
+  // Small creature + Heavy weapon -> Disadvantage (5e PHB p.147)
+  const isSmall = getCharacterSize5e(character.race) === 'Small';
+  const heavySmallDisadvantage = !isSpell && isSmall && properties.includes('heavy');
+  const heavySmallReason = heavySmallDisadvantage
+    ? `小体型（${character.race}）使用重型武器【${attack.name}】攻击劣势`
+    : undefined;
+
+  // Damage dice expression (Versatile 2H upgrade!)
+  const effectiveDamageDiceExpr =
+    isTwoHandedNow && isVersatile && versatileExpr ? versatileExpr : attack.damageExpr;
+
+  // Damage ability modifier (5e TWF off-hand rule: do NOT add positive ability modifier unless TWF fighting style!)
+  let abilityDmgPart = 0;
+  if (attack.addAbilityToDamage) {
+    if (attack.isOffhand) {
+      if (styles.twf) {
+        abilityDmgPart = effectiveAbilityMod;
+        fightingStyleNotes.push('双武器(副手加属性伤)');
+      } else {
+        abilityDmgPart = Math.min(0, effectiveAbilityMod);
+        fightingStyleNotes.push('副手攻击(不加正属性伤)');
+      }
+    } else {
+      abilityDmgPart = effectiveAbilityMod;
+    }
+  }
+
+  const effectiveAttackBonus =
+    effectiveAbilityMod + (proficient ? pb : 0) + (attack.extraAtkBonus || 0) + styleAtkBonus;
+  const effectiveDamageBonus = abilityDmgPart + styleDmgBonus;
+
+  return {
+    properties,
+    effectiveAbility,
+    effectiveAbilityMod,
+    isFinesse,
+    isTwoHandedNow,
+    isVersatile,
+    canSwitchToTwoHanded,
+    gripMode,
+    effectiveDamageDiceExpr,
+    effectiveDamageBonus,
+    effectiveAttackBonus,
+    proficient,
+    heavySmallDisadvantage,
+    heavySmallReason,
+    gwfEligible,
+    fightingStyleNotes,
+    isDualWielding,
+  };
+}
+
+/**
+ * Returns an automatic off-hand bonus attack if the character is dual-wielding two Light melee weapons
+ * (either 2 distinct equipped Light melee items, or 1 equipped Light melee item with quantity >= 2 and no shield).
+ */
+export function getTwoWeaponOffhandAttack5e(character: CharacterSheet): CharacterAttack | null {
+  const inv = character.inventory || [];
+  const hasShield = inv.some((i) => i.equipped && i.kind === 'shield');
+  if (hasShield) return null;
+
+  const equippedWeapons = inv.filter((i) => i.equipped && i.kind === 'weapon' && i.linkedAttack);
+  const lightMelees = equippedWeapons.filter(
+    (w) =>
+      w.linkedAttack!.attackType === 'melee' &&
+      inferWeaponProperties5e(w.linkedAttack!).includes('light')
+  );
+
+  // Case 1: Two distinct equipped light melee weapons -> pick offhand slot or second weapon
+  if (lightMelees.length >= 2) {
+    const offItem = lightMelees.find((w) => w.slot === 'offhand') || lightMelees[1];
+    return {
+      ...offItem.linkedAttack!,
+      id: `twf-offhand-${offItem.id}`,
+      name: `${offItem.linkedAttack!.name}（副手双持）`,
+      actionCost: 'bonus',
+      isOffhand: true,
+      sourceItemId: offItem.id,
+      weaponProperties: inferWeaponProperties5e(offItem.linkedAttack!),
+    };
+  }
+
+  // Case 2: One equipped light melee weapon stack with quantity >= 2 (e.g. 2x Dagger or 2x Handaxe) and no other weapon
+  if (lightMelees.length === 1 && equippedWeapons.length === 1 && (lightMelees[0].quantity || 1) >= 2) {
+    const offItem = lightMelees[0];
+    return {
+      ...offItem.linkedAttack!,
+      id: `twf-offhand-${offItem.id}`,
+      name: `${offItem.linkedAttack!.name}（副手双持）`,
+      actionCost: 'bonus',
+      isOffhand: true,
+      sourceItemId: offItem.id,
+      weaponProperties: inferWeaponProperties5e(offItem.linkedAttack!),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 5e PHB p.28 Halfling Lucky — universal handler for ALL d20 attacks, checks, saves, initiative, hide, grapple, death saves!
+ * Properly handles Normal, Advantage, and Disadvantage rolls:
+ * - If kept d20 === 1: reroll that 1 once, then re-evaluate advantage/disadvantage against the other rolled die!
+ */
+export function applyHalflingLuckyToRoll5e(
+  result: RollResult,
+  race?: string,
+  actorName = '半身人'
+): { rerolled: boolean; newDie?: number; note?: string } {
+  if (!getRacialPassives5e(race).luckyReroll1) {
+    return { rerolled: false };
+  }
+  const d20Term = result.terms.find((t) => t.sides === 20 && t.kept.length === 1);
+  if (!d20Term || d20Term.kept[0] !== 1) {
+    return { rerolled: false };
+  }
+
+  const reroll = Math.floor(Math.random() * 20) + 1;
+  const oldKept = d20Term.kept[0]; // 1
+
+  let newKept = reroll;
+  if (result.advantage === 'disadvantage' && d20Term.dropped.length > 0) {
+    // Disadvantage originally rolled [1, other] -> kept=1, dropped=[other].
+    // After rerolling the 1 into `reroll`, we compare `reroll` vs `other` and keep the lower!
+    const otherDie = d20Term.dropped[0];
+    newKept = Math.min(reroll, otherDie);
+    const nextDropped = Math.max(reroll, otherDie);
+    d20Term.rolls = [...d20Term.rolls, reroll];
+    d20Term.kept = [newKept];
+    d20Term.dropped = [1, nextDropped];
+  } else if (result.advantage === 'advantage' && d20Term.dropped.length > 0) {
+    // Advantage originally rolled [1, 1] -> reroll one 1 -> keep max(reroll, 1) = reroll
+    const otherDie = d20Term.dropped[0];
+    newKept = Math.max(reroll, otherDie);
+    const nextDropped = Math.min(reroll, otherDie);
+    d20Term.rolls = [...d20Term.rolls, reroll];
+    d20Term.kept = [newKept];
+    d20Term.dropped = [1, nextDropped];
+  } else {
+    d20Term.dropped.push(oldKept);
+    d20Term.rolls.push(reroll);
+    d20Term.kept[0] = newKept;
+  }
+
+  result.total += newKept - oldKept;
+  result.isCritFail = newKept === 1;
+  result.isCritSuccess = newKept === 20;
+
+  const extra =
+    result.advantage === 'disadvantage' && newKept !== reroll
+      ? `（劣势取低 → 最终骰面 ${newKept}）`
+      : '';
+  return {
+    rerolled: true,
+    newDie: reroll,
+    note: `🍀【${actorName}】触发半身人【幸运】被动：d20 掷出自然 1 自动重骰 → ${reroll}${extra}！`,
+  };
+}
+
+/**
+ * 5e PHB p.72 Great Weapon Fighting: when rolling damage for a two-handed melee weapon,
+ * any 1 or 2 on a damage die is rerolled once (must use the new roll).
+ */
+export function applyGwfReroll12ToRoll5e(
+  result: RollResult,
+  actorName = '角色'
+): { rerolledCount: number; note?: string } {
+  const details: string[] = [];
+  let delta = 0;
+
+  for (const term of result.terms) {
+    if (term.sign !== 1 || term.sides === 20) continue;
+    for (let i = 0; i < term.kept.length; i++) {
+      const val = term.kept[i];
+      if (val === 1 || val === 2) {
+        const next = Math.floor(Math.random() * term.sides) + 1;
+        term.dropped.push(val);
+        term.rolls.push(next);
+        term.kept[i] = next;
+        delta += next - val;
+        details.push(`d${term.sides}: ${val}→${next}`);
+      }
+    }
+  }
+
+  if (details.length === 0) return { rerolledCount: 0 };
+  result.total += delta;
+  return {
+    rerolledCount: details.length,
+    note: `⚔️【${actorName}】触发【巨武器战斗】风格：双手武器伤骰出 1/2 自动重掷（${details.join('，')}，最终伤害 ${result.total}）！`,
   };
 }

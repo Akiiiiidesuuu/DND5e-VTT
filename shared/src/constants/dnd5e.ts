@@ -7,7 +7,7 @@ import type {
   SkillKey,
   SpellLevel,
 } from '../types/character.js';
-import type { ConditionTag, HealthTier } from '../types/combat.js';
+import type { ConditionTag, CustomBuff, HealthTier } from '../types/combat.js';
 
 export const ABILITY_LIST: Array<{ key: AbilityKey; label: string; short: string }> = [
   { key: 'str', label: '力量', short: 'STR' },
@@ -62,6 +62,101 @@ export const CONDITION_TAGS: ConditionTag[] = [
 ];
 
 export const INCAPACITATING_CONDITIONS: ConditionTag[] = ['昏迷', '麻痹', '眩晕'];
+
+/** DMG p.200 Spell Scroll fixed Save DC & Spell Attack Bonus table by spell level (0..9) */
+export const DMG_SPELL_SCROLL_STATS: Record<number, { saveDc: number; attackBonus: number; rarity: string }> = {
+  0: { saveDc: 13, attackBonus: 5, rarity: '普通' },
+  1: { saveDc: 13, attackBonus: 5, rarity: '普通' },
+  2: { saveDc: 13, attackBonus: 5, rarity: '非普通' },
+  3: { saveDc: 15, attackBonus: 7, rarity: '非普通' },
+  4: { saveDc: 15, attackBonus: 7, rarity: '珍稀' },
+  5: { saveDc: 17, attackBonus: 9, rarity: '珍稀' },
+  6: { saveDc: 17, attackBonus: 9, rarity: '极珍稀' },
+  7: { saveDc: 18, attackBonus: 10, rarity: '极珍稀' },
+  8: { saveDc: 18, attackBonus: 10, rarity: '极珍稀' },
+  9: { saveDc: 19, attackBonus: 11, rarity: '传说' },
+};
+
+/** 5e Ready-to-Use DM Buff / Debuff Presets (can be customized freely before applying) */
+export const DM_BUFF_PRESETS: Array<Omit<CustomBuff, 'id' | 'sourceName'>> = [
+  {
+    name: '祝福术 (Bless)',
+    polarity: 'buff',
+    attackBonusExpr: '+1d4',
+    saveBonusExpr: '+1d4',
+    durationMode: 'rounds',
+    durationRounds: 10,
+    note: '攻击检定与豁免检定自动叠加 +1d4（1 分钟 = 10 轮）',
+  },
+  {
+    name: '信仰之盾 (Shield of Faith)',
+    polarity: 'buff',
+    acBonus: 2,
+    durationMode: 'rounds',
+    durationRounds: 100,
+    note: '护甲等级 AC 临时 +2（10 分钟）',
+  },
+  {
+    name: '护盾术 (Shield)',
+    polarity: 'buff',
+    acBonus: 5,
+    durationMode: 'rounds',
+    durationRounds: 1,
+    note: 'AC 临时 +5，持续至下回合开始',
+  },
+  {
+    name: '加速术 (Haste)',
+    polarity: 'buff',
+    acBonus: 2,
+    saveAdvantage: 'advantage',
+    durationMode: 'rounds',
+    durationRounds: 10,
+    note: 'AC +2、豁免优势、速度翻倍与额外动作（1 分钟 = 10 轮）',
+  },
+  {
+    name: '神导术 (Guidance)',
+    polarity: 'buff',
+    checkBonusExpr: '+1d4',
+    durationMode: 'rounds',
+    durationRounds: 10,
+    note: '属性与技能检定自动叠加 +1d4（1 分钟 = 10 轮）',
+  },
+  {
+    name: '树皮术/石肤术抗性',
+    polarity: 'buff',
+    acBonus: 3,
+    resistances: ['钝击', '穿刺', '挥砍'],
+    durationMode: 'rounds',
+    durationRounds: 10,
+    note: 'AC +3 且获得钝击/穿刺/挥砍物理伤害抗性',
+  },
+  {
+    name: '神圣鼓舞 (攻击优势)',
+    polarity: 'buff',
+    attackAdvantage: 'advantage',
+    durationMode: 'rounds',
+    durationRounds: 3,
+    note: '所有攻击检定自动获得优势',
+  },
+  {
+    name: '灾祸术 (Bane)',
+    polarity: 'debuff',
+    attackBonusExpr: '-1d4',
+    saveBonusExpr: '-1d4',
+    durationMode: 'rounds',
+    durationRounds: 10,
+    note: '攻击检定与豁免检定自动扣除 -1d4（1 分钟 = 10 轮）',
+  },
+  {
+    name: '虚弱诅咒 (攻击劣势)',
+    polarity: 'debuff',
+    attackAdvantage: 'disadvantage',
+    acBonus: -2,
+    durationMode: 'rounds',
+    durationRounds: 5,
+    note: '攻击检定劣势且 AC -2',
+  },
+];
 
 export interface ConditionRuleInfo {
   summary: string;
@@ -194,18 +289,18 @@ export const SRD_ALIGNMENTS: string[] = [
 ];
 
 export const SRD_ATTACK_PRESETS: Array<Omit<CharacterAttack, 'id'>> = [
-  { name: '长剑', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
-  { name: '巨剑', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '2d6', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
-  { name: '巨斧', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d12', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
-  { name: '戟 / 长柄刀 (触及)', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', addAbilityToDamage: true, damageType: '挥砍', rangeFt: 10 },
-  { name: '细剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
-  { name: '短剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
-  { name: '匕首 (灵巧/投掷)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d4', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5, longRangeFt: 60 },
-  { name: '硬头锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
-  { name: '战锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
-  { name: '长弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 150, longRangeFt: 600 },
-  { name: '短弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 80, longRangeFt: 320 },
-  { name: '轻弩', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: true, damageType: '穿刺', rangeFt: 80, longRangeFt: 320 },
+  { name: '长剑', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', versatileDamageExpr: '1d10', weaponProperties: ['versatile'], addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
+  { name: '巨剑', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '2d6', weaponProperties: ['two-handed', 'heavy'], addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
+  { name: '巨斧', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d12', weaponProperties: ['two-handed', 'heavy'], addAbilityToDamage: true, damageType: '挥砍', rangeFt: 5 },
+  { name: '戟 / 长柄刀 (触及)', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', weaponProperties: ['two-handed', 'heavy', 'reach'], addAbilityToDamage: true, damageType: '挥砍', rangeFt: 10 },
+  { name: '细剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', weaponProperties: ['finesse'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
+  { name: '短剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', weaponProperties: ['finesse', 'light'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
+  { name: '匕首 (灵巧/投掷)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d4', weaponProperties: ['finesse', 'light', 'thrown'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5, longRangeFt: 60 },
+  { name: '硬头锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', weaponProperties: [], addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
+  { name: '战锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', versatileDamageExpr: '1d10', weaponProperties: ['versatile'], addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
+  { name: '长弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', weaponProperties: ['two-handed', 'heavy', 'ammunition'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 150, longRangeFt: 600 },
+  { name: '短弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', weaponProperties: ['two-handed', 'ammunition'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 80, longRangeFt: 320 },
+  { name: '轻弩', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', weaponProperties: ['two-handed', 'ammunition', 'loading'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 80, longRangeFt: 320 },
   { name: '火焰箭 (戏法)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', addAbilityToDamage: false, damageType: '火焰', rangeFt: 120 },
   { name: '魔能爆 (戏法)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', addAbilityToDamage: false, damageType: '力场', rangeFt: 120 },
   { name: '冷冻射线 (戏法)', attackType: 'spell', ability: 'spell', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', addAbilityToDamage: false, damageType: '寒冷', rangeFt: 60 },

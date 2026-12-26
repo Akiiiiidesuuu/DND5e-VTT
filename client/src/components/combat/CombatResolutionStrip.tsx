@@ -18,9 +18,12 @@ import {
   computeBlessBaneRollModifier5e,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  evaluateCustomBuffModifiers5e,
+  extractSingleWeaponDie5e,
   findTokenForCombatant,
   formatSigned,
   getChampionCritThreshold5e,
+  getRacialPassives5e,
   getSuperiorityDie,
   isAttackMagicalOrSilvered5e,
   isCombatantDead,
@@ -227,6 +230,8 @@ export const PendingActionStrip: React.FC = () => {
     rollDice,
     pendingHitAttack,
     setPendingHitAttack,
+    pendingShieldAlert,
+    setPendingShieldAlert,
     activeSaveBatch,
     setActiveSaveBatch,
     activeStrikeQueue,
@@ -326,6 +331,12 @@ export const PendingActionStrip: React.FC = () => {
         }
         return;
       }
+      if (activeStrikeQueue.kind === 'magic_missile' && primaryTarget) {
+        socket.emit('combat:magic-missile-target', {
+          targetCombatantId: primaryTarget.id,
+          attackerName: character.name,
+        });
+      }
       await rollDice({
         expression: activeStrikeQueue.damageExpr,
         label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 发 · 必中）`,
@@ -368,10 +379,14 @@ export const PendingActionStrip: React.FC = () => {
     });
 
     const sqBb = computeBlessBaneRollModifier5e(character.conditions);
+    const sqBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
+    const sqLabels = [sqBb.label || '', ...sqBuff.attackLabels].filter(Boolean);
+    const sqAdvMode =
+      condEval.mode !== 'normal' ? condEval.mode : sqBuff.attackAdvantage || 'normal';
     const entry = await rollDice({
-      expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}${sqBb.exprSuffix}`,
-      label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 击）· 命中检定${sqBb.label ? ` (${sqBb.label})` : ''}`,
-      advantage: condEval.mode,
+      expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}${sqBb.exprSuffix}${sqBuff.attackExprSuffix}`,
+      label: `${activeStrikeQueue.label}（第 ${strikeIndex}/${activeStrikeQueue.total} 击）· 命中检定${sqLabels.length ? ` (${sqLabels.join(' / ')})` : ''}`,
+      advantage: sqAdvMode,
       senderOverride: character.name,
       meta: {
         isAttack: true,
@@ -466,9 +481,22 @@ export const PendingActionStrip: React.FC = () => {
     if (pendingHitAttack.outcome === 'miss') return;
 
     const effectiveCrit = Boolean(pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit);
-    const baseExpr = effectiveCrit
+    let baseExpr = effectiveCrit
       ? doubleDamageDiceExpression(pendingHitAttack.damageExpr)
       : pendingHitAttack.damageExpr;
+    // 5e Half-Orc Savage Attacks: melee weapon critical hit adds +1 extra weapon damage die!
+    if (
+      effectiveCrit &&
+      pendingHitAttack.actorKind === 'pc' &&
+      pendingHitAttack.isWeaponAttack &&
+      pendingHitAttack.isMelee &&
+      getRacialPassives5e(character.race).savageAttacks
+    ) {
+      const savageDie = extractSingleWeaponDie5e(pendingHitAttack.damageExpr);
+      if (savageDie) {
+        baseExpr = `${baseExpr}+${savageDie}`;
+      }
+    }
     const riderExpr = pendingHitAttack.riderExtraDice
       ? effectiveCrit
         ? doubleDamageDiceExpression(pendingHitAttack.riderExtraDice)
@@ -498,11 +526,13 @@ export const PendingActionStrip: React.FC = () => {
       consumeInspiration: false,
       meta: {
         isCritDamage: effectiveCrit,
+        attackerCombatantId: pendingHitAttack.actorId,
         targetCombatantId: pendingHitAttack.targetId,
         applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
         damageType: pendingHitAttack.damageType,
         attackIsRanged: Boolean(pendingHitAttack.isWeaponAttack && !pendingHitAttack.isMelee),
         attackIsMelee: Boolean(pendingHitAttack.isMelee),
+        gwfReroll12: Boolean(pendingHitAttack.gwfEligible),
         isMagicalOrSilvered: isAttackMagicalOrSilvered5e(
           pendingHitAttack.attackName,
           pendingHitAttack.damageType
@@ -583,6 +613,14 @@ export const PendingActionStrip: React.FC = () => {
   // Battle Master Precision Attack: turn a near-miss into a Hit!
   const handlePrecisionAttack = async () => {
     if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    if (pendingHitAttack.maneuverUsed) {
+      pushToast(
+        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
+        'warn'
+      );
+      return;
+    }
     updateCharacter((prev) => ({
       ...prev,
       resources: prev.resources.map((r) =>
@@ -609,10 +647,17 @@ export const PendingActionStrip: React.FC = () => {
               ...pendingHitAttack,
               outcome: 'hit',
               rollTotal: newTotal,
+              maneuverUsed: true,
+              maneuverName: '精准攻击',
             });
-            pushToast(`🎯 精准攻击补正 +${added} → 总命中 ${newTotal}，成功逆转命中！`, 'gold');
+            pushToast(`🎯 精准攻击补正 +${added} → 总命中 ${newTotal}，成功逆转命中（本次攻击已消耗战技限额）！`, 'gold');
           } else {
-            setPendingHitAttack({ ...pendingHitAttack, rollTotal: newTotal });
+            setPendingHitAttack({
+              ...pendingHitAttack,
+              rollTotal: newTotal,
+              maneuverUsed: true,
+              maneuverName: '精准攻击',
+            });
             pushToast(`精准攻击补正 +${added} → 总命中 ${newTotal}，仍未穿透目标 AC`, 'warn');
           }
         }
@@ -625,16 +670,33 @@ export const PendingActionStrip: React.FC = () => {
     extraDice?: string;
     spendSlot?: { kind: 'regular' | 'pact'; level: SpellLevel };
     spendSupDie?: boolean;
+    isManeuver?: boolean;
     spendKi?: boolean;
     saveAbility?: AbilityKey;
     saveDc?: number;
     failCondition?: ConditionTag;
+    forcedMoveFt?: number;
   }) => {
     if (!pendingHitAttack) return;
+    if (opts.isManeuver && pendingHitAttack.maneuverUsed) {
+      pushToast(
+        `🚫 5e 规则每次攻击只能使用 1 种战技（本次攻击已使用【${pendingHitAttack.maneuverName || '战技'}】）！`,
+        'warn'
+      );
+      return;
+    }
     if (opts.spendSlot) {
       const sp = opts.spendSlot;
       if (sp.kind === 'regular') {
-        updateCharacter((prev) => ({
+        if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    if (pendingHitAttack.maneuverUsed) {
+      pushToast(
+        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
+        'warn'
+      );
+      return;
+    }
+    updateCharacter((prev) => ({
           ...prev,
           spellSlots: {
             ...prev.spellSlots,
@@ -642,14 +704,30 @@ export const PendingActionStrip: React.FC = () => {
           },
         }));
       } else {
-        updateCharacter((prev) => ({
+        if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    if (pendingHitAttack.maneuverUsed) {
+      pushToast(
+        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
+        'warn'
+      );
+      return;
+    }
+    updateCharacter((prev) => ({
           ...prev,
           pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
         }));
       }
     }
     if (opts.spendSupDie && supRes) {
-      updateCharacter((prev) => ({
+      if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    if (pendingHitAttack.maneuverUsed) {
+      pushToast(
+        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
+        'warn'
+      );
+      return;
+    }
+    updateCharacter((prev) => ({
         ...prev,
         resources: prev.resources.map((r) =>
           r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
@@ -657,7 +735,15 @@ export const PendingActionStrip: React.FC = () => {
       }));
     }
     if (opts.spendKi && kiRes) {
-      updateCharacter((prev) => ({
+      if (!pendingHitAttack || !supRes || supRes.current <= 0) return;
+    if (pendingHitAttack.maneuverUsed) {
+      pushToast(
+        `🚫 按 5e 规则每次攻击只能使用 1 种战技（本次已使用：${pendingHitAttack.maneuverName || '战技'}）`,
+        'warn'
+      );
+      return;
+    }
+    updateCharacter((prev) => ({
         ...prev,
         resources: prev.resources.map((r) =>
           r.id === kiRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
@@ -677,6 +763,9 @@ export const PendingActionStrip: React.FC = () => {
       riderSaveAbility: opts.saveAbility || pendingHitAttack.riderSaveAbility,
       riderSaveDc: opts.saveDc || pendingHitAttack.riderSaveDc,
       riderFailCondition: opts.failCondition || pendingHitAttack.riderFailCondition,
+      forcedMoveFt: opts.forcedMoveFt ?? pendingHitAttack.forcedMoveFt,
+      maneuverUsed: opts.isManeuver ? true : pendingHitAttack.maneuverUsed,
+      maneuverName: opts.isManeuver ? opts.label : pendingHitAttack.maneuverName,
     });
     pushToast(
       `✨ 已挂载【${opts.label}】${opts.extraDice ? `(${opts.extraDice})` : ''}，点击「掷伤害」一并结算！`,
@@ -843,17 +932,26 @@ export const PendingActionStrip: React.FC = () => {
                     已附加：{pendingHitAttack.riderLabel} (+{pendingHitAttack.riderExtraDice})
                   </span>
                 )}
+                {role === 'DM' &&
+                  pendingShieldAlert &&
+                  pendingShieldAlert.targetCombatantId === pendingHitAttack.targetId && (
+                    <span className="animate-pulse rounded border border-sky-400/70 bg-sky-950/80 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                      🛡️ 【{pendingShieldAlert.targetName}】持有护盾术反应
+                      {pendingShieldAlert.willDeflect ? '（可挡下！先扣血也会自动退回）' : ''}
+                    </span>
+                  )}
               </>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {/* Battle Master Precision Attack on MISS! */}
+            {/* Battle Master Precision Attack on MISS (5e PHB p.73: 1 maneuver per attack)! */}
             {pendingHitAttack.outcome === 'miss' &&
               role === 'PL' &&
               pendingHitAttack.actorKind === 'pc' &&
               hasFeature('bm-precision-attack') &&
-              hasSupDie && (
+              hasSupDie &&
+              !pendingHitAttack.maneuverUsed && (
                 <button
                   type="button"
                   onClick={handlePrecisionAttack}
@@ -925,9 +1023,15 @@ export const PendingActionStrip: React.FC = () => {
                       🗡️ 偷袭已就绪 ({sneakDiceCount}d6) ×
                     </button>
                   )}
-                  {hasFeature('bm-trip-attack') &&
-                    hasSupDie &&
-                    !pendingHitAttack.riderLabel?.includes('摔绊') && (
+                  {/* 5e PHB p.73: Strictly 1 Battle Master Maneuver per attack! */}
+                  {pendingHitAttack.maneuverUsed && (
+                    <span className="rounded-lg border border-gold-500/40 bg-obsidian-900 px-2 py-1 text-[10px] font-bold text-gold-300">
+                      ⚔️ 本击已用战技：{pendingHitAttack.maneuverName || '战技'}
+                    </span>
+                  )}
+                  {!pendingHitAttack.maneuverUsed &&
+                    hasFeature('bm-trip-attack') &&
+                    hasSupDie && (
                       <button
                         type="button"
                         onClick={() =>
@@ -935,6 +1039,7 @@ export const PendingActionStrip: React.FC = () => {
                             label: '摔绊攻击',
                             extraDice: `1d${supDie}`,
                             spendSupDie: true,
+                            isManeuver: true,
                             saveAbility: 'str',
                             saveDc: maneuverDc,
                             failCondition: '倒地',
@@ -945,9 +1050,9 @@ export const PendingActionStrip: React.FC = () => {
                         ⚔️ +摔绊 (+1d{supDie}/倒地)
                       </button>
                     )}
-                  {hasFeature('bm-disarming-attack') &&
-                    hasSupDie &&
-                    !pendingHitAttack.riderLabel?.includes('缴械') && (
+                  {!pendingHitAttack.maneuverUsed &&
+                    hasFeature('bm-disarming-attack') &&
+                    hasSupDie && (
                       <button
                         type="button"
                         onClick={() =>
@@ -955,6 +1060,7 @@ export const PendingActionStrip: React.FC = () => {
                             label: '缴械攻击',
                             extraDice: `1d${supDie}`,
                             spendSupDie: true,
+                            isManeuver: true,
                             saveAbility: 'str',
                             saveDc: maneuverDc,
                           })
@@ -964,9 +1070,9 @@ export const PendingActionStrip: React.FC = () => {
                         ⚔️ +缴械 (+1d{supDie})
                       </button>
                     )}
-                  {hasFeature('bm-menacing-attack') &&
-                    hasSupDie &&
-                    !pendingHitAttack.riderLabel?.includes('威慑') && (
+                  {!pendingHitAttack.maneuverUsed &&
+                    hasFeature('bm-menacing-attack') &&
+                    hasSupDie && (
                       <button
                         type="button"
                         onClick={() =>
@@ -974,6 +1080,7 @@ export const PendingActionStrip: React.FC = () => {
                             label: '威慑攻击',
                             extraDice: `1d${supDie}`,
                             spendSupDie: true,
+                            isManeuver: true,
                             saveAbility: 'wis',
                             saveDc: maneuverDc,
                             failCondition: '恐慌',
@@ -984,9 +1091,9 @@ export const PendingActionStrip: React.FC = () => {
                         ⚔️ +威慑 (+1d{supDie}/恐慌)
                       </button>
                     )}
-                  {hasFeature('bm-pushing-attack') &&
-                    hasSupDie &&
-                    !pendingHitAttack.riderLabel?.includes('推击') && (
+                  {!pendingHitAttack.maneuverUsed &&
+                    hasFeature('bm-pushing-attack') &&
+                    hasSupDie && (
                       <button
                         type="button"
                         onClick={() =>
@@ -994,8 +1101,10 @@ export const PendingActionStrip: React.FC = () => {
                             label: '推击攻击',
                             extraDice: `1d${supDie}`,
                             spendSupDie: true,
+                            isManeuver: true,
                             saveAbility: 'str',
                             saveDc: maneuverDc,
+                            forcedMoveFt: 15,
                           })
                         }
                         className="rounded-lg border border-gold-400/60 bg-gold-500/15 px-2 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/30"
@@ -1068,7 +1177,10 @@ export const PendingActionStrip: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setPendingHitAttack(null)}
+              onClick={() => {
+                setPendingShieldAlert(null);
+                setPendingHitAttack(null);
+              }}
               title="关闭本次攻击结算条"
               className="rounded p-1 text-slate-400 hover:bg-obsidian-800 hover:text-white"
             >

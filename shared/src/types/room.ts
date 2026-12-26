@@ -1,6 +1,6 @@
 import type { BattleMapState } from './map.js';
 import type { CharacterSheet, DeathSavesState } from './character.js';
-import type { CombatState } from './combat.js';
+import type { CombatState, CustomBuff } from './combat.js';
 import type { LogEntry } from './dice.js';
 import type { ModulePackage } from './module.js';
 
@@ -17,6 +17,10 @@ export interface RoomHouseRules {
   allowAllPlDiy: boolean;
   /** Individual clientIds authorized by DM to freely DIY-edit core stats */
   plDiyAllowedClientIds: string[];
+  /** False = strict 5e DMG p.200 (spell must be on class spell list); True = any class can read spell scrolls */
+  anyClassCanUseScrolls?: boolean;
+  /** False = strict 5e PHB (Medicine DC 10 / Kit stabilizes at 0 HP); True = BG3-style Help Up (1 Action wakes 0 HP ally at 1 HP) */
+  bg3HelpUpEnabled?: boolean;
 }
 
 export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
@@ -25,6 +29,8 @@ export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
   deathSaveThreeSuccessHeal: false,
   allowAllPlDiy: false,
   plDiyAllowedClientIds: [],
+  anyClassCanUseScrolls: false,
+  bg3HelpUpEnabled: false,
 };
 
 export interface CharacterSummary {
@@ -55,6 +61,7 @@ export interface CharacterSummary {
   wildShapeName?: string;
   wildShapeHp?: number;
   wildShapeMaxHp?: number;
+  customBuffs?: CustomBuff[];
 }
 
 export interface RoomMember {

@@ -1,6 +1,5 @@
-import type { ActionCostType } from './monster.js';
-
-import type { MonsterAction } from './monster.js';
+import type { ActionCostType, MonsterAction } from './monster.js';
+import type { CustomBuff } from './combat.js';
 
 export type AbilityKey = 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
 export type ProficiencyLevel = 0 | 1 | 2; // 0: 未熟练, 1: 熟练(+PB), 2: 专精(+2*PB)
@@ -134,6 +133,17 @@ export interface CharacterFeatureAction {
   summary: string;
 }
 
+export type WeaponProperty =
+  | 'finesse'
+  | 'two-handed'
+  | 'versatile'
+  | 'light'
+  | 'heavy'
+  | 'reach'
+  | 'thrown'
+  | 'ammunition'
+  | 'loading';
+
 export interface CharacterAttack {
   id: string;
   name: string;
@@ -149,6 +159,18 @@ export interface CharacterAttack {
   rangeFt?: number;
   /** Long range in feet for ranged weapons (causes Disadvantage beyond normal range) */
   longRangeFt?: number;
+  /** 5e PHB p.146 weapon properties (finesse, two-handed, versatile, light, heavy, reach, thrown, etc.) */
+  weaponProperties?: WeaponProperty[];
+  /** Two-handed damage die for Versatile weapons (e.g. Longsword '1d10', Quarterstaff '1d8') */
+  versatileDamageExpr?: string;
+  /** Active grip mode for Versatile weapons ('one-handed' | 'two-handed') */
+  gripMode?: 'one-handed' | 'two-handed';
+  /** Manual STR/DEX override for Finesse weapons (auto-picks higher modifier if unset) */
+  finesseAbilityOverride?: 'str' | 'dex';
+  /** True when generated as an off-hand Two-Weapon Fighting bonus attack */
+  isOffhand?: boolean;
+  /** Linked InventoryItem.id when derived from an equipped weapon */
+  sourceItemId?: string;
 }
 
 export type EquipmentSlot =
@@ -164,8 +186,20 @@ export type EquipmentSlot =
 
 export type ItemKind = 'weapon' | 'armor' | 'shield' | 'wondrous' | 'consumable' | 'gear';
 
+export interface SpellScrollData {
+  spellId: string;
+  spellName: string;
+  level: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+  /** Fixed DMG p.200 Spell Save DC */
+  saveDc: number;
+  /** Fixed DMG p.200 Spell Attack Bonus */
+  attackBonus: number;
+  /** SRD class IDs whose spell list contains this spell */
+  classes: string[];
+}
+
 export interface ConsumableItemEffect {
-  effectType: 'heal' | 'cure_poison' | 'damage_throw' | 'stabilize' | 'temp_hp' | 'save_condition';
+  effectType: 'heal' | 'cure_poison' | 'damage_throw' | 'stabilize' | 'temp_hp' | 'save_condition' | 'spell_scroll';
   diceExpr?: string;
   damageType?: string;
   rangeFt?: number;
@@ -198,6 +232,8 @@ export interface InventoryItem {
   resistances?: string[];
   linkedAttack?: Omit<CharacterAttack, 'id'>;
   consumableEffect?: ConsumableItemEffect;
+  /** Present for 5e Spell Scrolls (DMG p.200) */
+  spellScroll?: SpellScrollData;
 }
 
 export interface DeathSavesState {
@@ -281,6 +317,8 @@ export interface CharacterSheet {
   createdLocked?: boolean;
   /** Active Druid Wild Shape beast form (temporary beast HP pool, beast AC/speed/attacks; overflow damage hits real HP) */
   wildShapeForm?: WildShapeFormState | null;
+  /** Active custom buffs/debuffs synced from DM/server */
+  customBuffs?: CustomBuff[];
   proficienciesText: string;
   equipment: string;
   featuresAndNotes: string;

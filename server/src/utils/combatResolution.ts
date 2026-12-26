@@ -9,9 +9,11 @@ import {
   computeConcentrationDc,
   computeCoverBonus5e,
   computeHealthTier,
+  evaluateCustomBuffModifiers5e,
   findTokenForCombatant,
   getExhaustionEffects5e,
   getRacialPassives5e,
+  getRacialResistances5e,
   HEALTH_TIER_META,
   INCAPACITATING_CONDITIONS,
   isAttackMagicalOrSilvered5e,
@@ -25,6 +27,7 @@ import {
   type ReactionSpellKind,
   type ReactionSpellWindow,
   type ServerRoomState,
+  type WildShapeFormState,
 } from '@dnd-vtt/shared';
 import {
   allChannel,
@@ -46,6 +49,7 @@ export interface UndoSnapshot {
   prevMaxHp: number;
   prevTempHp: number;
   prevConditions: ConditionTag[];
+  prevWildShapeForm?: WildShapeFormState | null;
   createdAt: number;
 }
 
@@ -83,6 +87,30 @@ export interface SaveBatchState {
 
 const undoStore = new Map<string, UndoSnapshot>();
 const saveBatchStore = new Map<string, SaveBatchState>();
+const recentHitDamageUndo = new Map<
+  string,
+  { undoToken: string; damage: number; createdAt: number }
+>();
+
+export function rollbackRecentDamageForShield(
+  io: Server,
+  room: ServerRoomState,
+  combatantId: string
+): { rolledBack: boolean; refundedDamage: number } {
+  const key = `${room.roomCode}:${combatantId}`;
+  const rec = recentHitDamageUndo.get(key);
+  if (!rec) return { rolledBack: false, refundedDamage: 0 };
+  recentHitDamageUndo.delete(key);
+  // Only auto-rollback damage applied within the last 20 seconds (same attack!)
+  if (Date.now() - rec.createdAt > 20000) {
+    return { rolledBack: false, refundedDamage: 0 };
+  }
+  const res = undoCombatEffect(io, room, rec.undoToken, {
+    silentLog: true,
+    reason: '护盾术弹开攻击，自动退回刚才的伤害',
+  });
+  return { rolledBack: res.ok, refundedDamage: res.ok ? rec.damage : 0 };
+}
 
 function pruneStores(): void {
   if (undoStore.size > 100) {
@@ -97,7 +125,8 @@ function pruneStores(): void {
 
 export function getEffectiveAc(c: Combatant): number {
   const baseAc = c.wildShapeForm ? c.wildShapeForm.ac : (c.ac ?? 10);
-  return baseAc + (c.tempAcBonus ?? 0) + computeCoverBonus5e(c.cover);
+  const buffAc = evaluateCustomBuffModifiers5e(c.customBuffs).acBonus;
+  return baseAc + (c.tempAcBonus ?? 0) + buffAc + computeCoverBonus5e(c.cover);
 }
 
 /** Checks creature conditionImmunities before automatically applying a condition. */
@@ -298,6 +327,9 @@ export function applyHpDeltaToCombatant(
     reduceMaxHp?: boolean;
     isMagicalOrSilvered?: boolean;
     attackIsRanged?: boolean;
+    attackerCombatantId?: string;
+    attackerName?: string;
+    isRevive?: boolean;
   }
 ): { appliedDelta: number; undoToken?: string } {
   if (delta === 0) return { appliedDelta: 0 };
@@ -306,6 +338,7 @@ export function applyHpDeltaToCombatant(
   const maxHp = target.maxHp ?? oldHp;
   const oldTemp = target.tempHp ?? 0;
   const prevConditions = [...target.conditions];
+  const prevWildShapeForm = target.wildShapeForm ? { ...target.wildShapeForm } : null;
 
   let effectiveDelta = delta;
   let modTag: 'resistant' | 'immune' | 'vulnerable' | 'absorb' | undefined;
@@ -314,7 +347,20 @@ export function applyHpDeltaToCombatant(
   if (delta < 0 && !opts?.ignoreModifiers) {
     const isMagOrSilv =
       opts?.isMagicalOrSilvered ?? isAttackMagicalOrSilvered5e(reasonLabel, opts?.damageType);
-    const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, target, {
+    // V23: Automatically merge PC racial resistances (Dwarf Poison, Tiefling Fire)
+    const ownerMember =
+      target.type === 'pc' && target.ownerClientId ? room.members[target.ownerClientId] : undefined;
+    const racialRes = ownerMember
+      ? getRacialResistances5e(ownerMember.characterSheet?.race || ownerMember.characterSummary?.race)
+      : [];
+    const effectiveTarget =
+      racialRes.length > 0
+        ? {
+            ...target,
+            resistances: Array.from(new Set([...(target.resistances || []), ...racialRes])),
+          }
+        : target;
+    const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, effectiveTarget, {
       isMagicalOrSilvered: isMagOrSilv,
     });
     if (mod.absorbedHeal && mod.absorbedHeal > 0) {
@@ -359,19 +405,42 @@ export function applyHpDeltaToCombatant(
 
       if (ws.hp > 0) {
         // Beast form absorbed all damage! Druid's real HP is untouched (Concentration check STILL applies if concentrating!).
+        const wsLogId = `ws-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const wsUndoToken = `undo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        undoStore.set(wsUndoToken, {
+          token: wsUndoToken,
+          roomCode: room.roomCode,
+          logId: wsLogId,
+          combatantId: target.id,
+          combatantName: target.name,
+          prevHp: oldHp,
+          prevMaxHp: maxHp,
+          prevTempHp: oldTemp,
+          prevConditions,
+          prevWildShapeForm,
+          createdAt: Date.now(),
+        });
+        recentHitDamageUndo.set(`${room.roomCode}:${target.id}`, {
+          undoToken: wsUndoToken,
+          damage: dmgAmt,
+          createdAt: Date.now(),
+        });
+        pruneStores();
+
         broadcastCombat(io, room);
         syncMemberFromCombatant(io, room, target);
         if (ownerMember?.socketId) {
           io.to(ownerMember.socketId).emit('character:wild-shape-updated', { form: ws });
         }
         appendLog(io, room, {
-          id: `ws-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          id: wsLogId,
           timestamp: Date.now(),
           kind: 'system',
           visibility: 'public',
           senderName: '荒野形态承伤',
           senderRole: 'DM',
           content: `🐾【${target.name}（${ws.name}形态）】承受 ${dmgAmt} 点${opts?.damageType || ''}伤害：野兽 HP ${wsBefore} → ${ws.hp}/${ws.maxHp}（本体 HP 未受损）！`,
+          meta: { undoToken: wsUndoToken, targetCombatantId: target.id, targetName: target.name },
         });
         if (wasConcentrating) {
           const dc = computeConcentrationDc(dmgAmt);
@@ -397,12 +466,17 @@ export function applyHpDeltaToCombatant(
             meta: { concentrationDc: dc, targetClientId: target.ownerClientId },
           });
         }
-        return { appliedDelta: -dmgAmt };
+        return { appliedDelta: -dmgAmt, undoToken: wsUndoToken };
       }
 
-      // Beast HP reached 0 -> Revert to Druid form & carry over overflow damage to real HP!
+      // Beast HP reached 0 -> Revert to Druid form, restore base speed & 1x1 token, & carry over overflow damage ONLY to real HP!
       const revertedBeastName = ws.name;
       target.wildShapeForm = null;
+      const baseSpeed = ownerMember?.characterSummary?.speed || 30;
+      if (target.turnEconomy) {
+        target.turnEconomy.maxMovement = baseSpeed;
+        target.turnEconomy.movementRemaining = Math.min(target.turnEconomy.movementRemaining, baseSpeed);
+      }
       const pcTok = findTokenForCombatant(target, room.battleMap.tokens);
       if (pcTok && pcTok.sizeInCells !== 1) {
         pcTok.sizeInCells = 1;
@@ -411,8 +485,9 @@ export function applyHpDeltaToCombatant(
       if (ownerMember?.socketId) {
         io.to(ownerMember.socketId).emit('character:wild-shape-updated', { form: null });
       }
+      const revLogId = `ws-rev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       appendLog(io, room, {
-        id: `ws-rev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        id: revLogId,
         timestamp: Date.now(),
         kind: 'system',
         visibility: 'public',
@@ -420,13 +495,45 @@ export function applyHpDeltaToCombatant(
         senderRole: 'DM',
         content:
           overflow > 0
-            ? `💥【${target.name}】的【${revertedBeastName}】形态生命值归 0 强制解除变身！溢出 ${overflow} 点伤害转移至德鲁伊本体！`
-            : `🐾【${target.name}】的【${revertedBeastName}】形态生命值归 0，自动还原为本体形态（无溢出伤害）！`,
+            ? `💥【${target.name}】的【${revertedBeastName}】形态生命值归 0 强制恢复人形！溢出 ${overflow} 点伤害转移至德鲁伊本体！`
+            : `🐾【${target.name}】的【${revertedBeastName}】形态生命值归 0，自动恢复人形（无溢出伤害，本体保留 ${oldHp}/${maxHp} HP）！`,
       });
       if (overflow <= 0) {
+        const revUndoToken = `undo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        undoStore.set(revUndoToken, {
+          token: revUndoToken,
+          roomCode: room.roomCode,
+          logId: revLogId,
+          combatantId: target.id,
+          combatantName: target.name,
+          prevHp: oldHp,
+          prevMaxHp: maxHp,
+          prevTempHp: oldTemp,
+          prevConditions,
+          prevWildShapeForm,
+          createdAt: Date.now(),
+        });
+        recentHitDamageUndo.set(`${room.roomCode}:${target.id}`, {
+          undoToken: revUndoToken,
+          damage: dmgAmt,
+          createdAt: Date.now(),
+        });
+        pruneStores();
         broadcastCombat(io, room);
         syncMemberFromCombatant(io, room, target);
-        return { appliedDelta: -dmgAmt };
+        if (wasConcentrating) {
+          const dc = computeConcentrationDc(dmgAmt);
+          if (ownerMember?.socketId) {
+            io.to(ownerMember.socketId).emit('concentration:prompt', {
+              targetClientId: target.ownerClientId,
+              combatantId: target.id,
+              characterName: target.name,
+              damage: dmgAmt,
+              dc,
+            });
+          }
+        }
+        return { appliedDelta: -dmgAmt, undoToken: revUndoToken };
       }
       dmgAmt = overflow;
       effectiveDelta = -overflow;
@@ -512,6 +619,24 @@ export function applyHpDeltaToCombatant(
       if (condSet.delete('专注')) hpBrokeConcentration = true;
     }
   } else if (effectiveDelta > 0) {
+    // 5e PHB p.197: A PC with 3 Death Save failures is DEAD; ordinary healing/potions cannot heal a corpse (requires Revivify)!
+    if (
+      target.type === 'pc' &&
+      oldHp === 0 &&
+      (target.deathSaves?.failures ?? 0) >= 3 &&
+      !opts?.isRevive
+    ) {
+      appendLog(io, room, {
+        id: `dead-noheal-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '5e 死亡规则',
+        senderRole: 'DM',
+        content: `☠️【${target.name}】已累计 3 次死亡豁免失败（阵亡），常规治疗【${reasonLabel}】无法生效，须使用 3 环【回生术 (Revivify)】或更高级复活法术！`,
+      });
+      return { appliedDelta: 0 };
+    }
     nextHp = Math.min(maxHp, oldHp + effectiveDelta);
     if (oldHp === 0 && nextHp > 0) {
       condSet.delete('昏迷');
@@ -592,8 +717,16 @@ export function applyHpDeltaToCombatant(
     prevMaxHp: maxHp,
     prevTempHp: oldTemp,
     prevConditions,
+    prevWildShapeForm,
     createdAt: Date.now(),
   });
+  if (effectiveDelta < 0) {
+    recentHitDamageUndo.set(`${room.roomCode}:${target.id}`, {
+      undoToken,
+      damage: Math.abs(effectiveDelta),
+      createdAt: Date.now(),
+    });
+  }
   pruneStores();
 
   const tierLabel = HEALTH_TIER_META[target.healthTier]?.label || '健康';
@@ -703,19 +836,30 @@ export function applyHpDeltaToCombatant(
         if (opts?.attackIsRanged || /箭|弓|弩|远程|投掷/.test(reasonLabel)) {
           eligible.push('deflect_missiles');
         }
+        const explicitAttacker = opts?.attackerCombatantId
+          ? room.combat.combatants.find((c) => c.id === opts.attackerCombatantId)
+          : opts?.attackerName
+            ? room.combat.combatants.find(
+                (c) => c.id !== target.id && c.name === opts.attackerName
+              )
+            : undefined;
         const activeAttacker =
           room.combat.activeTurnIndex >= 0
             ? room.combat.combatants[room.combat.activeTurnIndex]
             : undefined;
+        const resolvedAttacker =
+          explicitAttacker && explicitAttacker.id !== target.id
+            ? explicitAttacker
+            : activeAttacker && activeAttacker.id !== target.id
+              ? activeAttacker
+              : undefined;
         const rxWin: ReactionSpellWindow = {
           id: `rx-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           triggerKind: isElemental ? 'elemental_damage' : 'damage_taken',
           targetClientId: target.ownerClientId,
           targetCombatantId: target.id,
-          attackerCombatantId:
-            activeAttacker && activeAttacker.id !== target.id ? activeAttacker.id : undefined,
-          attackerName:
-            activeAttacker && activeAttacker.id !== target.id ? activeAttacker.name : '敌方攻击者',
+          attackerCombatantId: resolvedAttacker?.id,
+          attackerName: resolvedAttacker?.name || opts?.attackerName || '敌方攻击者',
           attackIsRanged: Boolean(opts?.attackIsRanged || /箭|弓|弩|远程|投掷/.test(reasonLabel)),
           damageAmount: dmgDisplay,
           damageType: opts?.damageType,
@@ -873,7 +1017,8 @@ export function applyHpDeltaToCombatant(
 export function undoCombatEffect(
   io: Server,
   room: ServerRoomState,
-  undoToken: string
+  undoToken: string,
+  opts?: { silentLog?: boolean; reason?: string }
 ): { ok: boolean; error?: string } {
   const snap = undoStore.get(undoToken);
   if (!snap || snap.roomCode !== room.roomCode) {
@@ -889,6 +1034,9 @@ export function undoCombatEffect(
   target.maxHp = snap.prevMaxHp;
   target.tempHp = snap.prevTempHp;
   target.conditions = [...snap.prevConditions];
+  if (snap.prevWildShapeForm !== undefined) {
+    target.wildShapeForm = snap.prevWildShapeForm ? { ...snap.prevWildShapeForm } : null;
+  }
   target.healthTier = computeHealthTier(target.hp, target.maxHp);
   undoStore.delete(undoToken);
 
@@ -900,38 +1048,37 @@ export function undoCombatEffect(
   broadcastCombat(io, room);
 
   if (target.type === 'pc' && target.ownerClientId) {
+    syncMemberFromCombatant(io, room, target);
     const member = room.members[target.ownerClientId];
-    if (member) {
-      if (member.characterSummary) {
-        member.characterSummary.hp = target.hp;
-        member.characterSummary.maxHp = target.maxHp;
-        member.characterSummary.tempHp = target.tempHp;
-        member.characterSummary.conditions = target.conditions;
-        member.characterSummary.concentrating = target.conditions.includes('专注');
-      }
-      if (member.socketId) {
-        io.to(member.socketId).emit('character:hp-synced', {
-          hp: target.hp,
-          maxHp: target.maxHp,
-          tempHp: target.tempHp,
-          conditions: target.conditions,
-          delta: 0,
-          reason: 'DM 撤销了上一条战斗结算',
+    if (member?.socketId) {
+      if (snap.prevWildShapeForm !== undefined) {
+        io.to(member.socketId).emit('character:wild-shape-updated', {
+          form: target.wildShapeForm ?? null,
         });
       }
+      io.to(member.socketId).emit('character:hp-synced', {
+        hp: target.hp,
+        maxHp: target.maxHp,
+        tempHp: target.tempHp,
+        conditions: target.conditions,
+        delta: 0,
+        reason: opts?.reason || 'DM 撤销了上一条战斗结算',
+      });
     }
   }
 
   io.to(allChannel(room.roomCode)).emit('log:undone', { logId: snap.logId });
-  appendLog(io, room, {
-    id: `undo-log-${Date.now()}`,
-    timestamp: Date.now(),
-    kind: 'system',
-    visibility: target.isHidden ? 'dm' : 'public',
-    senderName: 'DM 撤销结算',
-    senderRole: 'DM',
-    content: `↩️ DM 已撤销对【${target.name}】的结算，生命值与状态已回滚！`,
-  });
+  if (!opts?.silentLog) {
+    appendLog(io, room, {
+      id: `undo-log-${Date.now()}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: target.isHidden ? 'dm' : 'public',
+      senderName: 'DM 撤销结算',
+      senderRole: 'DM',
+      content: `↩️ DM 已撤销对【${target.name}】的结算，生命值与状态已回滚！`,
+    });
+  }
 
   return { ok: true };
 }
@@ -1540,12 +1687,22 @@ export function resolveTargetSavingThrow(
     });
   } else {
     const coverDex = opts.saveAbility === 'dex' ? computeCoverBonus5e(target.cover) : 0;
+    const bb = computeBlessBaneRollModifier5e(target.conditions);
+    const buffMod = evaluateCustomBuffModifiers5e(target.customBuffs);
     const saveBonus =
       (sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility])) +
       coverDex;
-    const expr = `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}`;
-    const saveRoll = rollDiceExpression(expr, saveCheck.adv);
+    const expr = `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}${bb.exprSuffix}${buffMod.saveExprSuffix}`;
+    const effectiveAdv: AdvantageMode =
+      saveCheck.adv !== 'normal' ? saveCheck.adv : (buffMod.saveAdvantage || 'normal');
+    const saveRoll = rollDiceExpression(expr, effectiveAdv);
     success = saveRoll.total >= opts.saveDc;
+
+    const noteParts = [
+      coverDex > 0 ? `掩体+${coverDex}` : '',
+      bb.label || '',
+      ...buffMod.saveLabels,
+    ].filter(Boolean);
 
     appendLog(io, room, {
       id: `monsave-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1554,7 +1711,7 @@ export function resolveTargetSavingThrow(
       visibility: target.isHidden ? 'dm' : 'public',
       senderName: target.name,
       senderRole: 'DM',
-      title: `${abLabel}豁免（对抗${opts.effectName}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}）`,
+      title: `${abLabel}豁免（对抗${opts.effectName}${noteParts.length ? ` · ${noteParts.join(' / ')}` : ''}）`,
       roll: saveRoll,
       meta: {
         dcTarget: opts.saveDc,

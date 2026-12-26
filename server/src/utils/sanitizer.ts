@@ -56,6 +56,7 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       readiedAction: combatant.readiedAction,
       cover: combatant.cover,
       exhaustion: combatant.exhaustion,
+      customBuffs: combatant.customBuffs,
       isHidden: false,
     };
   }

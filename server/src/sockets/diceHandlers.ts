@@ -1,7 +1,8 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  applyGwfReroll12ToRoll5e,
+  applyHalflingLuckyToRoll5e,
   buildAttackFlavorNarrative,
-  getRacialPassives5e,
   INCAPACITATING_CONDITIONS,
   isAttackMagicalOrSilvered5e,
   parseSlashRollCommand,
@@ -16,6 +17,7 @@ import {
   appendLog,
   broadcastCombat,
   clearConcentrationLinks,
+  dmChannel,
   getAuthorizedRoom,
   requireDm,
   syncMemberFromCombatant,
@@ -61,22 +63,30 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
 
         const meta = payload.meta ? { ...payload.meta } : undefined;
         let halflingLuckyNote: string | null = null;
+        let gwfNote: string | null = null;
 
-        // 5e Racial Passive: Halfling Lucky — automatically reroll Natural 1 on ANY d20 roll!
+        // 5e Racial Passive: Halfling Lucky — automatically reroll Natural 1 on ANY d20 roll (Normal, Advantage & Disadvantage)!
         if (session.role === 'PL') {
-          const memberSummary = room.members[session.clientId]?.characterSummary;
-          if (getRacialPassives5e(memberSummary?.race).luckyReroll1) {
-            const d20Term = result.terms.find((t) => t.sides === 20 && t.kept.length === 1);
-            if (d20Term && d20Term.kept[0] === 1) {
-              const reroll = Math.floor(Math.random() * 20) + 1;
-              d20Term.dropped.push(1);
-              d20Term.rolls.push(reroll);
-              d20Term.kept[0] = reroll;
-              result.total += reroll - 1;
-              result.isCritFail = reroll === 1;
-              result.isCritSuccess = reroll === 20;
-              halflingLuckyNote = `🍀【${payload.senderOverride || session.nickname}】触发半身人【幸运】被动：d20 掷出自然 1 自动重骰 → ${reroll}！`;
-            }
+          const member = room.members[session.clientId];
+          const race = member?.characterSheet?.race || member?.characterSummary?.race;
+          const lucky = applyHalflingLuckyToRoll5e(
+            result,
+            race,
+            payload.senderOverride || member?.characterSummary?.name || session.nickname
+          );
+          if (lucky.rerolled && lucky.note) {
+            halflingLuckyNote = lucky.note;
+          }
+        }
+
+        // 5e Fighting Style: Great Weapon Fighting — reroll 1 or 2 once on two-handed melee weapon damage dice!
+        if (meta?.gwfReroll12) {
+          const gwf = applyGwfReroll12ToRoll5e(
+            result,
+            payload.senderOverride || session.nickname
+          );
+          if (gwf.rerolledCount > 0 && gwf.note) {
+            gwfNote = gwf.note;
           }
         }
 
@@ -196,6 +206,18 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           });
         }
 
+        if (gwfNote) {
+          appendLog(io, room, {
+            id: `gwf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: isSecret ? 'dm' : 'public',
+            senderName: '战斗风格',
+            senderRole: session.role,
+            content: gwfNote,
+          });
+        }
+
         // 5e Reaction Spell Window: Enemy attack HIT a living PC -> offer Shield (+5 AC) to deflect!
         if (
           !isSecret &&
@@ -206,27 +228,95 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           targetCombatant.ownerClientId &&
           (targetCombatant.hp ?? 0) > 0 &&
           !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
-          (targetCombatant.turnEconomy?.reactions ?? 1) > 0 &&
-          !result.isCritSuccess
+          (targetCombatant.turnEconomy?.reactions ?? 1) > 0
         ) {
           const pcMember = room.members[targetCombatant.ownerClientId];
           if (pcMember?.socketId) {
             const attackerCmb = room.combat.combatants.find(
               (c) => c.name === entry.senderName
             );
+            const targetAcBefore = getEffectiveAc(targetCombatant);
             const rWin: ReactionSpellWindow = {
               id: `rx-hit-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               triggerKind: 'attack_hit',
+              targetRole: 'PL',
               targetClientId: targetCombatant.ownerClientId,
               targetCombatantId: targetCombatant.id,
+              targetName: targetCombatant.name,
               attackerCombatantId: attackerCmb?.id,
               attackerName: entry.senderName,
               attackRollTotal: result.total,
-              targetAcBefore: getEffectiveAc(targetCombatant),
+              targetAcBefore,
+              isCritHit: Boolean(result.isCritSuccess),
               eligibleSpells: ['shield'],
               createdAt: Date.now(),
             };
             io.to(pcMember.socketId).emit('combat:reaction-window', { window: rWin });
+
+            // V21: Notify DM when target PC has Shield known (or a Shield scroll) so DM knows they may react!
+            const sheet = pcMember.characterSheet;
+            const hasShieldKnown =
+              sheet?.knownSpells?.some((s) => s.id === 'sp-shield' || s.name.includes('护盾术')) ||
+              sheet?.inventory?.some(
+                (i) => i.quantity > 0 && (i.spellScroll?.spellId === 'sp-shield' || i.spellScroll?.spellName?.includes('护盾术'))
+              );
+            const hasAnySlot =
+              Boolean(sheet?.pactSlots && sheet.pactSlots.max > sheet.pactSlots.used) ||
+              Object.values(sheet?.spellSlots || {}).some((sl) => sl && sl.max > sl.used) ||
+              Boolean(
+                sheet?.inventory?.some(
+                  (i) => i.quantity > 0 && (i.spellScroll?.spellId === 'sp-shield' || i.spellScroll?.spellName?.includes('护盾术'))
+                )
+              );
+            if (hasShieldKnown && hasAnySlot && !result.isCritSuccess) {
+              io.to(dmChannel(room.roomCode)).emit('combat:target-may-shield', {
+                targetCombatantId: targetCombatant.id,
+                targetName: targetCombatant.name,
+                attackRollTotal: result.total,
+                targetAcBefore,
+                willDeflect: result.total < targetAcBefore + 5,
+                createdAt: Date.now(),
+              });
+            }
+          }
+        }
+
+        // V21: Monster/NPC Reaction Shield (e.g. Mage / Lich) when hit by a PL attack!
+        if (
+          !isSecret &&
+          meta?.isAttack &&
+          meta.attackHit &&
+          !result.isCritSuccess &&
+          targetCombatant &&
+          (targetCombatant.type === 'monster' || targetCombatant.type === 'npc') &&
+          (targetCombatant.hp ?? 0) > 0 &&
+          !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
+          (targetCombatant.turnEconomy?.reactions ?? 1) > 0
+        ) {
+          const monHasShield = Boolean(
+            targetCombatant.statBlock?.actions?.some(
+              (a) => a.actionCost === 'reaction' && /护盾术|shield/i.test(a.name)
+            )
+          );
+          const monSlots = targetCombatant.monsterSpellSlots || {};
+          const monHasSlot = Object.values(monSlots).some((sl) => sl && sl.max > sl.used);
+          if (monHasShield && (Object.keys(monSlots).length === 0 || monHasSlot)) {
+            const attackerCmb = room.combat.combatants.find((c) => c.name === entry.senderName);
+            const targetAcBefore = getEffectiveAc(targetCombatant);
+            const dmWin: ReactionSpellWindow = {
+              id: `rx-mon-shield-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              triggerKind: 'attack_hit',
+              targetRole: 'DM',
+              targetCombatantId: targetCombatant.id,
+              targetName: targetCombatant.name,
+              attackerCombatantId: attackerCmb?.id,
+              attackerName: entry.senderName,
+              attackRollTotal: result.total,
+              targetAcBefore,
+              eligibleSpells: ['shield'],
+              createdAt: Date.now(),
+            };
+            io.to(dmChannel(room.roomCode)).emit('combat:reaction-window', { window: dmWin });
           }
         }
 
@@ -294,17 +384,31 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           if (meta.saveBatchId && meta.applyEffect === 'damage' && result.total > 0) {
             applyDamageToSaveBatch(io, room, meta.saveBatchId, result.total, meta.damageType);
           } else if (meta.targetCombatantIds && meta.targetCombatantIds.length > 0 && meta.applyEffect === 'damage' && result.total > 0) {
+            const dmgAttacker =
+              (meta.attackerCombatantId
+                ? room.combat.combatants.find((c) => c.id === meta.attackerCombatantId)
+                : undefined) ||
+              room.combat.combatants.find((c) => c.name === entry.senderName);
             for (const tid of meta.targetCombatantIds) {
               const t = room.combat.combatants.find((c) => c.id === tid);
               if (t) {
                 applyHpDeltaToCombatant(io, room, t, -result.total, `${meta.damageType || ''}伤害`, {
                   damageType: meta.damageType,
                   isCrit: meta.isCritDamage,
+                  attackerCombatantId: dmgAttacker?.id,
+                  attackerName: dmgAttacker?.name || entry.senderName,
                 });
               }
             }
           } else if (targetCombatant) {
             if (meta.applyEffect === 'damage' && result.total > 0) {
+              const dmgAttacker =
+                (meta.attackerCombatantId
+                  ? room.combat.combatants.find((c) => c.id === meta.attackerCombatantId)
+                  : undefined) ||
+                room.combat.combatants.find(
+                  (c) => c.id !== targetCombatant.id && c.name === entry.senderName
+                );
               applyHpDeltaToCombatant(
                 io,
                 room,
@@ -320,6 +424,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                     meta.isMagicalOrSilvered ??
                     isAttackMagicalOrSilvered5e(payload.label || '', meta.damageType),
                   attackIsRanged: meta.attackIsRanged,
+                  attackerCombatantId: dmgAttacker?.id,
+                  attackerName: dmgAttacker?.name || entry.senderName,
                 }
               );
               // Optional forced push (>0) or pull (<0)

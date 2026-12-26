@@ -25,6 +25,34 @@ export type ConditionTag =
   | '灾祸'
   | '曳光';
 
+export interface CustomBuff {
+  id: string;
+  name: string;
+  polarity?: 'buff' | 'debuff';
+  /** Auto-appended to attack roll expression, e.g. '+1d4', '+2', '-1d4' */
+  attackBonusExpr?: string;
+  /** Auto-appended to saving throw expression, e.g. '+1d4', '+2' */
+  saveBonusExpr?: string;
+  /** Auto-appended to ability/skill check expression, e.g. '+1d4', '+2' */
+  checkBonusExpr?: string;
+  /** Added to effective AC */
+  acBonus?: number;
+  /** Granted damage resistances (e.g. ['火焰', '钝击']) */
+  resistances?: string[];
+  /** Optional attack roll advantage/disadvantage override */
+  attackAdvantage?: 'advantage' | 'disadvantage';
+  /** Optional saving throw advantage/disadvantage override */
+  saveAdvantage?: 'advantage' | 'disadvantage';
+  /** Remaining rounds when durationMode === 'rounds' (decrements at start of bearer's turn) */
+  durationRounds?: number | null;
+  /** 'rounds' = auto-countdown; 'permanent' = manual removal; 'concentration' = caster concentration */
+  durationMode: 'rounds' | 'permanent' | 'concentration';
+  /** Optional freeform DM note */
+  note?: string;
+  /** Source label (e.g. 'DM', '牧师') */
+  sourceName?: string;
+}
+
 export interface Combatant {
   id: string;
   name: string;
@@ -93,6 +121,8 @@ export interface Combatant {
   wildShapeForm?: WildShapeFormState | null;
   /** Active concentration-linked debuffs/buffs cast by this combatant (auto-cleared when concentration breaks!) */
   concentrationLinks?: Array<{ targetCombatantId: string; condition: ConditionTag }>;
+  /** DM-granted or spell-granted custom buffs/debuffs with automated modifiers & round countdown */
+  customBuffs?: CustomBuff[];
 }
 
 export type ReactionSpellKind =
@@ -107,15 +137,19 @@ export type ReactionSpellKind =
 
 export interface ReactionSpellWindow {
   id: string;
-  triggerKind: 'attack_hit' | 'attack_miss' | 'elemental_damage' | 'damage_taken' | 'enemy_spell';
+  triggerKind: 'attack_hit' | 'attack_miss' | 'elemental_damage' | 'damage_taken' | 'enemy_spell' | 'magic_missile';
+  /** Who should see this reaction window: 'PL' (default) or 'DM' (for spellcasting monsters with Shield) */
+  targetRole?: 'PL' | 'DM';
   targetClientId?: string;
   targetCombatantId?: string;
+  targetName?: string;
   attackerCombatantId?: string;
   attackerName: string;
   attackRollTotal?: number;
   targetAcBefore?: number;
   attackIsRanged?: boolean;
   attackIsMelee?: boolean;
+  isCritHit?: boolean;
   damageAmount?: number;
   damageType?: string;
   spellName?: string;

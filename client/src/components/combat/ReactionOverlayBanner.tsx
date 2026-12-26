@@ -1,0 +1,445 @@
+import React from 'react';
+import { Shield, Sparkles, X } from 'lucide-react';
+import {
+  calcAbilityMod,
+  getSuperiorityDie,
+  type CharacterSpell,
+  type InventoryItem,
+  type SpellLevel,
+} from '@dnd-vtt/shared';
+import { getSocket } from '../../stores/socket';
+import { useVttStore } from '../../stores/useVttStore';
+
+export const ReactionOverlayBanner: React.FC = () => {
+  const {
+    role,
+    combat,
+    character,
+    reactionWindow,
+    setReactionWindow,
+    setAbsorbElementsCharge,
+    updateCharacter,
+    consumeInventoryItem,
+    canAffordMyAction,
+    pushToast,
+  } = useVttStore();
+
+  if (!reactionWindow) return null;
+
+  const socket = getSocket();
+
+  // ======================== DM MODE: Monster Reaction Shield ========================
+  if (reactionWindow.targetRole === 'DM') {
+    if (role !== 'DM') return null;
+    const monster = combat.combatants.find((c) => c.id === reactionWindow.targetCombatantId);
+    if (!monster || (monster.hp ?? 0) <= 0 || (monster.turnEconomy?.reactions ?? 1) <= 0) {
+      return null;
+    }
+    const willDeflect =
+      reactionWindow.triggerKind === 'magic_missile' ||
+      (reactionWindow.attackRollTotal !== undefined &&
+        reactionWindow.targetAcBefore !== undefined &&
+        reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 5);
+
+    const handleMonsterShield = () => {
+      socket.emit(
+        'combat:resolve-reaction-spell',
+        {
+          spellKind: 'shield',
+          casterCombatantId: monster.id,
+          casterName: monster.name,
+          castLevel: 1,
+          attackerCombatantId: reactionWindow.attackerCombatantId,
+          attackerName: reactionWindow.attackerName,
+          attackRollTotal: reactionWindow.attackRollTotal,
+          targetAcBefore: reactionWindow.targetAcBefore,
+          damageType: reactionWindow.triggerKind === 'magic_missile' ? 'magic_missile' : undefined,
+        },
+        (res: { ok: boolean; deflected?: boolean; refundedHp?: number }) => {
+          if (res?.ok) {
+            pushToast(
+              res.deflected
+                ? `🛡️ 【${monster.name}】施放护盾术 (+5 AC) 成功挡下攻击${res.refundedHp ? `并退回 ${res.refundedHp} 伤害` : ''}！`
+                : `🛡️ 【${monster.name}】已施放护盾术 (+5 AC)！`,
+              'gold'
+            );
+          }
+        }
+      );
+      setReactionWindow(null);
+    };
+
+    return (
+      <div className="animate-banner-drop fixed left-1/2 top-16 z-50 w-[min(92vw,680px)] -translate-x-1/2 rounded-2xl border-2 border-purple-400/80 bg-obsidian-950/95 px-4 py-3 shadow-2xl backdrop-blur-md">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-center gap-2 text-purple-100">
+            <Shield className="h-5 w-5 shrink-0 animate-pulse text-purple-300" />
+            <div>
+              <div className="font-extrabold text-gold-300">
+                ⚡ 怪物反应时机 · 【{monster.name}】
+              </div>
+              <div className="text-[11px] text-slate-300">
+                {reactionWindow.triggerKind === 'magic_missile'
+                  ? `【${reactionWindow.attackerName}】正以【魔法飞弹】瞄准【${monster.name}】`
+                  : `【${reactionWindow.attackerName}】命中了【${monster.name}】（命中 ${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleMonsterShield}
+              className="rounded-lg bg-gradient-to-r from-purple-500 to-sky-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+            >
+              🛡️ 怪物施放护盾术 [反应]{willDeflect ? ' · 可挡下！' : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setReactionWindow(null)}
+              className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1.5 text-slate-300 hover:text-white"
+            >
+              放弃
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ======================== PL MODE: Reaction Spells, Scrolls & Class Reactions ========================
+  if (role !== 'PL') return null;
+  if (!canAffordMyAction('reaction')) return null;
+
+  const myPcCombatant = combat.combatants.find(
+    (c) => c.type === 'pc' && c.id === reactionWindow.targetCombatantId
+  ) || combat.combatants.find((c) => c.type === 'pc' && c.name === character.name);
+
+  const activeConditions = myPcCombatant ? myPcCombatant.conditions : character.conditions || [];
+  const isRaging = activeConditions.includes('狂暴');
+  const known = character.knownSpells || [];
+  const acts = character.featureActions || [];
+  const inv = character.inventory || [];
+  const hasSupDice = (character.resources || []).some(
+    (r) => r.name.includes('卓越骰') && r.current > 0
+  );
+
+  const getAvailableCastLevels = (minLevel: number): SpellLevel[] => {
+    const lvls: SpellLevel[] = [];
+    for (let l = Math.max(1, minLevel); l <= 9; l++) {
+      const slot = character.spellSlots[l as SpellLevel];
+      if (slot && slot.used < slot.max) lvls.push(l as SpellLevel);
+    }
+    if (
+      character.pactSlots &&
+      character.pactSlots.used < character.pactSlots.max &&
+      character.pactSlots.level >= minLevel
+    ) {
+      const pl = character.pactSlots.level as SpellLevel;
+      if (!lvls.includes(pl)) lvls.push(pl);
+    }
+    return lvls.sort((a, b) => a - b);
+  };
+
+  const spellMatches: Array<{
+    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell';
+    spell: CharacterSpell;
+    availLevel: SpellLevel;
+  }> = [];
+  let shieldScrollItem: InventoryItem | undefined;
+  const classMatches: Array<'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'> = [];
+
+  for (const kind of reactionWindow.eligibleSpells) {
+    if (
+      kind === 'shield' ||
+      kind === 'absorb_elements' ||
+      kind === 'hellish_rebuke' ||
+      kind === 'counterspell'
+    ) {
+      if (isRaging) continue;
+      const sp = known.find((s) =>
+        kind === 'shield'
+          ? s.id === 'sp-shield' || s.name.includes('护盾术')
+          : kind === 'absorb_elements'
+            ? s.id === 'sp-absorb-elements' || s.name.includes('吸收元素')
+            : kind === 'hellish_rebuke'
+              ? s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝')
+              : s.id === 'sp-counterspell' || s.name.includes('法术反制')
+      );
+      if (sp) {
+        const lvls = getAvailableCastLevels(Math.max(1, sp.level));
+        if (lvls.length > 0) {
+          spellMatches.push({ kind, spell: sp, availLevel: lvls[0] });
+        }
+      }
+      if (kind === 'shield') {
+        shieldScrollItem = inv.find(
+          (i) =>
+            i.quantity > 0 &&
+            (i.spellScroll?.spellId === 'sp-shield' || i.spellScroll?.spellName?.includes('护盾术'))
+        );
+      }
+    } else if (kind === 'uncanny_dodge') {
+      if (
+        (character.className.includes('游荡者') && character.level >= 5) ||
+        acts.some((a) => a.id === 'rogue-uncanny-dodge')
+      ) {
+        classMatches.push(kind);
+      }
+    } else if (kind === 'deflect_missiles') {
+      if (
+        (character.className.includes('武僧') && character.level >= 3) ||
+        acts.some((a) => a.id === 'monk-deflect-missiles')
+      ) {
+        classMatches.push(kind);
+      }
+    } else if (kind === 'bm_parry') {
+      if (hasSupDice && acts.some((a) => a.id === 'bm-parry')) {
+        classMatches.push(kind);
+      }
+    } else if (kind === 'bm_riposte') {
+      if (hasSupDice && acts.some((a) => a.id === 'bm-riposte')) {
+        classMatches.push(kind);
+      }
+    }
+  }
+
+  if (spellMatches.length === 0 && !shieldScrollItem && classMatches.length === 0) {
+    return null;
+  }
+
+  const spellMod = character.spellcastingAbility
+    ? calcAbilityMod(character.abilities[character.spellcastingAbility])
+    : 0;
+  const pb =
+    character.proficiencyBonusOverride ?? Math.ceil(Math.max(1, character.level) / 4) + 1;
+  const spellSaveDc = 8 + pb + spellMod;
+
+  const triggerReactionSpell = (
+    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell',
+    castLvl: number,
+    useScrollItem?: InventoryItem
+  ) => {
+    if (useScrollItem) {
+      consumeInventoryItem(useScrollItem.id);
+      if (kind === 'shield') {
+        updateCharacter((prev) => ({
+          ...prev,
+          tempAcBonus: Math.max(prev.tempAcBonus || 0, 5),
+        }));
+      }
+    } else {
+      const regularSlot = character.spellSlots[castLvl as SpellLevel];
+      if (regularSlot && regularSlot.used < regularSlot.max) {
+        updateCharacter((prev) => ({
+          ...prev,
+          ...(kind === 'shield' ? { tempAcBonus: Math.max(prev.tempAcBonus || 0, 5) } : {}),
+          spellSlots: {
+            ...prev.spellSlots,
+            [castLvl]: {
+              ...prev.spellSlots[castLvl as SpellLevel],
+              used: prev.spellSlots[castLvl as SpellLevel].used + 1,
+            },
+          },
+        }));
+      } else {
+        updateCharacter((prev) => ({
+          ...prev,
+          ...(kind === 'shield' ? { tempAcBonus: Math.max(prev.tempAcBonus || 0, 5) } : {}),
+          pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
+        }));
+      }
+    }
+
+    if (kind === 'absorb_elements') {
+      setAbsorbElementsCharge({
+        damageType: reactionWindow.damageType || '元素',
+        extraDice: `${castLvl}d6`,
+      });
+    }
+
+    socket.emit(
+      'combat:resolve-reaction-spell',
+      {
+        spellKind: kind,
+        casterCombatantId: myPcCombatant?.id,
+        casterName: character.name,
+        castLevel: castLvl,
+        spellSaveDc,
+        spellAbilityMod: spellMod,
+        attackerCombatantId: reactionWindow.attackerCombatantId,
+        attackerName: reactionWindow.attackerName,
+        attackRollTotal: reactionWindow.attackRollTotal,
+        targetAcBefore: reactionWindow.targetAcBefore,
+        damageAmount: reactionWindow.damageAmount,
+        damageType:
+          reactionWindow.triggerKind === 'magic_missile'
+            ? 'magic_missile'
+            : reactionWindow.damageType,
+        enemySpellLevel: reactionWindow.spellLevel,
+      },
+      (res: { ok: boolean; deflected?: boolean; countered?: boolean; refundedHp?: number }) => {
+        if (res?.ok) {
+          if (kind === 'shield') {
+            pushToast(
+              res.deflected
+                ? `🛡️ 护盾术 (+5 AC) 成功挡下本次攻击${res.refundedHp ? `，已自动退回 ${res.refundedHp} 点伤害` : ''}！`
+                : '🛡️ 已施放护盾术 (+5 AC，持续至下回合开始)！',
+              'gold'
+            );
+          } else if (kind === 'absorb_elements') {
+            pushToast(
+              `🌊 吸收元素生效：退回 +${res.refundedHp || 0} HP，下回合首次近战 +${castLvl}d6！`,
+              'gold'
+            );
+          } else if (kind === 'hellish_rebuke') {
+            pushToast('🔥 炼狱叱喝火焰反击已发出！', 'gold');
+          } else if (kind === 'counterspell') {
+            pushToast(
+              res.countered ? '🚫 法术反制成功，彻底打断敌方法术！' : '❌ 法术反制检定未通过',
+              res.countered ? 'gold' : 'info'
+            );
+          }
+        }
+      }
+    );
+    setReactionWindow(null);
+  };
+
+  const triggerClassReaction = (
+    kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'
+  ) => {
+    const dexMod = calcAbilityMod(character.abilities.dex);
+    const supDie = getSuperiorityDie(character.level);
+    if (kind === 'bm_parry' || kind === 'bm_riposte') {
+      const supRes = (character.resources || []).find((r) => r.name.includes('卓越骰'));
+      if (!supRes || supRes.current <= 0) {
+        pushToast('🚫 卓越骰已耗尽！', 'error');
+        return;
+      }
+      updateCharacter((prev) => ({
+        ...prev,
+        resources: prev.resources.map((r) =>
+          r.id === supRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
+        ),
+      }));
+    }
+    socket.emit(
+      'combat:resolve-reaction-spell',
+      {
+        spellKind: kind,
+        casterCombatantId: myPcCombatant?.id,
+        casterName: character.name,
+        attackerCombatantId: reactionWindow.attackerCombatantId,
+        attackerName: reactionWindow.attackerName,
+        damageAmount: reactionWindow.damageAmount,
+        damageType: reactionWindow.damageType,
+        dexMod,
+        characterLevel: character.level,
+        superiorityDie: supDie,
+      },
+      (res: { ok: boolean; refundedHp?: number; reducedBy?: number }) => {
+        if (res?.ok) {
+          if (kind === 'uncanny_dodge') {
+            pushToast(`💨 直觉闪避生效！已自动退回 +${res.refundedHp || 0} HP`, 'gold');
+          } else if (kind === 'deflect_missiles') {
+            pushToast(`🥋 拨挡飞箭减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
+          } else if (kind === 'bm_parry') {
+            pushToast(`⚔️ 战技招架减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
+          } else if (kind === 'bm_riposte') {
+            pushToast('⚔️ 战技反击已触发！请在日志/快捷栏结算近战攻击！', 'gold');
+          }
+        }
+      }
+    );
+    setReactionWindow(null);
+  };
+
+  const desc =
+    reactionWindow.triggerKind === 'magic_missile'
+      ? `【${reactionWindow.attackerName}】正以【魔法飞弹】瞄准你（施放护盾术可完全免疫伤害！）`
+      : reactionWindow.triggerKind === 'attack_hit'
+        ? reactionWindow.isCritHit
+          ? `【${reactionWindow.attackerName}】掷出自然 20 重击（护盾术挡不住本击，但 +5 AC 可防御其后续多重攻击）`
+          : `【${reactionWindow.attackerName}】攻击命中了你（命中 ${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
+        : reactionWindow.triggerKind === 'attack_miss'
+          ? `【${reactionWindow.attackerName}】近战攻击落空（${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
+          : reactionWindow.triggerKind === 'enemy_spell'
+            ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
+            : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
+
+  return (
+    <div className="animate-banner-drop fixed left-1/2 top-16 z-50 w-[min(94vw,760px)] -translate-x-1/2 rounded-2xl border-2 border-sky-400/80 bg-obsidian-950/95 px-4 py-3 shadow-2xl backdrop-blur-md">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+        <div className="flex items-center gap-2 text-sky-100">
+          <Sparkles className="h-5 w-5 shrink-0 animate-pulse text-gold-300" />
+          <div>
+            <div className="font-extrabold text-gold-300">⚡ 5e 反应时机触发！</div>
+            <div className="text-[11px] text-sky-100/90">{desc}</div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {spellMatches.map(({ kind, spell, availLevel }) => {
+            const willDeflect =
+              kind === 'shield' &&
+              (reactionWindow.triggerKind === 'magic_missile' ||
+                (!reactionWindow.isCritHit &&
+                  reactionWindow.attackRollTotal !== undefined &&
+                  reactionWindow.targetAcBefore !== undefined &&
+                  reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 5));
+            return (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => triggerReactionSpell(kind, availLevel)}
+                className="rounded-lg bg-gradient-to-r from-sky-400 to-gold-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+              >
+                ✨ 施放{spell.name} [反应 · {availLevel}环]
+                {willDeflect ? ' · 可挡下！' : ''}
+                {kind === 'absorb_elements' && reactionWindow.damageAmount
+                  ? ` · 退血+${Math.floor(reactionWindow.damageAmount / 2)}`
+                  : ''}
+              </button>
+            );
+          })}
+          {shieldScrollItem && (
+            <button
+              type="button"
+              onClick={() => triggerReactionSpell('shield', 1, shieldScrollItem)}
+              className="rounded-lg bg-gradient-to-r from-purple-400 to-gold-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+            >
+              📜 使用护盾术卷轴 [反应 · 不耗法术位]
+            </button>
+          )}
+          {classMatches.map((kind) => {
+            const lbl =
+              kind === 'uncanny_dodge'
+                ? `💨 直觉闪避 [反应] · 退血+${Math.floor((reactionWindow.damageAmount || 0) / 2)}`
+                : kind === 'deflect_missiles'
+                  ? `🥋 拨挡飞箭 [反应] · 1d10+${calcAbilityMod(character.abilities.dex) + character.level}`
+                  : kind === 'bm_parry'
+                    ? `⚔️ 战技招架 [反应] · 1d${getSuperiorityDie(character.level)}+${calcAbilityMod(character.abilities.dex)}`
+                    : `⚔️ 战技反击 [反应]`;
+            return (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => triggerClassReaction(kind)}
+                className="rounded-lg bg-gradient-to-r from-amber-400 to-gold-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+              >
+                {lbl}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setReactionWindow(null)}
+            title="放弃本次反应"
+            className="rounded-lg border border-obsidian-700 bg-obsidian-900 p-1.5 text-slate-300 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

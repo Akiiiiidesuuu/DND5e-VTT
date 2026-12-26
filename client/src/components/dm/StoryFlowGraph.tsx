@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   Background,
   Controls,
@@ -9,6 +9,7 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { CheckCircle2, Circle, MapPin } from 'lucide-react';
@@ -19,11 +20,14 @@ interface SceneNodeData extends Record<string, unknown> {
   scene: ModuleScene;
   isSelected: boolean;
   isActiveRoomScene: boolean;
+  isSearchMatch: boolean;
+  hasActiveSearch: boolean;
   onToggleComplete: (sceneId: string, nextStatus: SceneStatus) => void;
 }
 
 const SceneFlowNode: React.FC<NodeProps> = ({ data }) => {
-  const { scene, isSelected, isActiveRoomScene, onToggleComplete } = data as SceneNodeData;
+  const { scene, isSelected, isActiveRoomScene, isSearchMatch, hasActiveSearch, onToggleComplete } =
+    data as SceneNodeData;
   const isCompleted = scene.status === 'completed';
 
   return (
@@ -33,10 +37,12 @@ const SceneFlowNode: React.FC<NodeProps> = ({ data }) => {
           ? 'border-gold-400 bg-gradient-to-br from-gold-600/25 via-obsidian-900 to-obsidian-950 shadow-gold'
           : isSelected
             ? 'border-sky-400 bg-obsidian-850'
-            : isCompleted
-              ? 'border-emerald-600/60 bg-obsidian-900/90 opacity-85'
-              : 'border-obsidian-700 bg-obsidian-900/95 hover:border-gold-500/50'
-      }`}
+            : isSearchMatch
+              ? 'border-amber-400 bg-amber-950/40 ring-2 ring-amber-400/50'
+              : isCompleted
+                ? 'border-emerald-600/60 bg-obsidian-900/90 opacity-85'
+                : 'border-obsidian-700 bg-obsidian-900/95 hover:border-gold-500/50'
+      } ${hasActiveSearch && !isSearchMatch && !isSelected ? 'opacity-35' : ''}`}
     >
       <Handle type="target" position={Position.Top} className="!bg-gold-400 !w-2.5 !h-2.5" />
 
@@ -96,6 +102,9 @@ interface Props {
   scenes: ModuleScene[];
   selectedSceneId: string | null;
   activeSceneId: string | null;
+  matchedSceneIds?: string[];
+  hasActiveSearch?: boolean;
+  focusTrigger?: number;
   onSelectScene: (sceneId: string) => void;
   onToggleComplete: (sceneId: string, nextStatus: SceneStatus) => void;
 }
@@ -104,9 +113,14 @@ export const StoryFlowGraph: React.FC<Props> = ({
   scenes,
   selectedSceneId,
   activeSceneId,
+  matchedSceneIds,
+  hasActiveSearch = false,
+  focusTrigger = 0,
   onSelectScene,
   onToggleComplete,
 }) => {
+  const rfRef = useRef<ReactFlowInstance | null>(null);
+  const matchSet = useMemo(() => new Set(matchedSceneIds || []), [matchedSceneIds]);
   const { nodes, edges } = useMemo(() => {
     // Simple BFS layered DAG layout
     const inDegree = new Map<string, number>();
@@ -176,6 +190,8 @@ export const StoryFlowGraph: React.FC<Props> = ({
             scene: s,
             isSelected: s.id === selectedSceneId,
             isActiveRoomScene: s.id === activeSceneId,
+            isSearchMatch: hasActiveSearch && matchSet.has(s.id),
+            hasActiveSearch,
             onToggleComplete,
           } satisfies SceneNodeData,
         });
@@ -207,7 +223,18 @@ export const StoryFlowGraph: React.FC<Props> = ({
     });
 
     return { nodes: computedNodes, edges: computedEdges };
-  }, [scenes, selectedSceneId, activeSceneId, onToggleComplete]);
+  }, [scenes, selectedSceneId, activeSceneId, matchSet, hasActiveSearch, onToggleComplete]);
+
+  useEffect(() => {
+    if (!focusTrigger || !selectedSceneId || !rfRef.current) return;
+    const node = nodes.find((n) => n.id === selectedSceneId);
+    if (node) {
+      rfRef.current.setCenter(node.position.x + 112, node.position.y + 52, {
+        zoom: 1,
+        duration: 320,
+      });
+    }
+  }, [focusTrigger, selectedSceneId, nodes]);
 
   return (
     <div className="h-full w-full">
@@ -215,6 +242,9 @@ export const StoryFlowGraph: React.FC<Props> = ({
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
+        onInit={(inst) => {
+          rfRef.current = inst;
+        }}
         onNodeClick={(_evt, node) => onSelectScene(node.id)}
         fitView
         fitViewOptions={{ padding: 0.25 }}

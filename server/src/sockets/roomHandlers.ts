@@ -1,10 +1,17 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  calcAbilityMod,
+  calcProficiencyBonus,
   computeConcentrationDc,
+  computeEquipmentDerivedStats5e,
   computeHealthTier,
+  getCharacterInitBonus5e,
+  getCharacterSkillBonus5e,
+  hasEvasion5e,
   type CharacterSheet,
   type CharacterSummary,
   type ConditionTag,
+  type InventoryItem,
   type MemberRole,
   type RoomHouseRules,
   type RoomSnapshotExport,
@@ -240,6 +247,14 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     const member = room.members[session.clientId];
     if (!member) return;
     member.characterSheet = payload.sheet;
+    // V21: If this PC is in combat and has an active Wild Shape form on their sheet, keep combatant in sync!
+    const pcCmb = room.combat.combatants.find(
+      (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+    );
+    if (pcCmb && !pcCmb.wildShapeForm && payload.sheet.wildShapeForm) {
+      pcCmb.wildShapeForm = { ...payload.sheet.wildShapeForm };
+      broadcastCombat(io, room);
+    }
     // Only notify DM channel so DM's PL-sheet inspector updates live without leaking full sheets to other PLs
     io.to(dmChannel(room.roomCode)).emit('room:members-updated', {
       members: sanitizeMembersForRole(Object.values(room.members), 'DM'),
@@ -300,6 +315,187 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
               : `⬇️ DM 调整了 ${names.map((n) => `【${n}】`).join('、')} 的可升级次数（${delta}）。`,
         });
       }
+      ack?.({ ok: true });
+    }
+  );
+
+  // V23: DM directly edits any PL's CharacterSheet (abilities, HP, AC, speed, skills, saves, spells, resources, currency, inventory/gear)
+  socket.on(
+    'dm:update-player-sheet',
+    (
+      payload: {
+        targetClientId: string;
+        sheetPatch?: Partial<CharacterSheet>;
+        giveItem?: InventoryItem;
+        removeItemId?: string;
+        summaryNote?: string;
+      },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.targetClientId) {
+        ack?.({ ok: false, error: '仅 DM 可直接编辑玩家角色卡' });
+        return;
+      }
+      const { room } = ctx;
+      const member = room.members[payload.targetClientId];
+      if (!member || member.role !== 'PL') {
+        ack?.({ ok: false, error: '未找到目标玩家' });
+        return;
+      }
+      if (!member.characterSheet) {
+        ack?.({ ok: false, error: '该玩家尚未同步完整角色卡数据，请等待其加载完成' });
+        return;
+      }
+
+      const prev = member.characterSheet;
+      const next: CharacterSheet = {
+        ...prev,
+        ...(payload.sheetPatch || {}),
+        abilities: payload.sheetPatch?.abilities
+          ? { ...prev.abilities, ...payload.sheetPatch.abilities }
+          : prev.abilities,
+        hp: payload.sheetPatch?.hp ? { ...prev.hp, ...payload.sheetPatch.hp } : prev.hp,
+        currency: payload.sheetPatch?.currency
+          ? { ...prev.currency, ...payload.sheetPatch.currency }
+          : prev.currency,
+        skills: payload.sheetPatch?.skills ? { ...prev.skills, ...payload.sheetPatch.skills } : prev.skills,
+        savingThrows: payload.sheetPatch?.savingThrows
+          ? { ...prev.savingThrows, ...payload.sheetPatch.savingThrows }
+          : prev.savingThrows,
+        spellSlots: payload.sheetPatch?.spellSlots
+          ? { ...prev.spellSlots, ...payload.sheetPatch.spellSlots }
+          : prev.spellSlots,
+        pactSlots: payload.sheetPatch?.pactSlots
+          ? { ...prev.pactSlots, ...payload.sheetPatch.pactSlots }
+          : prev.pactSlots,
+        updatedAt: Date.now(),
+      };
+
+      const changeParts: string[] = [];
+
+      // Optional: gift an item/weapon/scroll directly to the player's inventory (works out of combat too!)
+      if (payload.giveItem) {
+        const curInv = [...(next.inventory || [])];
+        const gift = {
+          ...payload.giveItem,
+          id: payload.giveItem.id || `gift-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
+        const stackable =
+          (gift.kind === 'consumable' || gift.kind === 'gear') && !gift.spellScroll;
+        const existingIdx = stackable ? curInv.findIndex((i) => i.name === gift.name) : -1;
+        if (existingIdx >= 0) {
+          curInv[existingIdx] = {
+            ...curInv[existingIdx],
+            quantity: curInv[existingIdx].quantity + Math.max(1, gift.quantity || 1),
+          };
+        } else {
+          curInv.push(gift);
+        }
+        next.inventory = curInv;
+        changeParts.push(`赏赐【${gift.name}】×${Math.max(1, gift.quantity || 1)}`);
+      }
+
+      // Optional: remove/confiscate an item from inventory
+      if (payload.removeItemId) {
+        const removed = (next.inventory || []).find((i) => i.id === payload.removeItemId);
+        next.inventory = (next.inventory || []).filter((i) => i.id !== payload.removeItemId);
+        if (removed) {
+          changeParts.push(`移除物品【${removed.name}】`);
+        }
+      }
+
+      // Recompute equipment-derived AC & speed if inventory changed or sheetPatch did not explicitly override AC
+      const eqDerived = computeEquipmentDerivedStats5e(next);
+      if (payload.sheetPatch?.ac === undefined && eqDerived.computedAc !== null) {
+        next.ac = eqDerived.computedAc;
+      }
+
+      member.characterSheet = next;
+
+      // Sync CharacterSummary
+      const pb = next.proficiencyBonusOverride ?? calcProficiencyBonus(next.level);
+      const passivePerception = 10 + getCharacterSkillBonus5e(next, 'perception').bonus;
+      const initBonus = getCharacterInitBonus5e(next);
+      const maxReach = Math.max(
+        5,
+        ...[...(next.attacks || []), ...eqDerived.equippedWeaponAttacks]
+          .filter((a) => a.attackType === 'melee')
+          .map((a) => a.rangeFt || 5)
+      );
+      member.characterSummary = {
+        ...(member.characterSummary || {}),
+        name: next.name,
+        race: next.race,
+        className: next.className,
+        level: next.level,
+        hp: next.hp.current,
+        maxHp: next.hp.max,
+        tempHp: next.hp.temp,
+        ac: next.ac,
+        tempAcBonus: next.tempAcBonus,
+        speed: next.speed + eqDerived.speedBonus,
+        initBonus,
+        passivePerception,
+        hasEvasion: hasEvasion5e(next),
+        meleeReachFt: maxReach,
+        conditions: next.conditions,
+        exhaustion: next.exhaustion,
+        relentlessEnduranceUsed: next.relentlessEnduranceUsed,
+        resistances: eqDerived.resistances,
+        wildShapeName: next.wildShapeForm?.name,
+        wildShapeHp: next.wildShapeForm?.hp,
+        wildShapeMaxHp: next.wildShapeForm?.maxHp,
+        customBuffs: next.customBuffs,
+      };
+
+      // Sync matching active PC combatant if in combat
+      let combatDirty = false;
+      const pcCombatant = room.combat.combatants.find(
+        (c) => c.type === 'pc' && c.ownerClientId === member.clientId
+      );
+      if (pcCombatant) {
+        pcCombatant.name = next.name;
+        pcCombatant.hp = next.hp.current;
+        pcCombatant.maxHp = next.hp.max;
+        pcCombatant.tempHp = next.hp.temp;
+        pcCombatant.ac = next.ac;
+        pcCombatant.initBonus = initBonus;
+        pcCombatant.resistances = eqDerived.resistances;
+        pcCombatant.meleeReachFt = maxReach;
+        pcCombatant.healthTier = computeHealthTier(next.hp.current, next.hp.max);
+        if (pcCombatant.turnEconomy) {
+          pcCombatant.turnEconomy.maxMovement = next.speed + eqDerived.speedBonus;
+        }
+        combatDirty = true;
+      }
+
+      // Push authoritative sheet directly to the PL client!
+      if (member.socketId) {
+        io.to(member.socketId).emit('dm:sheet-updated', {
+          sheet: next,
+          note: payload.summaryNote || changeParts.join('、') || 'DM 已更新你的角色卡属性',
+        });
+      }
+
+      broadcastMembers(io, room);
+      if (combatDirty) {
+        broadcastCombat(io, room);
+      }
+
+      const logDesc =
+        payload.summaryNote ||
+        (changeParts.length > 0 ? changeParts.join('，') : `调整了角色卡属性（Lv.${next.level} · HP ${next.hp.current}/${next.hp.max} · AC ${next.ac} · 熟练 +${pb} · 力${calcAbilityMod(next.abilities.str) >= 0 ? '+' : ''}${calcAbilityMod(next.abilities.str)}/敏${calcAbilityMod(next.abilities.dex) >= 0 ? '+' : ''}${calcAbilityMod(next.abilities.dex)}）`);
+      appendLog(io, room, {
+        id: `dm-sheet-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: 'DM 角色管理',
+        senderRole: 'DM',
+        content: `👑 DM 对【${next.name}】应用了角色卡修改：${logDesc}。`,
+      });
+
       ack?.({ ok: true });
     }
   );
@@ -470,6 +666,16 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       if (payload.patch.allowAllPlDiy !== undefined) {
         summaryParts.push(
           `全体 PL 自由 DIY 数值：${room.houseRules.allowAllPlDiy ? '已开放' : '仅规则内操作'}`
+        );
+      }
+      if (payload.patch.anyClassCanUseScrolls !== undefined) {
+        summaryParts.push(
+          `魔法卷轴职业限制：${room.houseRules.anyClassCanUseScrolls ? '任意职业皆可阅读' : '标准 DMG（须在职业法术列表内）'}`
+        );
+      }
+      if (payload.patch.bg3HelpUpEnabled !== undefined) {
+        summaryParts.push(
+          `5 尺扶起濒死队友：${room.houseRules.bg3HelpUpEnabled ? '已开启 BG3 风格（1 动作直接 1 HP 拉起）' : '标准 5e（医药 DC 10 稳伤 / 治疗唤醒）'}`
         );
       }
       if (summaryParts.length > 0) {

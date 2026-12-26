@@ -21,15 +21,20 @@ import {
   ABILITY_LIST,
   calcAbilityMod,
   calcProficiencyBonus,
+  calcTokenDistanceFt,
   computeAttackAdvantage5e,
   computeBlessBaneRollModifier5e,
+  computeEquipmentDerivedStats5e,
   CONDITION_RULES,
   createDefaultTurnEconomy,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  evaluateCustomBuffModifiers5e,
   evaluateOpportunityAttack5e,
   evaluateSneakAttack5e,
+  evaluateSpellScrollUsability5e,
   extractSingleWeaponDie5e,
+  findTokenForCombatant,
   formatSigned,
   getBarbarianRageDamageBonus,
   getChampionCritThreshold5e,
@@ -40,6 +45,7 @@ import {
   getPaladinAuraBonus5e,
   getRacialPassives5e,
   getSuperiorityDie,
+  getTwoWeaponOffhandAttack5e,
   hasPackTacticsAdvantage5e,
   hasReliableTalent5e,
   inferAttackRangeFt,
@@ -52,9 +58,11 @@ import {
   resolveMonsterActionTargetSpec,
   resolveMonsterStatBlock,
   resolveSpellMeta5e,
+  resolveWeaponAttackProfile5e,
   validateGrappleOrShoveSize5e,
   validateManualTargets5e,
   validateTargetDisposition5e,
+  WEAPON_PROPERTY_LABELS,
   type ActionCostType,
   type CharacterAttack,
   type CharacterSpell,
@@ -106,6 +114,7 @@ export const CombatTurnDock: React.FC = () => {
     activeCombatBuffs,
     setActiveCombatBuffs,
     setAoePlacement,
+    setPendingTeleport,
     oaWindow,
     setOaWindow,
     reactionWindow,
@@ -115,6 +124,10 @@ export const CombatTurnDock: React.FC = () => {
     deathSaveRolledThisTurn,
     setDeathSaveRolledThisTurn,
     sneakAttackUsedThisTurn,
+    usedLightMainhandAttackThisTurn,
+    setUsedLightMainhandAttackThisTurn,
+    toggleWeaponGrip,
+    toggleFinesseAbility,
     revertWildShape,
     bardicInspirationDie,
     bardicInspirationArmed,
@@ -820,6 +833,12 @@ export const CombatTurnDock: React.FC = () => {
           pushToast(`🛡️ 【${primaryTarget.name}】的护盾术免疫了魔法飞弹！`, 'info');
           return;
         }
+        if (primaryTarget && /魔法飞弹/.test(act.name)) {
+          socket.emit('combat:magic-missile-target', {
+            targetCombatantId: primaryTarget.id,
+            attackerName: targetMonster.name,
+          });
+        }
         await rollDice({
           expression: act.damageExpr,
           label: `${act.name} · 必中${act.damageType || '力场'}伤害`,
@@ -995,10 +1014,14 @@ export const CombatTurnDock: React.FC = () => {
         });
 
         const monBb = computeBlessBaneRollModifier5e(targetMonster.conditions);
+        const monBuff = evaluateCustomBuffModifiers5e(targetMonster.customBuffs);
+        const monBonusLabels = [monBb.label || '', ...monBuff.attackLabels].filter(Boolean);
+        const monEffectiveAdv =
+          condEval.mode !== 'normal' ? condEval.mode : monBuff.attackAdvantage || 'normal';
         const entry = await rollDice({
-          expression: `1d20${formatSigned(act.attackBonus)}${monBb.exprSuffix}`,
-          label: `${act.name} · 命中检定${monBb.label ? ` (${monBb.label})` : ''}`,
-          advantage: condEval.mode,
+          expression: `1d20${formatSigned(act.attackBonus)}${monBb.exprSuffix}${monBuff.attackExprSuffix}`,
+          label: `${act.name} · 命中检定${monBonusLabels.length ? ` (${monBonusLabels.join(' / ')})` : ''}`,
+          advantage: monEffectiveAdv,
           senderOverride: targetMonster.name,
           consumeInspiration: false,
           meta: {
@@ -2119,44 +2142,45 @@ export const CombatTurnDock: React.FC = () => {
   ) as ConditionTag[];
 
   const getAttackBonus = (atk: CharacterAttack): number => {
-    const abMod =
-      atk.ability === 'spell' ? spellMod : calcAbilityMod(character.abilities[atk.ability]);
+    const profile = resolveWeaponAttackProfile5e(character, atk);
     const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
-    const weaponProf = isWeapon
-      ? atk.proficient && isCharacterProficientWithWeapon5e(character, atk.name).proficient
-      : atk.proficient;
     const sacredBonus =
       isWeapon && activeCombatBuffs.sacredWeaponActive
         ? Math.max(1, calcAbilityMod(character.abilities.cha))
         : 0;
-    return abMod + (weaponProf ? pb : 0) + (atk.extraAtkBonus || 0) + sacredBonus;
+    return profile.effectiveAttackBonus + sacredBonus;
   };
 
   const getAttackDamage = (atk: CharacterAttack, isCrit: boolean): string => {
-    let base = isCrit ? doubleDamageDiceExpression(atk.damageExpr) : atk.damageExpr;
+    const profile = resolveWeaponAttackProfile5e(character, atk);
+    let base = isCrit
+      ? doubleDamageDiceExpression(profile.effectiveDamageDiceExpr)
+      : profile.effectiveDamageDiceExpr;
     // 5e Half-Orc Savage Attacks: melee weapon crit adds +1 extra weapon damage die!
     if (isCrit && atk.attackType === 'melee' && getRacialPassives5e(character.race).savageAttacks) {
-      const extraDie = extractSingleWeaponDie5e(atk.damageExpr);
+      const extraDie = extractSingleWeaponDie5e(profile.effectiveDamageDiceExpr);
       if (extraDie) base = `${base}+${extraDie}`;
     }
     if (atk.attackType === 'melee' && absorbElementsCharge) {
       base = `${base}+${absorbElementsCharge.extraDice}`;
     }
-    let totalMod = 0;
-    if (atk.addAbilityToDamage) {
-      totalMod +=
-        atk.ability === 'spell' ? spellMod : calcAbilityMod(character.abilities[atk.ability]);
-    }
+    let totalMod = profile.effectiveDamageBonus;
     // 5e Barbarian Rage bonus damage on melee Strength weapon attacks
     if (
       activeConditions.includes('狂暴') &&
       atk.attackType === 'melee' &&
-      atk.ability === 'str'
+      profile.effectiveAbility === 'str'
     ) {
       totalMod += getBarbarianRageDamageBonus(character.level);
     }
     return totalMod === 0 ? base : `${base}${formatSigned(totalMod)}`;
   };
+
+  const offhandTwfAttack = getTwoWeaponOffhandAttack5e(character);
+  const eqDerivedStats = computeEquipmentDerivedStats5e(character);
+  const hasCloakOfElvenkind = (character.inventory || []).some(
+    (i) => i.equipped && (!i.requiresAttunement || i.attuned) && /精灵斗篷/.test(i.name)
+  );
 
   const primaryTarget = selectedTargetId
     ? combat.combatants.find((c) => c.id === selectedTargetId)
@@ -2260,12 +2284,24 @@ export const CombatTurnDock: React.FC = () => {
     }
 
     const isWeapon = atk.attackType === 'melee' || atk.attackType === 'ranged';
+    const weaponProfile = resolveWeaponAttackProfile5e(character, atk);
     if (!tryConsumeMyAction(atk.actionCost || 'action', { isWeaponAttack: isWeapon })) {
       return;
     }
 
+    // Track 5e Two-Weapon Fighting trigger: Attacking with a Light melee weapon in main hand unlocks Off-hand Bonus Attack!
+    if (
+      !atk.isOffhand &&
+      atk.attackType === 'melee' &&
+      weaponProfile.properties.includes('light')
+    ) {
+      setUsedLightMainhandAttackThisTurn(true);
+    }
+
     const recklessAdv =
-      activeCombatBuffs.recklessAttackTurn && atk.attackType === 'melee' && atk.ability === 'str';
+      activeCombatBuffs.recklessAttackTurn &&
+      atk.attackType === 'melee' &&
+      weaponProfile.effectiveAbility === 'str';
     const vowAdv = Boolean(
       primaryTarget && activeCombatBuffs.vowOfEnmityTargetId === primaryTarget.id
     );
@@ -2289,6 +2325,7 @@ export const CombatTurnDock: React.FC = () => {
         [
           rangeCheck.status === 'disadvantage' ? rangeCheck.reason : '',
           exhDis ? '力竭 3+ 级攻击劣势' : '',
+          weaponProfile.heavySmallDisadvantage ? weaponProfile.heavySmallReason || '' : '',
         ]
           .filter(Boolean)
           .join('；') || undefined,
@@ -2302,10 +2339,24 @@ export const CombatTurnDock: React.FC = () => {
 
     const bonus = getAttackBonus(atk);
     const plBb = computeBlessBaneRollModifier5e(activeConditions);
+    const plBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
+    const gripTag = weaponProfile.isVersatile
+      ? weaponProfile.gripMode === 'two-handed'
+        ? '双手'
+        : '单手'
+      : '';
+    const plBonusLabels = [
+      gripTag,
+      ...weaponProfile.fightingStyleNotes,
+      plBb.label || '',
+      ...plBuff.attackLabels,
+    ].filter(Boolean);
+    const plEffectiveAdv =
+      condEval.mode !== 'normal' ? condEval.mode : plBuff.attackAdvantage || 'normal';
     const entry = await rollDice({
-      expression: `1d20${formatSigned(bonus)}${plBb.exprSuffix}`,
-      label: `${atk.name} · 命中检定${plBb.label ? ` (${plBb.label})` : ''}`,
-      advantage: condEval.mode,
+      expression: `1d20${formatSigned(bonus)}${plBb.exprSuffix}${plBuff.attackExprSuffix}`,
+      label: `${atk.name} · 命中检定${plBonusLabels.length ? ` (${plBonusLabels.join(' / ')})` : ''}`,
+      advantage: plEffectiveAdv,
       senderOverride: character.name,
       meta: {
         isAttack: true,
@@ -2316,7 +2367,13 @@ export const CombatTurnDock: React.FC = () => {
         attackIsMelee: atk.attackType === 'melee',
         attackIsRanged: atk.attackType === 'ranged',
         isMagicalOrSilvered: isAttackMagicalOrSilvered5e(atk.name, atk.damageType),
-        rangeNote: rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+        rangeNote:
+          [
+            rangeCheck.status === 'disadvantage' ? rangeCheck.reason : '',
+            weaponProfile.heavySmallDisadvantage ? weaponProfile.heavySmallReason || '' : '',
+          ]
+            .filter(Boolean)
+            .join('；') || undefined,
         conditionAdvNote: [condEval.summary, ...buffAdvReasons].filter(Boolean).join(' | ') || undefined,
       },
     });
@@ -2382,6 +2439,7 @@ export const CombatTurnDock: React.FC = () => {
         damageType: atk.damageType,
         isWeaponAttack: isWeapon,
         isMelee: atk.attackType === 'melee',
+        gwfEligible: weaponProfile.gwfEligible,
         riderLabel: riderLabels.length > 0 ? riderLabels.join('+') : undefined,
         riderExtraDice: riderDiceParts.length > 0 ? riderDiceParts.join('+') : undefined,
       });
@@ -2573,7 +2631,11 @@ export const CombatTurnDock: React.FC = () => {
   const isBlockedByBonusSpellRule = (spell: CharacterSpell): boolean =>
     bonusSpellLockActive && spell.actionCost === 'action' && spell.level >= 1;
 
-  const handleCastSpell = async (spell: CharacterSpell, forceMapAoe = false) => {
+  const handleCastSpell = async (
+    spell: CharacterSpell,
+    forceMapAoe = false,
+    scrollOverride?: { itemId: string; saveDc: number; attackBonus: number }
+  ) => {
     if (incapState.incapacitated) {
       pushToast(`🚫 ${incapState.reason}，无法施放法术！`, 'error');
       return;
@@ -2589,7 +2651,7 @@ export const CombatTurnDock: React.FC = () => {
       );
       return;
     }
-    if (isBlockedByBonusSpellRule(spell)) {
+    if (!scrollOverride && isBlockedByBonusSpellRule(spell)) {
       pushToast(
         '🚫 本回合已使用附赠动作施法，标准动作仅可施放【戏法】！',
         'error'
@@ -2597,8 +2659,8 @@ export const CombatTurnDock: React.FC = () => {
       return;
     }
 
-    const availLevels = getAvailableCastLevels(spell);
-    if (spell.level >= 1 && availLevels.length === 0) {
+    const availLevels = scrollOverride ? [spell.level as SpellLevel] : getAvailableCastLevels(spell);
+    if (!scrollOverride && spell.level >= 1 && availLevels.length === 0) {
       pushToast(`🚫 ${spell.level} 环及以上法术位已耗尽，无法施放【${spell.name}】！`, 'error');
       return;
     }
@@ -2607,29 +2669,38 @@ export const CombatTurnDock: React.FC = () => {
       return;
     }
 
-    const chosenLevel: number =
-      spell.level === 0
+    const chosenLevel: number = scrollOverride
+      ? spell.level
+      : spell.level === 0
         ? 0
         : availLevels.includes(spellCastLevels[spell.id] as SpellLevel)
           ? spellCastLevels[spell.id]
           : availLevels[0];
+
+    const effectiveSpellAtkBonus = scrollOverride ? scrollOverride.attackBonus : spellAtkBonus;
+    const effectiveSpellSaveDc = scrollOverride ? scrollOverride.saveDc : spellSaveDc;
 
     const meta5e = resolveSpellMeta5e(spell, chosenLevel, character.level);
     const lockedCombatants = selectedTargetIds
       .map((id) => combat.combatants.find((c) => c.id === id))
       .filter((c): c is Combatant => Boolean(c));
 
-    // Helper that actually consumes slot + action + applies spell effect on finalized targetIds
+    // Helper that actually consumes slot (or scroll) + action + applies spell effect on finalized targetIds
     const executeCast = async (finalTargetIds: string[]) => {
       if (!tryConsumeMyAction(spell.actionCost)) {
         return;
       }
 
-      if (spell.level >= 1) {
+      let spentRegularSlotLvl: number | undefined;
+      let spentPactSlot = false;
+      if (scrollOverride) {
+        consumeInventoryItem(scrollOverride.itemId);
+      } else if (spell.level >= 1) {
         const lvl = chosenLevel as SpellLevel;
         const regularSlot = character.spellSlots[lvl];
         const hasRegular = regularSlot && regularSlot.used < regularSlot.max;
         if (hasRegular) {
+          spentRegularSlotLvl = lvl;
           updateCharacter((prev) => ({
             ...prev,
             spellSlots: {
@@ -2638,6 +2709,7 @@ export const CombatTurnDock: React.FC = () => {
             },
           }));
         } else {
+          spentPactSlot = true;
           updateCharacter((prev) => ({
             ...prev,
             pactSlots: { ...prev.pactSlots, used: prev.pactSlots.used + 1 },
@@ -2768,7 +2840,7 @@ export const CombatTurnDock: React.FC = () => {
           remaining: meta5e.strikeCount,
           total: meta5e.strikeCount,
           isAutoHit,
-          attackBonus: spellAtkBonus,
+          attackBonus: effectiveSpellAtkBonus,
           damageExpr: effectiveDmgExpr || '1d10',
           damageType: spell.damageType || '力场',
           range: { kind: 'ranged', normalFt: meta5e.castRangeFt || 120 },
@@ -2782,6 +2854,108 @@ export const CombatTurnDock: React.FC = () => {
           }（可在队列中逐发指定或切换目标）！`,
         });
         pushToast(`✨ 【${spell.name}】已激活 ${meta5e.strikeCount} 次发射队列，请在上方逐发结算！`, 'gold');
+        return;
+      }
+
+      // ---- C0. V21 TELEPORTATION SPELL (Misty Step 30ft!) ----
+      if (spell.id === 'sp-misty-step' || spell.name.includes('迷踪步')) {
+        const myTok =
+          (myPcCombatant && battleMap
+            ? findTokenForCombatant(myPcCombatant, battleMap.tokens)
+            : undefined) ||
+          battleMap?.tokens.find((t) => t.kind === 'PC' && t.ownerClientId === clientId);
+        if (!myTok) {
+          if (scrollOverride) {
+            updateCharacter((prev) => ({
+              ...prev,
+              inventory: (prev.inventory || []).map((i) =>
+                i.id === scrollOverride.itemId ? { ...i, quantity: i.quantity + 1 } : i
+              ),
+            }));
+          } else if (spentPactSlot) {
+            updateCharacter((prev) => ({
+              ...prev,
+              pactSlots: { ...prev.pactSlots, used: Math.max(0, prev.pactSlots.used - 1) },
+            }));
+          } else if (spentRegularSlotLvl) {
+            const lvl = spentRegularSlotLvl as SpellLevel;
+            updateCharacter((prev) => ({
+              ...prev,
+              spellSlots: {
+                ...prev.spellSlots,
+                [lvl]: { ...prev.spellSlots[lvl], used: Math.max(0, prev.spellSlots[lvl].used - 1) },
+              },
+            }));
+          }
+          if (myPcCombatant && (spell.actionCost === 'bonus' || spell.actionCost === 'action')) {
+            spendTurnEconomy(myPcCombatant.id, spell.actionCost, 1);
+          }
+          pushToast('⚠️ 战棋地图上尚未放置你的角色棋子，请先在地图放置棋子后再施放迷踪步（消耗已退回）！', 'warn');
+          return;
+        }
+        setPendingTeleport({
+          sourceSpellName: `${spell.name}${scrollOverride ? '（卷轴）' : ''}`,
+          maxDistanceFt: 30,
+          tokenId: myTok.id,
+          combatantId: myPcCombatant?.id,
+          refundSlotLevel: spentRegularSlotLvl,
+          refundIsPact: spentPactSlot,
+          refundScrollItemId: scrollOverride?.itemId,
+          refundActionCost:
+            spell.actionCost === 'bonus' || spell.actionCost === 'action'
+              ? spell.actionCost
+              : undefined,
+        });
+        setActiveTab('map');
+        pushToast('✨ 迷踪步就绪！请在战棋地图紫色 30 尺范围内左键点击任意空地瞬间传送！', 'gold');
+        return;
+      }
+
+      // ---- C0.5 V22 5e REVIVIFY (3rd-Level Necromancy, Touch 5ft -> Revives 3-fail Dead/0 HP Ally at 1 HP!) ----
+      if (spell.id === 'sp-revivify' || spell.name.includes('回生术')) {
+        if (!targetId) {
+          pushToast('请先锁定 1 名 5 尺内阵亡或濒死的队友，再施放【回生术】！', 'warn');
+          return;
+        }
+        socket.emit(
+          'combat:revivify',
+          {
+            actorCombatantId: myPcCombatant?.id,
+            actorName: character.name,
+            targetCombatantId: targetId,
+            viaScroll: Boolean(scrollOverride),
+          },
+          (res: { ok: boolean; error?: string }) => {
+            if (!res?.ok) {
+              if (scrollOverride) {
+                updateCharacter((prev) => ({
+                  ...prev,
+                  inventory: (prev.inventory || []).map((i) =>
+                    i.id === scrollOverride.itemId ? { ...i, quantity: i.quantity + 1 } : i
+                  ),
+                }));
+              } else if (spentPactSlot) {
+                updateCharacter((prev) => ({
+                  ...prev,
+                  pactSlots: { ...prev.pactSlots, used: Math.max(0, prev.pactSlots.used - 1) },
+                }));
+              } else if (spentRegularSlotLvl) {
+                const lvl = spentRegularSlotLvl as SpellLevel;
+                updateCharacter((prev) => ({
+                  ...prev,
+                  spellSlots: {
+                    ...prev.spellSlots,
+                    [lvl]: { ...prev.spellSlots[lvl], used: Math.max(0, prev.spellSlots[lvl].used - 1) },
+                  },
+                }));
+              }
+              if (myPcCombatant) spendTurnEconomy(myPcCombatant.id, 'action', 1);
+              pushToast(`🚫 ${res?.error || '回生术施放失败（消耗已退回）'}`, 'error');
+            } else {
+              pushToast(`✨ 【回生术】生效！已成功复活【${targetCmb?.name || '队友'}】（1 HP）！`, 'gold');
+            }
+          }
+        );
         return;
       }
 
@@ -2857,10 +3031,14 @@ export const CombatTurnDock: React.FC = () => {
         });
 
         const spBb = computeBlessBaneRollModifier5e(activeConditions);
+        const spBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
+        const spBonusLabels = [spBb.label || '', ...spBuff.attackLabels].filter(Boolean);
+        const spEffectiveAdv =
+          condEval.mode !== 'normal' ? condEval.mode : spBuff.attackAdvantage || 'normal';
         const hitEntry = await rollDice({
-          expression: `1d20${formatSigned(spellAtkBonus)}${spBb.exprSuffix}`,
-          label: `施放【${spell.name}${castTag}】· 法术攻击${spBb.label ? ` (${spBb.label})` : ''}`,
-          advantage: condEval.mode,
+          expression: `1d20${formatSigned(effectiveSpellAtkBonus)}${spBb.exprSuffix}${spBuff.attackExprSuffix}`,
+          label: `施放【${spell.name}${castTag}${scrollOverride ? ' · 卷轴' : ''}】· 法术攻击${spBonusLabels.length ? ` (${spBonusLabels.join(' / ')})` : ''}`,
+          advantage: spEffectiveAdv,
           senderOverride: character.name,
           meta: {
             isAttack: true,
@@ -2997,17 +3175,17 @@ export const CombatTurnDock: React.FC = () => {
         if (finalTargetIds.length > 0) {
           socket.emit('combat:initiate-save', {
             sourceName: character.name,
-            effectName: `${spell.name}${castTag}`,
+            effectName: `${spell.name}${castTag}${scrollOverride ? '（卷轴）' : ''}`,
             targetCombatantIds: finalTargetIds,
             saveAbility: spell.saveAbility,
-            saveDc: spellSaveDc,
+            saveDc: effectiveSpellSaveDc,
             damageExpr: effectiveDmgExpr,
             damageType: spell.damageType,
             saveHalfOnSuccess: spell.saveHalfOnSuccess,
             applyConditionOnFail: failCond,
           });
           pushToast(
-            `✨ 已对 ${finalTargetIds.length} 个目标发起【${spell.name}${castTag}】豁免（DC ${spellSaveDc}）！`,
+            `✨ 已对 ${finalTargetIds.length} 个目标发起【${spell.name}${castTag}】豁免（DC ${effectiveSpellSaveDc}）！`,
             'gold'
           );
         } else {
@@ -3875,127 +4053,7 @@ export const CombatTurnDock: React.FC = () => {
         </div>
       )}
 
-      {/* Live Server-Triggered Reaction Window Banner (Spells + Class Reactions!) */}
-      {role === 'PL' &&
-        reactionWindow &&
-        canAffordMyAction('reaction') &&
-        !incapState.incapacitated && (() => {
-          const known = character.knownSpells || [];
-          const acts = character.featureActions || [];
-          const isRaging = activeConditions.includes('狂暴');
-          const hasSupDice = (character.resources || []).some(
-            (r) => r.name.includes('卓越骰') && r.current > 0
-          );
-          const spellMatches: Array<{ kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell'; spell: CharacterSpell }> = [];
-          const classMatches: Array<'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'> = [];
-
-          for (const kind of reactionWindow.eligibleSpells) {
-            if (kind === 'shield' || kind === 'absorb_elements' || kind === 'hellish_rebuke' || kind === 'counterspell') {
-              if (isRaging) continue;
-              const sp = known.find((s) =>
-                kind === 'shield'
-                  ? s.id === 'sp-shield' || s.name.includes('护盾术')
-                  : kind === 'absorb_elements'
-                    ? s.id === 'sp-absorb-elements' || s.name.includes('吸收元素')
-                    : kind === 'hellish_rebuke'
-                      ? s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝')
-                      : s.id === 'sp-counterspell' || s.name.includes('法术反制')
-              );
-              if (sp && canAffordSpellSlot(sp)) {
-                spellMatches.push({ kind, spell: sp });
-              }
-            } else if (kind === 'uncanny_dodge') {
-              if (
-                (character.className.includes('游荡者') && character.level >= 5) ||
-                acts.some((a) => a.id === 'rogue-uncanny-dodge')
-              ) {
-                classMatches.push(kind);
-              }
-            } else if (kind === 'deflect_missiles') {
-              if (
-                (character.className.includes('武僧') && character.level >= 3) ||
-                acts.some((a) => a.id === 'monk-deflect-missiles')
-              ) {
-                classMatches.push(kind);
-              }
-            } else if (kind === 'bm_parry') {
-              if (hasSupDice && acts.some((a) => a.id === 'bm-parry')) {
-                classMatches.push(kind);
-              }
-            } else if (kind === 'bm_riposte') {
-              if (hasSupDice && acts.some((a) => a.id === 'bm-riposte')) {
-                classMatches.push(kind);
-              }
-            }
-          }
-          if (spellMatches.length === 0 && classMatches.length === 0) return null;
-          const desc =
-            reactionWindow.triggerKind === 'attack_hit'
-              ? `【${reactionWindow.attackerName}】攻击命中了你（命中 ${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
-              : reactionWindow.triggerKind === 'attack_miss'
-                ? `【${reactionWindow.attackerName}】近战攻击落空（${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
-                : reactionWindow.triggerKind === 'enemy_spell'
-                  ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
-                  : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
-          return (
-            <div className="animate-banner-drop flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/55 bg-sky-950/75 px-4 py-2">
-              <div className="flex items-center gap-2 text-sky-100">
-                <Sparkles className="h-4 w-4 text-gold-300 animate-pulse" />
-                <span className="font-bold">⚡ 反应时机触发！{desc}</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {spellMatches.map(({ kind, spell }) => {
-                  const willDeflect =
-                    kind === 'shield' &&
-                    reactionWindow.attackRollTotal !== undefined &&
-                    reactionWindow.targetAcBefore !== undefined &&
-                    reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 5;
-                  return (
-                    <button
-                      key={kind}
-                      type="button"
-                      onClick={() => handleTriggerReactionSpell(kind, spell)}
-                      className="rounded-lg bg-gradient-to-r from-sky-400 to-gold-400 px-3 py-1 font-extrabold text-obsidian-950 shadow hover:brightness-110"
-                    >
-                      ✨ 施放{spell.name} [反应]
-                      {willDeflect ? ' · 可挡下本次命中！' : ''}
-                      {kind === 'absorb_elements' && reactionWindow.damageAmount
-                        ? ` · 退血+${Math.floor(reactionWindow.damageAmount / 2)}`
-                        : ''}
-                    </button>
-                  );
-                })}
-                {classMatches.map((kind) => {
-                  const lbl =
-                    kind === 'uncanny_dodge'
-                      ? `💨 直觉闪避 [反应] · 退血+${Math.floor((reactionWindow.damageAmount || 0) / 2)}`
-                      : kind === 'deflect_missiles'
-                        ? `🥋 拨挡飞箭 [反应] · 1d10+${calcAbilityMod(character.abilities.dex) + character.level} 减伤`
-                        : kind === 'bm_parry'
-                          ? `⚔️ 战技招架 [反应] · 1d${getSuperiorityDie(character.level)}+${calcAbilityMod(character.abilities.dex)} 减伤`
-                          : `⚔️ 战技反击 [反应] · 耗卓越骰立即反攻`;
-                  return (
-                    <button
-                      key={kind}
-                      type="button"
-                      onClick={() => handleTriggerClassReaction(kind)}
-                      className="rounded-lg bg-gradient-to-r from-amber-400 to-gold-400 px-3 py-1 font-extrabold text-obsidian-950 shadow hover:brightness-110"
-                    >
-                      {lbl}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setReactionWindow(null)}
-                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
-                >
-                  放弃
-                </button>
-              </div>
-            </div>
-          );
-        })()}
+      {/* Reaction windows are rendered globally by <ReactionOverlayBanner /> so they are never hidden when Dock is collapsed! */}
 
       {/* 5e Rule: Incapacitated (Paralyzed / Unconscious / Stunned while HP > 0) locks Actions, Bonus & Reactions! */}
       {role === 'PL' && !collapsed && character.hp.current > 0 && incapState.incapacitated && (
@@ -4270,6 +4328,7 @@ export const CombatTurnDock: React.FC = () => {
               ) : (
               <div className="flex flex-wrap items-stretch gap-2">
                 {character.attacks.map((atk) => {
+                  const profile = resolveWeaponAttackProfile5e(character, atk);
                   const hitBonus = getAttackBonus(atk);
                   const isCrit = Boolean(critAttackIds[atk.id]);
                   const dmg = getAttackDamage(atk, isCrit);
@@ -4288,7 +4347,7 @@ export const CombatTurnDock: React.FC = () => {
                   return (
                     <div
                       key={atk.id}
-                      className={`flex min-w-[205px] max-w-[255px] flex-col justify-between rounded-xl border p-2 transition ${
+                      className={`flex min-w-[215px] max-w-[270px] flex-col justify-between rounded-xl border p-2 transition ${
                         isPendingHitForThis
                           ? 'border-emerald-400 bg-emerald-950/30 shadow-gold'
                           : outOfRange
@@ -4300,7 +4359,7 @@ export const CombatTurnDock: React.FC = () => {
                         <div className="flex items-center justify-between gap-1">
                           <div className="flex items-center gap-1 min-w-0">
                             <span className="truncate font-bold text-slate-100">{atk.name}</span>
-                            {isWeapon && !isCharacterProficientWithWeapon5e(character, atk.name).proficient && (
+                            {isWeapon && !profile.proficient && (
                               <span
                                 title={isCharacterProficientWithWeapon5e(character, atk.name).reason}
                                 className="shrink-0 rounded bg-crimson-900/70 px-1 py-0.5 text-[9px] font-bold text-rose-300"
@@ -4313,7 +4372,67 @@ export const CombatTurnDock: React.FC = () => {
                             {badge.label}
                           </span>
                         </div>
-                        <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400">
+                        {/* 5e Weapon Property & Grip/Finesse Badges */}
+                        {isWeapon && (profile.properties.length > 0 || profile.fightingStyleNotes.length > 0) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            {profile.isVersatile ? (
+                              <button
+                                type="button"
+                                onClick={() => toggleWeaponGrip(atk.sourceItemId || atk.id)}
+                                title={
+                                  profile.canSwitchToTwoHanded
+                                    ? '点击切换单手/双手持握（多用武器）'
+                                    : '副手已持盾或双持，当前锁定为单手持握'
+                                }
+                                className={`rounded border px-1 py-0.5 text-[9px] font-bold transition ${
+                                  profile.gripMode === 'two-handed'
+                                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                                    : 'border-sky-500/40 bg-sky-950/60 text-sky-200 hover:bg-sky-900/60'
+                                }`}
+                              >
+                                {profile.gripMode === 'two-handed' ? '✊双手' : '✋单手'} ⇄
+                              </button>
+                            ) : profile.properties.includes('two-handed') ? (
+                              <span className="rounded bg-amber-950/70 px-1 py-0.5 text-[9px] font-bold text-amber-300">
+                                ✊双手
+                              </span>
+                            ) : (
+                              <span className="rounded bg-obsidian-950 px-1 py-0.5 text-[9px] text-slate-400">
+                                ✋单手
+                              </span>
+                            )}
+                            {profile.isFinesse && (
+                              <button
+                                type="button"
+                                onClick={() => toggleFinesseAbility(atk.sourceItemId || atk.id)}
+                                title="灵巧武器：点击切换使用敏捷(DEX)或力量(STR)"
+                                className="rounded border border-purple-500/45 bg-purple-950/55 px-1 py-0.5 text-[9px] font-bold text-purple-200 hover:bg-purple-900/60"
+                              >
+                                灵巧:{profile.effectiveAbility === 'dex' ? '敏' : '力'} ⇄
+                              </button>
+                            )}
+                            {profile.properties
+                              .filter((p) => p !== 'versatile' && p !== 'two-handed' && p !== 'finesse')
+                              .slice(0, 3)
+                              .map((prop) => (
+                                <span
+                                  key={prop}
+                                  className="rounded bg-obsidian-950 px-1 py-0.5 text-[9px] text-slate-400"
+                                >
+                                  {WEAPON_PROPERTY_LABELS[prop]}
+                                </span>
+                              ))}
+                            {profile.fightingStyleNotes.map((note) => (
+                              <span
+                                key={note}
+                                className="rounded bg-emerald-950/70 px-1 py-0.5 text-[9px] font-bold text-emerald-300"
+                              >
+                                {note}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
                           <span>
                             {parsedRange.kind === 'melee'
                               ? `近战 ${parsedRange.normalFt}尺`
@@ -4325,6 +4444,11 @@ export const CombatTurnDock: React.FC = () => {
                             {dmg} {atk.damageType}
                           </span>
                         </div>
+                        {profile.heavySmallDisadvantage && (
+                          <div className="mt-0.5 text-[10px] font-semibold text-amber-300">
+                            ⚠️ {profile.heavySmallReason}
+                          </div>
+                        )}
                         {rangeCheck.status === 'out_of_range' && (
                           <div className="mt-0.5 text-[10px] font-semibold text-rose-400">
                             🚫 {rangeCheck.reason}
@@ -4360,6 +4484,73 @@ export const CombatTurnDock: React.FC = () => {
                     </div>
                   );
                 })}
+
+                {/* 5e Two-Weapon Fighting Automatic Off-Hand Bonus Attack Card */}
+                {offhandTwfAttack && (() => {
+                  const offProfile = resolveWeaponAttackProfile5e(character, offhandTwfAttack);
+                  const offHit = getAttackBonus(offhandTwfAttack);
+                  const offDmg = getAttackDamage(offhandTwfAttack, false);
+                  const offRange = getPlAttackRangeCheck(offhandTwfAttack);
+                  const offOut = offRange.status === 'out_of_range';
+                  const offCanBonus = canAffordMyAction('bonus');
+                  const unlocked = usedLightMainhandAttackThisTurn || combat.activeTurnIndex < 0;
+                  return (
+                    <div
+                      key={offhandTwfAttack.id}
+                      className={`flex min-w-[215px] max-w-[270px] flex-col justify-between rounded-xl border p-2 transition ${
+                        unlocked && offCanBonus
+                          ? 'border-amber-400/70 bg-amber-950/25'
+                          : 'border-obsidian-800 bg-obsidian-950/60 opacity-75'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-bold text-amber-200">
+                            🗡️ {offhandTwfAttack.name}
+                          </span>
+                          <span className="rounded border border-amber-400/50 bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold text-amber-200">
+                            附赠
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {offProfile.fightingStyleNotes.map((n) => (
+                            <span
+                              key={n}
+                              className="rounded bg-obsidian-950 px-1 py-0.5 text-[9px] text-amber-300"
+                            >
+                              {n}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
+                          <span>近战 5尺 · 双持副手</span>
+                          <span className="font-mono text-rose-300">
+                            {offDmg} {offhandTwfAttack.damageType}
+                          </span>
+                        </div>
+                        {!unlocked && (
+                          <div className="mt-0.5 text-[10px] text-slate-400">
+                            需先用轻型主手武器攻击后解锁
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!unlocked || !offCanBonus || offOut}
+                        onClick={() => handlePlAttackHit(offhandTwfAttack)}
+                        className="mt-2 rounded-lg border border-amber-400/60 bg-amber-500/20 px-2 py-1 font-mono font-bold text-amber-100 hover:bg-amber-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        {!unlocked
+                          ? '等待主手轻型攻击'
+                          : offOut
+                            ? '超出触及'
+                            : !offCanBonus
+                              ? '附赠不足'
+                              : `① 副手命中 ${formatSigned(offHit)}`}
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
               )}
 
@@ -4379,6 +4570,7 @@ export const CombatTurnDock: React.FC = () => {
                         'bm-trip-attack',
                         'bm-disarming-attack',
                         'bm-menacing-attack',
+                        'bm-pushing-attack',
                         'pal-divine-smite',
                         'monk-stunning-strike',
                         'rng-colossus-slayer',
@@ -4525,11 +4717,27 @@ export const CombatTurnDock: React.FC = () => {
                 >
                   协助{primaryTarget ? ` (${primaryTarget.name})` : ''}
                 </button>
+                {activeConditions.includes('倒地') && !incapState.incapacitated && (
+                  <button
+                    type="button"
+                    onClick={() => standUpFromProne()}
+                    title="5e 规则：消耗一半最大移动力从倒地状态站起"
+                    className="rounded-lg border border-amber-400/70 bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-100 hover:bg-amber-500/35"
+                  >
+                    🧍 起身（耗 {Math.ceil((myPcCombatant?.turnEconomy?.maxMovement ?? character.speed) / 2)} 尺移速）
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
                     if (!tryConsumeMyAction('action')) return;
+                    const stealthAdv =
+                      hasCloakOfElvenkind && !eqDerivedStats.stealthDisadvantage
+                        ? 'advantage'
+                        : eqDerivedStats.stealthDisadvantage && !hasCloakOfElvenkind
+                          ? 'disadvantage'
+                          : defaultAdvantage;
                     if (myPcCombatant) {
                       const reliableMin =
                         hasReliableTalent5e(character) && (character.skills.stealth ?? 0) >= 1
@@ -4538,19 +4746,23 @@ export const CombatTurnDock: React.FC = () => {
                       socket.emit('combat:hide-action', {
                         combatantId: myPcCombatant.id,
                         stealthBonus,
+                        advantage: stealthAdv,
                         reliableMinRoll: reliableMin,
                       });
                     } else {
                       rollDice({
                         expression: `1d20${formatSigned(stealthBonus)}`,
                         label: '躲藏 (隐匿检定)',
+                        advantage: stealthAdv,
                         senderOverride: character.name,
                       });
                     }
                   }}
                   className="rounded-lg border border-obsidian-700 bg-obsidian-850 px-2 py-1 text-[11px] text-slate-200 hover:border-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
                 >
-                  躲藏 (隐匿{formatSigned(stealthBonus)})
+                  躲藏 (隐匿{formatSigned(stealthBonus)}
+                  {eqDerivedStats.stealthDisadvantage && !hasCloakOfElvenkind ? '·劣势' : ''}
+                  {hasCloakOfElvenkind && !eqDerivedStats.stealthDisadvantage ? '·优势' : ''})
                 </button>
                 <button
                   type="button"
@@ -4655,6 +4867,322 @@ export const CombatTurnDock: React.FC = () => {
                   </button>
                 )}
               </div>
+
+              {/* V22: 5e Ally Rescue Bar (0 HP Dying / Stabilized / 3-Fail Dead Allies within 5ft Touch!) */}
+              {(() => {
+                const fallenAllies = combat.combatants.filter(
+                  (c) => c.type === 'pc' && c.id !== myPcCombatant?.id && (c.hp ?? 1) <= 0
+                );
+                if (fallenAllies.length === 0) return null;
+                const myTok =
+                  myPcCombatant && battleMap
+                    ? findTokenForCombatant(myPcCombatant, battleMap.tokens)
+                    : undefined;
+                const healersKit = (character.inventory || []).find(
+                  (i) => i.quantity > 0 && i.consumableEffect?.effectType === 'stabilize'
+                );
+                const healPotion = (character.inventory || []).find(
+                  (i) =>
+                    i.quantity > 0 &&
+                    i.consumableEffect?.effectType === 'heal' &&
+                    i.consumableEffect?.isPotion
+                );
+                const revivifySpell = (character.knownSpells || []).find(
+                  (s) => s.id === 'sp-revivify' || s.name.includes('回生术')
+                );
+                const canCastRevivifySlot = Boolean(
+                  revivifySpell && canAffordSpellSlot(revivifySpell)
+                );
+                const revivifyScroll = (character.inventory || []).find(
+                  (i) =>
+                    i.quantity > 0 &&
+                    (i.spellScroll?.spellId === 'sp-revivify' ||
+                      i.spellScroll?.spellName?.includes('回生术'))
+                );
+                const canUseRevivifyScroll = Boolean(
+                  revivifyScroll?.spellScroll &&
+                    evaluateSpellScrollUsability5e(
+                      character,
+                      revivifyScroll.spellScroll,
+                      Boolean(houseRules.anyClassCanUseScrolls)
+                    ).canUse
+                );
+
+                return (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-rose-500/45 bg-crimson-950/35 px-3 py-2 text-[11px]">
+                    <span className="font-bold text-rose-200">🚑 倒地队友救援（5尺触及）：</span>
+                    {fallenAllies.map((ally) => {
+                      const allyTok = battleMap
+                        ? findTokenForCombatant(ally, battleMap.tokens)
+                        : undefined;
+                      const distFt =
+                        myTok && allyTok && battleMap
+                          ? calcTokenDistanceFt(myTok, allyTok, battleMap.gridSize)
+                          : null;
+                      const inTouch = distFt === null || distFt <= 5;
+                      const isDead = (ally.deathSaves?.failures ?? 0) >= 3;
+                      const isStable = Boolean(ally.deathSaves?.stable) && !isDead;
+                      const actOk = canAffordMyAction('action');
+
+                      return (
+                        <div
+                          key={ally.id}
+                          className="flex flex-wrap items-center gap-1.5 rounded-lg border border-obsidian-700 bg-obsidian-950/90 px-2 py-1"
+                        >
+                          <span className="font-bold text-slate-100">
+                            {isDead ? '☠️' : isStable ? '🩹' : '💀'} {ally.name}
+                          </span>
+                          <span
+                            className={`rounded px-1 py-0.5 font-mono text-[10px] ${
+                              isDead
+                                ? 'bg-crimson-900/70 text-rose-200'
+                                : isStable
+                                  ? 'bg-emerald-950 text-emerald-300'
+                                  : 'bg-amber-950 text-amber-200'
+                            }`}
+                          >
+                            {isDead
+                              ? '已阵亡(3败)'
+                              : isStable
+                                ? '已稳定(0HP)'
+                                : `濒死(✓${ally.deathSaves?.successes ?? 0}/✗${ally.deathSaves?.failures ?? 0})`}
+                          </span>
+                          {distFt !== null && (
+                            <span
+                              className={`font-mono text-[10px] ${
+                                inTouch ? 'text-emerald-300' : 'text-rose-400'
+                              }`}
+                            >
+                              {distFt}尺{!inTouch ? '(需移至5尺内)' : ''}
+                            </span>
+                          )}
+
+                          {!isDead && !isStable && (
+                            <button
+                              type="button"
+                              disabled={!actOk || !inTouch}
+                              onClick={() => {
+                                const medBonus = getCharacterSkillBonus5e(character, 'medicine').bonus;
+                                socket.emit(
+                                  'combat:stabilize',
+                                  {
+                                    actorCombatantId: myPcCombatant?.id,
+                                    actorName: character.name,
+                                    targetCombatantId: ally.id,
+                                    medicineBonus: medBonus,
+                                    autoSuccess: false,
+                                  },
+                                  (res: { ok: boolean; stabilized?: boolean; total?: number; error?: string }) => {
+                                    if (!res?.ok) {
+                                      pushToast(`🚫 ${res?.error || '急救失败'}`, 'error');
+                                      return;
+                                    }
+                                    tryConsumeMyAction('action');
+                                    pushToast(
+                                      res.stabilized
+                                        ? `🩹 医药检定 ${res.total} ≥ 10，成功稳定【${ally.name}】伤势！`
+                                        : `❌ 医药检定 ${res.total} < 10，未能止血`,
+                                      res.stabilized ? 'gold' : 'warn'
+                                    );
+                                  }
+                                );
+                              }}
+                              className="rounded-md border border-emerald-400/60 bg-emerald-500/20 px-2 py-0.5 font-bold text-emerald-200 hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              🩹 医药稳伤 (DC10)
+                            </button>
+                          )}
+
+                          {!isDead && !isStable && healersKit && (
+                            <button
+                              type="button"
+                              disabled={!actOk || !inTouch}
+                              onClick={() => {
+                                socket.emit(
+                                  'combat:use-item',
+                                  {
+                                    actorCombatantId: myPcCombatant?.id,
+                                    actorName: character.name,
+                                    targetCombatantId: ally.id,
+                                    itemName: healersKit.name,
+                                    effectType: 'stabilize',
+                                    rangeFt: 5,
+                                  },
+                                  (res: { ok: boolean; error?: string }) => {
+                                    if (!res?.ok) {
+                                      pushToast(`🚫 ${res?.error || '使用治疗包失败'}`, 'error');
+                                      return;
+                                    }
+                                    tryConsumeMyAction('action');
+                                    consumeInventoryItem(healersKit.id);
+                                    pushToast(`🧰 已用治疗包直接稳定【${ally.name}】伤势！`, 'gold');
+                                  }
+                                );
+                              }}
+                              className="rounded-md border border-teal-400/60 bg-teal-500/20 px-2 py-0.5 font-bold text-teal-200 hover:bg-teal-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              🧰 治疗包稳伤 (×{healersKit.quantity})
+                            </button>
+                          )}
+
+                          {!isDead && healPotion && (
+                            <button
+                              type="button"
+                              disabled={!actOk || !inTouch}
+                              onClick={() => {
+                                socket.emit(
+                                  'combat:use-item',
+                                  {
+                                    actorCombatantId: myPcCombatant?.id,
+                                    actorName: character.name,
+                                    targetCombatantId: ally.id,
+                                    itemName: healPotion.name,
+                                    effectType: 'heal',
+                                    diceExpr: healPotion.consumableEffect?.diceExpr || '2d4+2',
+                                    rangeFt: 5,
+                                  },
+                                  (res: { ok: boolean; amount?: number; error?: string }) => {
+                                    if (!res?.ok) {
+                                      pushToast(`🚫 ${res?.error || '喂药失败'}`, 'error');
+                                      return;
+                                    }
+                                    tryConsumeMyAction('action');
+                                    consumeInventoryItem(healPotion.id);
+                                    pushToast(
+                                      `🧪 已喂服【${healPotion.name}】，【${ally.name}】恢复 ${res.amount || ''} HP 苏醒！`,
+                                      'gold'
+                                    );
+                                  }
+                                );
+                              }}
+                              className="rounded-md border border-sky-400/60 bg-sky-500/20 px-2 py-0.5 font-bold text-sky-200 hover:bg-sky-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              🧪 喂{healPotion.name} (×{healPotion.quantity})
+                            </button>
+                          )}
+
+                          {!isDead && houseRules.bg3HelpUpEnabled && (
+                            <button
+                              type="button"
+                              disabled={!actOk || !inTouch}
+                              onClick={() => {
+                                socket.emit(
+                                  'combat:help-up',
+                                  {
+                                    actorCombatantId: myPcCombatant?.id,
+                                    actorName: character.name,
+                                    targetCombatantId: ally.id,
+                                  },
+                                  (res: { ok: boolean; error?: string }) => {
+                                    if (!res?.ok) {
+                                      pushToast(`🚫 ${res?.error || '扶起失败'}`, 'error');
+                                      return;
+                                    }
+                                    tryConsumeMyAction('action');
+                                    pushToast(`🤝 已扶起【${ally.name}】（1 HP 苏醒，仍处于倒地）！`, 'gold');
+                                  }
+                                );
+                              }}
+                              className="rounded-md border border-gold-400/70 bg-gold-500/25 px-2 py-0.5 font-extrabold text-gold-200 hover:bg-gold-500/40 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              🤝 拉起 (1HP · 房规)
+                            </button>
+                          )}
+
+                          {isDead && (
+                            <>
+                              {canCastRevivifySlot && revivifySpell ? (
+                                <button
+                                  type="button"
+                                  disabled={!actOk || !inTouch}
+                                  onClick={() => {
+                                    useVttStore.getState().toggleSelectedTarget(ally.id, false);
+                                    const avail = getAvailableCastLevels(revivifySpell);
+                                    const castLvl = avail[0];
+                                    if (!castLvl) return;
+                                    socket.emit(
+                                      'combat:revivify',
+                                      {
+                                        actorCombatantId: myPcCombatant?.id,
+                                        actorName: character.name,
+                                        targetCombatantId: ally.id,
+                                      },
+                                      (res: { ok: boolean; error?: string }) => {
+                                        if (!res?.ok) {
+                                          pushToast(`🚫 ${res?.error || '回生术失败'}`, 'error');
+                                          return;
+                                        }
+                                        tryConsumeMyAction('action');
+                                        const regularSlot = character.spellSlots[castLvl];
+                                        if (regularSlot && regularSlot.used < regularSlot.max) {
+                                          updateCharacter((prev) => ({
+                                            ...prev,
+                                            spellSlots: {
+                                              ...prev.spellSlots,
+                                              [castLvl]: {
+                                                ...prev.spellSlots[castLvl],
+                                                used: prev.spellSlots[castLvl].used + 1,
+                                              },
+                                            },
+                                          }));
+                                        } else {
+                                          updateCharacter((prev) => ({
+                                            ...prev,
+                                            pactSlots: {
+                                              ...prev.pactSlots,
+                                              used: prev.pactSlots.used + 1,
+                                            },
+                                          }));
+                                        }
+                                        pushToast(`✨ 【回生术】复活了【${ally.name}】(1 HP)！`, 'gold');
+                                      }
+                                    );
+                                  }}
+                                  className="rounded-md bg-gradient-to-r from-gold-500 to-amber-400 px-2.5 py-0.5 font-extrabold text-obsidian-950 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
+                                >
+                                  ✨ 回生术复活 (3环)
+                                </button>
+                              ) : canUseRevivifyScroll && revivifyScroll ? (
+                                <button
+                                  type="button"
+                                  disabled={!actOk || !inTouch}
+                                  onClick={() => {
+                                    socket.emit(
+                                      'combat:revivify',
+                                      {
+                                        actorCombatantId: myPcCombatant?.id,
+                                        actorName: character.name,
+                                        targetCombatantId: ally.id,
+                                        viaScroll: true,
+                                      },
+                                      (res: { ok: boolean; error?: string }) => {
+                                        if (!res?.ok) {
+                                          pushToast(`🚫 ${res?.error || '回生术卷轴失败'}`, 'error');
+                                          return;
+                                        }
+                                        tryConsumeMyAction('action');
+                                        consumeInventoryItem(revivifyScroll.id);
+                                        pushToast(`📜 【回生术卷轴】复活了【${ally.name}】(1 HP)！`, 'gold');
+                                      }
+                                    );
+                                  }}
+                                  className="rounded-md bg-gradient-to-r from-purple-400 to-gold-400 px-2.5 py-0.5 font-extrabold text-obsidian-950 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
+                                >
+                                  📜 回生术卷轴复活
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-rose-300/90">
+                                  须 3 环【回生术】或【回生术卷轴】复活
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </>
           )}
 
@@ -4911,6 +5439,55 @@ export const CombatTurnDock: React.FC = () => {
               (c) => c.type === 'pc' && (c.hp ?? 1) <= 0 && c.id !== myPcCombatant?.id
             );
 
+            const executeUseSpellScroll = async (item: InventoryItem) => {
+              if (!item.spellScroll) return;
+              const scroll = item.spellScroll;
+              const evalRes = evaluateSpellScrollUsability5e(
+                character,
+                scroll,
+                Boolean(houseRules.anyClassCanUseScrolls)
+              );
+              if (!evalRes.canUse) {
+                pushToast(`🚫 ${evalRes.reason || '无法阅读该魔法卷轴'}`, 'error');
+                return;
+              }
+              if (!evalRes.spellPreset) {
+                pushToast(`⚠️ 未在法术库中找到【${scroll.spellName}】的规则数据`, 'warn');
+                return;
+              }
+              const { classes: _ignored, ...spellObj } = evalRes.spellPreset;
+              if (!canAffordMyAction(spellObj.actionCost)) {
+                pushToast('🚫 本回合动作资源不足，无法阅读该卷轴！', 'error');
+                return;
+              }
+              if (evalRes.needsAbilityCheck) {
+                const abMod = calcAbilityMod(character.abilities[evalRes.checkAbility]);
+                const chkEntry = await rollDice({
+                  expression: `1d20${formatSigned(abMod)}`,
+                  label: `高环卷轴阅读检定【${scroll.spellName}】(${evalRes.checkAbility.toUpperCase()} DC ${evalRes.checkDc})`,
+                  senderOverride: character.name,
+                  meta: { dcTarget: evalRes.checkDc },
+                });
+                const total = chkEntry?.roll?.total ?? 0;
+                if (total < evalRes.checkDc) {
+                  tryConsumeMyAction(spellObj.actionCost);
+                  consumeInventoryItem(item.id);
+                  socket.emit('log:system-note', {
+                    title: '魔法卷轴施法失败',
+                    content: `💨【${character.name}】尝试阅读高环卷轴【${scroll.spellName}】但施法属性检定失败（${total} < DC ${evalRes.checkDc}），法术未能成型，卷轴化为灰烬！`,
+                  });
+                  pushToast(`❌ 高环卷轴阅读失败（${total} < DC ${evalRes.checkDc}），卷轴化灰销毁！`, 'error');
+                  return;
+                }
+                pushToast(`✅ 高环卷轴检定通过（${total} ≥ DC ${evalRes.checkDc}）！立即施放【${scroll.spellName}】！`, 'gold');
+              }
+              await handleCastSpell(spellObj, false, {
+                itemId: item.id,
+                saveDc: scroll.saveDc,
+                attackBonus: scroll.attackBonus,
+              });
+            };
+
             const executeUseConsumable = (item: InventoryItem, targetId?: string, isSelfDrink = false) => {
               const eff = item.consumableEffect;
               if (!eff) {
@@ -5006,6 +5583,58 @@ export const CombatTurnDock: React.FC = () => {
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     {consumables.map((item) => {
+                      if (item.spellScroll) {
+                        const evalRes = evaluateSpellScrollUsability5e(
+                          character,
+                          item.spellScroll,
+                          Boolean(houseRules.anyClassCanUseScrolls)
+                        );
+                        const spCost = evalRes.spellPreset?.actionCost || 'action';
+                        const badge = actionCostBadge(spCost);
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex min-w-[215px] max-w-[280px] flex-col justify-between gap-1.5 rounded-xl border border-purple-500/45 bg-purple-950/25 p-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-bold text-purple-200">📜 {item.name}</span>
+                              <span className="rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold-300">
+                                ×{item.quantity}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className={`rounded border px-1 py-0.5 font-bold ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                              <span className="rounded bg-obsidian-950 px-1 py-0.5 font-mono text-sky-300">
+                                DC {item.spellScroll.saveDc} / +{item.spellScroll.attackBonus}
+                              </span>
+                              {evalRes.needsAbilityCheck && (
+                                <span className="rounded bg-amber-950/80 px-1 py-0.5 text-amber-300">
+                                  高环检定DC{evalRes.checkDc}
+                                </span>
+                              )}
+                            </div>
+                            <RichTooltip content={item.summary}>
+                              <div className="line-clamp-2 text-[10px] text-slate-400">
+                                {item.summary}
+                              </div>
+                            </RichTooltip>
+                            <button
+                              type="button"
+                              disabled={!evalRes.canUse || !canAffordMyAction(spCost)}
+                              title={!evalRes.canUse ? evalRes.reason : '不消耗法术位，用完销毁'}
+                              onClick={() => void executeUseSpellScroll(item)}
+                              className="w-full rounded-lg bg-gradient-to-r from-purple-500/80 to-gold-500/85 px-2.5 py-1 text-[11px] font-extrabold text-obsidian-950 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              {!evalRes.canUse
+                                ? '🚫 职业不可阅读'
+                                : `✨ 阅读卷轴施放 [${badge.label}]`}
+                            </button>
+                          </div>
+                        );
+                      }
+
                       const eff = item.consumableEffect;
                       const isAllyItem =
                         eff?.targetDisposition === 'ally' || eff?.targetDisposition === 'self';

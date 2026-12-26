@@ -11,6 +11,7 @@ import {
   MousePointer2,
   Plus,
   Ruler,
+  SlidersHorizontal,
   Swords,
   Trash2,
   ZoomIn,
@@ -48,12 +49,16 @@ export const BattleMapCanvas: React.FC = () => {
     mapPings,
     role,
     clientId,
+    members,
     character,
     selectedTargetIds,
     toggleSelectedTarget,
     clearSelectedTargets,
     aoePlacement,
     setAoePlacement,
+    pendingTeleport,
+    setPendingTeleport,
+    cancelPendingTeleport,
     dmMoveMode,
     setDmMoveMode,
     setBestiaryModalOpen,
@@ -67,6 +72,7 @@ export const BattleMapCanvas: React.FC = () => {
 
   const [tool, setTool] = useState<MapTool>('select');
   const [snapToGrid, setSnapToGrid] = useState(true);
+  const [mapMenuOpen, setMapMenuOpen] = useState(false);
   const [zoom, setZoom] = useState(0.85);
   const [pan, setPan] = useState({ x: 32, y: 24 });
 
@@ -104,6 +110,8 @@ export const BattleMapCanvas: React.FC = () => {
 
   // BG3 Interactive AoE cursor in world coordinates
   const [aoeCursor, setAoeCursor] = useState<{ x: number; y: number } | null>(null);
+  // V21: Misty Step / Teleport cursor in world coordinates
+  const [tpCursor, setTpCursor] = useState<{ x: number; y: number } | null>(null);
 
   const gridSize = battleMap?.gridSize || 64;
 
@@ -208,9 +216,94 @@ export const BattleMapCanvas: React.FC = () => {
     cb(ids);
   };
 
-  // Keyboard shortcuts: R = ruler, V = select, H = pan, Esc = cancel AoE placement
+  // V21: Compute live Misty Step / Teleport preview geometry & occupancy check
+  const teleportState = (() => {
+    if (!pendingTeleport || !battleMap) return null;
+    const tok = battleMap.tokens.find((t) => t.id === pendingTeleport.tokenId);
+    if (!tok) return null;
+    const size = Math.max(1, tok.sizeInCells || 1);
+    const half = (size * gridSize) / 2;
+    const rawPt = tpCursor || { x: tok.x, y: tok.y };
+    const destX = Math.max(half, Math.min(WORLD_W - half, Math.round((rawPt.x - half) / gridSize) * gridSize + half));
+    const destY = Math.max(half, Math.min(WORLD_H - half, Math.round((rawPt.y - half) / gridSize) * gridSize + half));
+    const distPx = Math.hypot(destX - tok.x, destY - tok.y);
+    const distFt = Math.round((distPx / gridSize) * 5);
+    const outOfRange = distFt > pendingTeleport.maxDistanceFt + 2;
+
+    const destColMin = Math.floor((destX - half + 1) / gridSize);
+    const destColMax = destColMin + size - 1;
+    const destRowMin = Math.floor((destY - half + 1) / gridSize);
+    const destRowMax = destRowMin + size - 1;
+    const blocker = battleMap.tokens.find((other) => {
+      if (other.id === tok.id) return false;
+      if (other.isHidden && role !== 'DM') return false;
+      const otherCmb = findCombatantForToken(other, combat.combatants);
+      if (otherCmb && otherCmb.type === 'monster' && isCombatantDead(otherCmb)) return false;
+      const oSize = Math.max(1, other.sizeInCells || 1);
+      const oHalf = (oSize * gridSize) / 2;
+      const oColMin = Math.floor((other.x - oHalf + 1) / gridSize);
+      const oColMax = oColMin + oSize - 1;
+      const oRowMin = Math.floor((other.y - oHalf + 1) / gridSize);
+      const oRowMax = oRowMin + oSize - 1;
+      return !(
+        destColMax < oColMin ||
+        destColMin > oColMax ||
+        destRowMax < oRowMin ||
+        destRowMin > oRowMax
+      );
+    });
+
+    return {
+      tok,
+      destX,
+      destY,
+      distFt,
+      radiusPx: (pendingTeleport.maxDistanceFt / 5) * gridSize,
+      outOfRange,
+      blockerName: blocker?.name,
+      valid: !outOfRange && !blocker,
+    };
+  })();
+
+  const confirmTeleport = () => {
+    if (!pendingTeleport || !teleportState) return;
+    if (teleportState.outOfRange) {
+      pushToast(`🚫 目标格距离 ${teleportState.distFt} 尺，超出 ${pendingTeleport.maxDistanceFt} 尺瞬移范围！`, 'error');
+      return;
+    }
+    if (teleportState.blockerName) {
+      pushToast(`🚫 目标格已被【${teleportState.blockerName}】占据，请选择未占据的空地！`, 'error');
+      return;
+    }
+    socket.emit(
+      'token:teleport',
+      {
+        tokenId: pendingTeleport.tokenId,
+        x: teleportState.destX,
+        y: teleportState.destY,
+        maxDistanceFt: pendingTeleport.maxDistanceFt,
+        spellName: pendingTeleport.sourceSpellName,
+      },
+      (res: { ok: boolean; distanceFt?: number; error?: string }) => {
+        if (res?.ok) {
+          pushToast(`✨ 【${pendingTeleport.sourceSpellName}】瞬移成功（${res.distanceFt ?? teleportState.distFt} 尺，免移动力、免借机）！`, 'gold');
+          setPendingTeleport(null);
+          setTpCursor(null);
+        } else {
+          pushToast(`🚫 ${res?.error || '瞬移失败'}`, 'error');
+        }
+      }
+    );
+  };
+
+  // Keyboard shortcuts: R = ruler, V = select, H = pan, Esc = cancel AoE or Teleport placement
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && useVttStore.getState().pendingTeleport) {
+        useVttStore.getState().cancelPendingTeleport();
+        setTpCursor(null);
+        return;
+      }
       if (e.key === 'Escape' && useVttStore.getState().aoePlacement) {
         useVttStore.getState().setAoePlacement(null);
         setAoeCursor(null);
@@ -258,6 +351,20 @@ export const BattleMapCanvas: React.FC = () => {
 
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
     setContextMenu(null);
+
+    // V21 Misty Step / Teleport Mode: Left-click teleports, Right-click cancels & refunds!
+    if (pendingTeleport) {
+      e.preventDefault();
+      if (e.button === 2) {
+        cancelPendingTeleport();
+        setTpCursor(null);
+        return;
+      }
+      if (e.button === 0) {
+        confirmTeleport();
+        return;
+      }
+    }
 
     // BG3 AoE Placement Mode: Left-click confirms, Right-click cancels!
     if (aoePlacement) {
@@ -352,6 +459,11 @@ export const BattleMapCanvas: React.FC = () => {
   })();
 
   const handleCanvasMouseMove = (e: React.MouseEvent) => {
+    if (pendingTeleport) {
+      const pt = screenToWorld(e.clientX, e.clientY);
+      setTpCursor(pt);
+      return;
+    }
     if (aoePlacement) {
       const pt = screenToWorld(e.clientX, e.clientY);
       setAoeCursor(pt);
@@ -724,19 +836,6 @@ export const BattleMapCanvas: React.FC = () => {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSnapToGrid((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 ${
-              snapToGrid
-                ? 'border-gold-500/40 bg-gold-500/10 text-gold-300'
-                : 'border-obsidian-700 bg-obsidian-950 text-slate-400'
-            }`}
-          >
-            <Magnet className="h-3.5 w-3.5" />
-            吸附网格
-          </button>
-
           {/* Add Token */}
           <button
             type="button"
@@ -754,35 +853,6 @@ export const BattleMapCanvas: React.FC = () => {
 
           {role === 'DM' && (
             <>
-              {/* DM Dual-Mode Movement Toggle: 规则移动 vs 自由场控 */}
-              <div
-                className="inline-flex rounded-lg border border-gold-500/40 bg-obsidian-950 p-0.5"
-                title="规则移动：怪物回合按 5e 移速扣减移动力并触发借机（按住 Ctrl 可临时自由拖拽）；自由场控：随时随意摆放所有棋子"
-              >
-                <button
-                  type="button"
-                  onClick={() => setDmMoveMode('rules')}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold transition ${
-                    dmMoveMode === 'rules'
-                      ? 'bg-emerald-500/25 text-emerald-200'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  ⚔️ 规则移动
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDmMoveMode('free')}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold transition ${
-                    dmMoveMode === 'free'
-                      ? 'bg-gold-500/30 text-gold-200 shadow-gold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  👑 自由场控
-                </button>
-              </div>
-
               <button
                 type="button"
                 onClick={() => setBestiaryModalOpen(true)}
@@ -790,15 +860,6 @@ export const BattleMapCanvas: React.FC = () => {
               >
                 <Plus className="h-3.5 w-3.5" />
                 添加怪物/NPC
-              </button>
-
-              <button
-                type="button"
-                onClick={() => mapUploadRef.current?.click()}
-                className="inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-gold-500/15 px-2.5 py-1 font-semibold text-gold-300 hover:bg-gold-500/25"
-              >
-                <ImagePlus className="h-3.5 w-3.5" />
-                上传地图
               </button>
               <input
                 ref={mapUploadRef}
@@ -811,59 +872,131 @@ export const BattleMapCanvas: React.FC = () => {
           )}
         </div>
 
-        {/* Right Controls: Grid size & Zoom */}
-        <div className="flex items-center gap-2">
-          {role === 'DM' && battleMap && (
-            <div className="flex items-center gap-1.5 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1">
-              <Grid className="h-3.5 w-3.5 text-slate-400" />
-              <span className="text-[11px] text-slate-400">网格</span>
-              <input
-                type="range"
-                min={32}
-                max={120}
-                step={4}
-                value={gridSize}
-                onChange={(e) =>
-                  socket.emit('map:update-config', { gridSize: Number(e.target.value) })
-                }
-                className="w-16 accent-gold-400"
-              />
-              <span className="font-mono text-[10px] text-gold-300">{gridSize}px</span>
+        {/* Right Controls: Compact Map Settings & View Dropdown */}
+        <div className="relative flex items-center gap-1.5">
+          {role === 'DM' && (
+            <button
+              type="button"
+              onClick={() => setDmMoveMode(dmMoveMode === 'rules' ? 'free' : 'rules')}
+              title="点击切换 DM 移动模式（规则移动 / 自由场控）"
+              className={`rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                dmMoveMode === 'free'
+                  ? 'border-gold-400/60 bg-gold-500/20 text-gold-200'
+                  : 'border-emerald-500/40 bg-emerald-950/50 text-emerald-200'
+              }`}
+            >
+              {dmMoveMode === 'free' ? '👑 自由场控' : '⚔️ 规则移动'}
+            </button>
+          )}
+          <span className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-[11px] text-slate-300">
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => setMapMenuOpen((v) => !v)}
+            title="展开地图视角、网格、吸附与底图上传设置"
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold transition ${
+              mapMenuOpen
+                ? 'border-gold-400 bg-gold-500/20 text-gold-200'
+                : 'border-obsidian-700 bg-obsidian-950 text-slate-300 hover:border-gold-500/40 hover:text-gold-200'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            地图设置 ▾
+          </button>
+
+          {mapMenuOpen && (
+            <div className="absolute right-0 top-9 z-40 w-64 space-y-2.5 rounded-xl border border-gold-500/45 bg-obsidian-950 p-3 text-xs shadow-2xl">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-300">棋子吸附网格</span>
+                <button
+                  type="button"
+                  onClick={() => setSnapToGrid((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                    snapToGrid
+                      ? 'border-gold-500/50 bg-gold-500/20 text-gold-200'
+                      : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
+                  }`}
+                >
+                  <Magnet className="h-3 w-3" />
+                  {snapToGrid ? '已开启' : '已关闭'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-slate-300">画布缩放</span>
+                <div className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-900 px-1 py-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.15).toFixed(2))))}
+                    className="p-1 text-slate-300 hover:text-gold-300"
+                    title="缩小"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="w-10 text-center font-mono text-[11px] text-slate-200">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
+                    className="p-1 text-slate-300 hover:text-gold-300"
+                    title="放大"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setZoom(0.85);
+                      setPan({ x: 32, y: 24 });
+                    }}
+                    className="p-1 text-slate-400 hover:text-gold-300"
+                    title="重置视角"
+                  >
+                    <Maximize2 className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+
+              {role === 'DM' && battleMap && (
+                <div className="space-y-1 border-t border-obsidian-800 pt-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="flex items-center gap-1 text-slate-300">
+                      <Grid className="h-3.5 w-3.5 text-slate-400" />
+                      网格大小 (1格=5尺)
+                    </span>
+                    <span className="font-mono text-gold-300">{gridSize}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={32}
+                    max={120}
+                    step={4}
+                    value={gridSize}
+                    onChange={(e) =>
+                      socket.emit('map:update-config', { gridSize: Number(e.target.value) })
+                    }
+                    className="w-full accent-gold-400"
+                  />
+                </div>
+              )}
+
+              {role === 'DM' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    mapUploadRef.current?.click();
+                    setMapMenuOpen(false);
+                  }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-gold-500/45 bg-gold-500/15 py-1.5 font-semibold text-gold-200 hover:bg-gold-500/25"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  上传本地地图底图
+                </button>
+              )}
             </div>
           )}
-
-          <div className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-1.5 py-0.5">
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.15).toFixed(2))))}
-              className="p-1 text-slate-300 hover:text-gold-300"
-              title="缩小"
-            >
-              <ZoomOut className="h-3.5 w-3.5" />
-            </button>
-            <span className="w-10 text-center font-mono text-[11px] text-slate-200">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
-              className="p-1 text-slate-300 hover:text-gold-300"
-              title="放大"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setZoom(0.85);
-                setPan({ x: 32, y: 24 });
-              }}
-              className="p-1 text-slate-400 hover:text-gold-300"
-              title="重置视角"
-            >
-              <Maximize2 className="h-3 w-3" />
-            </button>
-          </div>
         </div>
       </div>
 
@@ -879,6 +1012,44 @@ export const BattleMapCanvas: React.FC = () => {
             className="rounded-md border border-emerald-400/60 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/35"
           >
             切回 ⚔️ 规则移动
+          </button>
+        </div>
+      )}
+
+      {/* V21 Misty Step / Teleport Interactive Banner */}
+      {pendingTeleport && teleportState && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-purple-400/80 bg-gradient-to-r from-purple-950/95 via-obsidian-900 to-sky-950/90 px-3 py-2 text-xs shadow-lg">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded bg-purple-500/30 px-2 py-0.5 font-extrabold text-purple-200 animate-pulse">
+              ✨ 瞬移选点中
+            </span>
+            <span className="font-bold text-white">{pendingTeleport.sourceSpellName}</span>
+            <span className="text-slate-300">
+              （左键点击紫色 {pendingTeleport.maxDistanceFt} 尺范围内任意空地瞬移 · 免移动力、免借机 · 右键/Esc 取消）
+            </span>
+            <span
+              className={`rounded-lg border px-2 py-0.5 font-mono font-bold ${
+                teleportState.valid
+                  ? 'border-emerald-400/60 bg-emerald-950/60 text-emerald-200'
+                  : 'border-rose-400/60 bg-crimson-900/60 text-rose-200'
+              }`}
+            >
+              {teleportState.blockerName
+                ? `❌ 已被【${teleportState.blockerName}】占据`
+                : teleportState.outOfRange
+                  ? `❌ 超出射程 (${teleportState.distFt}/${pendingTeleport.maxDistanceFt} 尺)`
+                  : `✅ 可瞬移 · ${teleportState.distFt} 尺`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              cancelPendingTeleport();
+              setTpCursor(null);
+            }}
+            className="rounded-lg border border-obsidian-600 bg-obsidian-900 px-3 py-1 font-bold text-slate-200 hover:border-rose-400 hover:text-rose-200"
+          >
+            取消并退回消耗 (Esc)
           </button>
         </div>
       )}
@@ -1230,6 +1401,70 @@ export const BattleMapCanvas: React.FC = () => {
             </svg>
           )}
 
+          {/* V21 Misty Step / Teleport 30ft Arcane Range Overlay */}
+          {pendingTeleport && teleportState && (
+            <svg
+              width={WORLD_W}
+              height={WORLD_H}
+              className="pointer-events-none absolute inset-0 z-40"
+            >
+              <circle
+                cx={teleportState.tok.x}
+                cy={teleportState.tok.y}
+                r={teleportState.radiusPx}
+                fill="rgba(168, 85, 247, 0.12)"
+                stroke="#c084fc"
+                strokeWidth={3 / zoom}
+                strokeDasharray={`${10 / zoom} ${6 / zoom}`}
+              />
+              <line
+                x1={teleportState.tok.x}
+                y1={teleportState.tok.y}
+                x2={teleportState.destX}
+                y2={teleportState.destY}
+                stroke={teleportState.valid ? '#c084fc' : '#f43f5e'}
+                strokeWidth={3 / zoom}
+                strokeDasharray={`${6 / zoom} ${4 / zoom}`}
+              />
+              <rect
+                x={teleportState.destX - ((teleportState.tok.sizeInCells || 1) * gridSize) / 2}
+                y={teleportState.destY - ((teleportState.tok.sizeInCells || 1) * gridSize) / 2}
+                width={(teleportState.tok.sizeInCells || 1) * gridSize}
+                height={(teleportState.tok.sizeInCells || 1) * gridSize}
+                rx={8 / zoom}
+                fill={teleportState.valid ? 'rgba(192, 132, 252, 0.32)' : 'rgba(244, 63, 94, 0.32)'}
+                stroke={teleportState.valid ? '#e9d5ff' : '#fda4af'}
+                strokeWidth={2.5 / zoom}
+              />
+              <g transform={`translate(${teleportState.destX}, ${teleportState.destY - 26 / zoom})`}>
+                <rect
+                  x={-72 / zoom}
+                  y={-13 / zoom}
+                  width={144 / zoom}
+                  height={24 / zoom}
+                  rx={6 / zoom}
+                  fill="#0b0d14"
+                  stroke={teleportState.valid ? '#c084fc' : '#f43f5e'}
+                  strokeWidth={1.6 / zoom}
+                />
+                <text
+                  textAnchor="middle"
+                  dominantBaseline="middle"
+                  fill={teleportState.valid ? '#e9d5ff' : '#fda4af'}
+                  fontSize={11 / zoom}
+                  fontWeight="bold"
+                  fontFamily="monospace"
+                >
+                  {teleportState.blockerName
+                    ? '格子被占据'
+                    : teleportState.outOfRange
+                      ? `超距 ${teleportState.distFt}尺`
+                      : `✨ 瞬移 ${teleportState.distFt}尺`}
+                </text>
+              </g>
+            </svg>
+          )}
+
           {/* PL Combat Movement Trajectory Line & Live Cost Bubble */}
           {plDragMovePreview && (
             <svg
@@ -1421,42 +1656,67 @@ export const BattleMapCanvas: React.FC = () => {
                 type="button"
                 onClick={() => {
                   const tok = contextMenu.token;
+                  if (tok.kind === 'PC') {
+                    const matchedMember = tok.ownerClientId
+                      ? members.find((m) => m.clientId === tok.ownerClientId)
+                      : members.find(
+                          (m) =>
+                            m.role === 'PL' &&
+                            (m.characterSummary?.name === tok.name || m.nickname === tok.name)
+                        );
+                    const sum = matchedMember?.characterSummary;
+                    socket.emit('combat:add-combatant', {
+                      name: sum?.name || tok.name,
+                      type: 'pc',
+                      ownerClientId: matchedMember?.clientId || tok.ownerClientId,
+                      initBonus: sum?.initBonus ?? 0,
+                      hp: sum?.hp ?? 10,
+                      maxHp: sum?.maxHp ?? 10,
+                      ac: sum?.ac ?? 12,
+                      speed: sum?.speed ?? 30,
+                      rollNow: true,
+                      isHidden: false,
+                    });
+                    pushToast(
+                      `已将玩家角色【${sum?.name || tok.name}】（HP ${sum?.hp ?? '?'}/${sum?.maxHp ?? '?'} · AC ${sum?.ac ?? '?'}）加入先攻并掷骰！`,
+                      'gold'
+                    );
+                    setContextMenu(null);
+                    return;
+                  }
+
                   const srdPreset = findSrdMonsterById(tok.monsterPresetId);
                   const modEnt = tok.entityId
                     ? module?.entities.find((e) => e.id === tok.entityId)
-                    : undefined;
+                    : module?.entities.find(
+                        (e) =>
+                          e.name === tok.name ||
+                          e.name === tok.name.replace(/\s*#?\d+\s*$/, '').trim()
+                      );
                   const resolvedSb =
                     srdPreset
                       ? { ...srdPreset, name: tok.name }
                       : modEnt
                         ? buildStatBlockFromEntity(modEnt)
-                        : tok.kind !== 'PC'
-                          ? resolveMonsterStatBlock({
-                              id: tok.id,
-                              name: tok.name,
-                              initBonus: 1,
-                            })
-                          : undefined;
+                        : resolveMonsterStatBlock({
+                            id: tok.id,
+                            name: tok.name,
+                          });
                   socket.emit('combat:add-combatant', {
                     name: tok.name,
-                    type:
-                      tok.kind === 'Monster'
-                        ? 'monster'
-                        : tok.kind === 'NPC'
-                          ? 'npc'
-                          : 'pc',
+                    type: tok.kind === 'NPC' ? 'npc' : 'monster',
                     entityId: tok.entityId,
-                    initBonus: resolvedSb?.initBonus ?? 1,
-                    hp: resolvedSb?.hp ?? 10,
-                    maxHp: resolvedSb?.hp ?? 10,
-                    ac: resolvedSb?.ac ?? 13,
-                    speed: resolvedSb?.speed ?? 30,
+                    initBonus: resolvedSb.initBonus,
+                    hp: resolvedSb.hp,
+                    maxHp: resolvedSb.hp,
+                    ac: resolvedSb.ac,
+                    speed: resolvedSb.speed,
                     statBlock: resolvedSb,
                     rollNow: true,
                     isHidden: tok.isHidden,
                   });
                   pushToast(
-                    `已按 5e 图鉴数据将【${tok.name}】（HP ${resolvedSb?.hp ?? 10} / AC ${resolvedSb?.ac ?? 13}）加入先攻并掷骰`,
+                    `已按 5e 图鉴数据将【${tok.name}】（HP ${resolvedSb.hp} / AC ${resolvedSb.ac}）加入先攻并掷骰`,
                     'gold'
                   );
                   setContextMenu(null);

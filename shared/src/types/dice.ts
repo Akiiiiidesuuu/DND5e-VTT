@@ -49,6 +49,7 @@ export interface LogEntry {
     onFailCondition?: string;
     onSuccessRemoveCondition?: string;
     // Target combat automation fields
+    attackerCombatantId?: string;
     targetCombatantId?: string;
     targetCombatantIds?: string[];
     targetName?: string;
@@ -68,6 +69,8 @@ export interface LogEntry {
     conditionAdvNote?: string;
     critThreshold?: number;
     reliableMinRoll?: number;
+    /** 5e Great Weapon Fighting: reroll 1 or 2 once on two-handed melee weapon damage dice */
+    gwfReroll12?: boolean;
     pushDistanceFt?: number;
     lifestealActorId?: string;
     reduceMaxHp?: boolean;

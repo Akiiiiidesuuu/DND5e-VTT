@@ -2,17 +2,22 @@ import React, { useState } from 'react';
 import {
   ArrowUpCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Crosshair,
   Crown,
   Eye,
   Link2,
   LogOut,
+  MoreHorizontal,
   Settings,
   Shield,
+  Sparkles,
   Users,
   UserX,
 } from 'lucide-react';
+import { evaluateCustomBuffModifiers5e } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 import { InitiativeTracker } from '../combat/InitiativeTracker';
@@ -27,10 +32,13 @@ export const LeftSidebar: React.FC = () => {
     toggleSelectedTarget,
     setRoomSettingsOpen,
     setInspectedPlayerClientId,
+    setDmBuffTarget,
     leaveRoom,
     pushToast,
   } = useVttStore();
   const [copiedKey, setCopiedKey] = useState<'code' | 'url' | null>(null);
+  const [membersCollapsed, setMembersCollapsed] = useState(false);
+  const [memberMenuId, setMemberMenuId] = useState<string | null>(null);
   const [kickConfirmClientId, setKickConfirmClientId] = useState<string | null>(null);
   const [kickRemoveAssets, setKickRemoveAssets] = useState(true);
 
@@ -110,18 +118,28 @@ export const LeftSidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* Online Members */}
-      <div className="border-b border-obsidian-700/70 px-3 py-2.5">
-        <div className="mb-1.5 flex items-center justify-between text-xs">
+      {/* Online Members (Collapsible) */}
+      <div className="border-b border-obsidian-700/70 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setMembersCollapsed((v) => !v)}
+          className="flex w-full items-center justify-between text-xs hover:text-gold-200"
+        >
           <span className="flex items-center gap-1.5 font-bold text-slate-300">
+            {membersCollapsed ? (
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            )}
             <Users className="h-3.5 w-3.5 text-gold-400" />
             在线成员
           </span>
           <span className="font-mono text-[11px] text-slate-400">
             {members.filter((m) => m.online).length} / {members.length}
           </span>
-        </div>
-        <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
+        </button>
+        {!membersCollapsed && (
+        <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-0.5">
           {members.map((m) => {
             const pcCombatant =
               m.role === 'PL'
@@ -168,7 +186,17 @@ export const LeftSidebar: React.FC = () => {
                             </span>
                           ) : null}
                           HP {m.characterSummary.hp}/{m.characterSummary.maxHp} · AC{' '}
-                          {m.characterSummary.ac + (m.characterSummary.tempAcBonus || 0)}
+                          {m.characterSummary.ac +
+                            (m.characterSummary.tempAcBonus || 0) +
+                            evaluateCustomBuffModifiers5e(m.characterSummary.customBuffs).acBonus}
+                          {(m.characterSummary.customBuffs?.length || 0) > 0 && (
+                            <span
+                              title={(m.characterSummary.customBuffs || []).map((b) => b.name).join('、')}
+                              className="ml-1 text-emerald-300"
+                            >
+                              ✨{m.characterSummary.customBuffs!.length}
+                            </span>
+                          )}
                           {m.characterSummary.hp <= 0 && m.characterSummary.deathSaves ? (
                             <span className="ml-1 text-rose-300">
                               {m.characterSummary.deathSaves.failures >= 3
@@ -189,85 +217,110 @@ export const LeftSidebar: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setInspectedPlayerClientId(m.clientId)}
-                            title="查阅该 PL 完整实时角色卡"
+                            title="打开 DM 角色管理与赏赐台（改属性/技能/法术/发物品）"
                             className="rounded p-1 text-sky-300 transition hover:bg-obsidian-800 hover:text-sky-200"
                           >
-                            <Eye className="h-3 w-3" />
+                            <Eye className="h-3.5 w-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              getSocket().emit(
-                                'dm:grant-level-up',
-                                { targetClientId: m.clientId, delta: 1 },
-                                (res: { ok: boolean; error?: string }) => {
-                                  if (res?.ok) {
-                                    pushToast(
-                                      `⬆️ 已向【${m.characterSummary?.name || m.nickname}】授予 +1 次升级！`,
-                                      'gold'
-                                    );
-                                  } else {
-                                    pushToast(res?.error || '发放失败', 'error');
-                                  }
-                                }
-                              )
-                            }
-                            title={`授予 +1 次升级机会（当前可升 ${m.levelUpQuota || 0} 次）`}
-                            className="inline-flex items-center gap-0.5 rounded p-1 text-emerald-300 transition hover:bg-obsidian-800 hover:text-emerald-200"
-                          >
-                            <ArrowUpCircle className="h-3 w-3" />
-                            {(m.levelUpQuota || 0) > 0 && (
-                              <span className="font-mono text-[9px] font-bold">
-                                {m.levelUpQuota}
-                              </span>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              if (pcCombatant) {
-                                toggleSelectedTarget(pcCombatant.id, e.shiftKey);
-                              } else {
-                                getSocket().emit(
-                                  'combat:add-all-online-pcs',
-                                  { clientId: m.clientId },
-                                  (res: { ok: boolean; combatantId?: string }) => {
-                                    if (res?.ok && res.combatantId) {
-                                      toggleSelectedTarget(res.combatantId, e.shiftKey);
-                                      pushToast(
-                                        `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
-                                        'gold'
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setMemberMenuId(memberMenuId === m.clientId ? null : m.clientId)
+                              }
+                              title="更多玩家操作（锁定/Buff/升级/踢出）"
+                              className={`rounded p-1 transition ${
+                                memberMenuId === m.clientId
+                                  ? 'bg-gold-500/25 text-gold-200'
+                                  : 'text-slate-400 hover:bg-obsidian-800 hover:text-gold-300'
+                              }`}
+                            >
+                              <MoreHorizontal className="h-3.5 w-3.5" />
+                            </button>
+                            {memberMenuId === m.clientId && (
+                              <div className="absolute right-0 top-7 z-30 w-40 rounded-xl border border-gold-500/40 bg-obsidian-950 p-1 text-[11px] shadow-2xl">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    if (pcCombatant) {
+                                      toggleSelectedTarget(pcCombatant.id, e.shiftKey);
+                                    } else {
+                                      getSocket().emit(
+                                        'combat:add-all-online-pcs',
+                                        { clientId: m.clientId },
+                                        (res: { ok: boolean; combatantId?: string }) => {
+                                          if (res?.ok && res.combatantId) {
+                                            toggleSelectedTarget(res.combatantId, e.shiftKey);
+                                            pushToast(
+                                              `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
+                                              'gold'
+                                            );
+                                          }
+                                        }
                                       );
                                     }
-                                  }
-                                );
-                              }
-                            }}
-                            title={
-                              pcCombatant
-                                ? '点击锁定此 PL 为目标（Shift+点击可多选 AoE）'
-                                : '一键将该 PL 拉入先攻并锁定为目标'
-                            }
-                            className={`rounded p-1 transition ${
-                              isTargeted
-                                ? 'bg-crimson-600 text-white'
-                                : 'text-slate-400 hover:bg-obsidian-800 hover:text-rose-300'
-                            }`}
-                          >
-                            <Crosshair className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setKickConfirmClientId(
-                                kickConfirmClientId === m.clientId ? null : m.clientId
-                              )
-                            }
-                            title="将该 PL 移出房间"
-                            className="rounded p-1 text-slate-500 transition hover:bg-crimson-900/50 hover:text-rose-300"
-                          >
-                            <UserX className="h-3 w-3" />
-                          </button>
+                                    setMemberMenuId(null);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
+                                >
+                                  <Crosshair className="h-3.5 w-3.5 text-rose-300" />
+                                  {isTargeted ? '取消锁定目标' : '锁定为目标'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDmBuffTarget({
+                                      combatantId: pcCombatant?.id,
+                                      targetClientId: m.clientId,
+                                      name: m.characterSummary?.name || m.nickname,
+                                    });
+                                    setMemberMenuId(null);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
+                                >
+                                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                                  施加预设 / DIY Buff
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    getSocket().emit(
+                                      'dm:grant-level-up',
+                                      { targetClientId: m.clientId, delta: 1 },
+                                      (res: { ok: boolean; error?: string }) => {
+                                        if (res?.ok) {
+                                          pushToast(
+                                            `⬆️ 已向【${m.characterSummary?.name || m.nickname}】授予 +1 次升级！`,
+                                            'gold'
+                                          );
+                                        } else {
+                                          pushToast(res?.error || '发放失败', 'error');
+                                        }
+                                      }
+                                    );
+                                    setMemberMenuId(null);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
+                                >
+                                  <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-300" />
+                                  授予 +1 升级
+                                  {(m.levelUpQuota || 0) > 0 ? ` (${m.levelUpQuota})` : ''}
+                                </button>
+                                <div className="my-1 border-t border-obsidian-800" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setKickConfirmClientId(m.clientId);
+                                    setMemberMenuId(null);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
+                                >
+                                  <UserX className="h-3.5 w-3.5" />
+                                  移出房间
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         </>
                       )}
                     </>
@@ -277,6 +330,7 @@ export const LeftSidebar: React.FC = () => {
               );
           })}
         </div>
+        )}
 
         {/* Inline DM Kick Confirmation Strip */}
         {role === 'DM' && kickConfirmClientId && (() => {

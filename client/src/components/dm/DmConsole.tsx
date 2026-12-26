@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   BellRing,
   BookOpen,
@@ -9,13 +10,16 @@ import {
   EyeOff,
   GitBranch,
   Map as MapIcon,
+  RotateCcw,
   ScrollText,
+  Search,
   Send,
   Shield,
   Skull,
   Sparkles,
   Swords,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   SAMPLE_GOBLIN_MODULE,
@@ -87,8 +91,63 @@ export const DmConsole: React.FC = () => {
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(activeSceneId);
+  const [sceneHistory, setSceneHistory] = useState<string[]>([]);
+  const [activeSceneHistory, setActiveSceneHistory] = useState<string[]>([]);
+  const [sceneSearch, setSceneSearch] = useState('');
+  const [focusTrigger, setFocusTrigger] = useState(0);
   const [editingScene, setEditingScene] = useState(false);
   const [inspectEntity, setInspectEntity] = useState<ModuleEntity | null>(null);
+
+  const navigateToScene = (nextId: string, opts?: { focus?: boolean; skipHistory?: boolean }) => {
+    if (!nextId) return;
+    if (!opts?.skipHistory && selectedSceneId && selectedSceneId !== nextId) {
+      setSceneHistory((prev) => [...prev.slice(-24), selectedSceneId]);
+    }
+    setSelectedSceneId(nextId);
+    if (opts?.focus) {
+      setFocusTrigger((n) => n + 1);
+    }
+  };
+
+  const handleGoBackScene = () => {
+    if (!module || sceneHistory.length === 0) return;
+    const validHistory = sceneHistory.filter((id) => module.scenes.some((s) => s.id === id));
+    if (validHistory.length === 0) {
+      setSceneHistory([]);
+      return;
+    }
+    const prevId = validHistory[validHistory.length - 1];
+    setSceneHistory(validHistory.slice(0, -1));
+    setSelectedSceneId(prevId);
+    setFocusTrigger((n) => n + 1);
+  };
+
+  const matchedScenes = useMemo(() => {
+    if (!module) return [];
+    const q = sceneSearch.trim().toLowerCase();
+    if (!q) return [];
+    return module.scenes.filter((s) => {
+      if (s.title.toLowerCase().includes(q)) return true;
+      if (s.chapter.toLowerCase().includes(q)) return true;
+      if (s.readAloud.toLowerCase().includes(q)) return true;
+      if (s.dmSecrets.toLowerCase().includes(q)) return true;
+      const entNames = s.linkedEntityIds
+        .map((id) => module.entities.find((e) => e.id === id)?.name || '')
+        .join(' ')
+        .toLowerCase();
+      return entNames.includes(q);
+    });
+  }, [module, sceneSearch]);
+
+  const prevSceneInHistory =
+    module && sceneHistory.length > 0
+      ? module.scenes.find((s) => s.id === sceneHistory[sceneHistory.length - 1]) || null
+      : null;
+
+  const prevActiveSceneInHistory =
+    module && activeSceneHistory.length > 0
+      ? module.scenes.find((s) => s.id === activeSceneHistory[activeSceneHistory.length - 1]) || null
+      : null;
 
   // Sync selectedSceneId when activeSceneId or module loads
   useEffect(() => {
@@ -193,16 +252,27 @@ export const DmConsole: React.FC = () => {
     socket.emit('dm:scene-set-status', { sceneId, status });
   };
 
-  const handleOneClickSwitchSceneAndMap = (sceneId: string, jumpToMapTab = false) => {
+  const handleOneClickSwitchSceneAndMap = (sceneId: string, jumpToMapTab = false, skipActiveHistory = false) => {
+    if (!skipActiveHistory && activeSceneId && activeSceneId !== sceneId) {
+      setActiveSceneHistory((prev) => [...prev.slice(-14), activeSceneId]);
+    }
     socket.emit('dm:scene-activate', {
       sceneId,
       switchMap: true,
       spawnPresetTokens: true,
       keepPcTokens: true,
     });
-    setSelectedSceneId(sceneId);
+    navigateToScene(sceneId, { focus: true });
     pushToast('已切换场景与战棋地图（预设怪物已默认设为隐藏）', 'gold');
     if (jumpToMapTab) setActiveTab('map');
+  };
+
+  const handleRevertRoomMapToPrevScene = () => {
+    if (!prevActiveSceneInHistory) return;
+    const targetId = prevActiveSceneInHistory.id;
+    setActiveSceneHistory((prev) => prev.slice(0, -1));
+    handleOneClickSwitchSceneAndMap(targetId, false, true);
+    pushToast(`↩️ 已将全员场景与地图回退至【${prevActiveSceneInHistory.title}】！`, 'gold');
   };
 
   const handleSendReadAloud = () => {
@@ -334,7 +404,62 @@ export const DmConsole: React.FC = () => {
                 <GitBranch className="h-4 w-4" />
                 可视化剧情分支树（Story Flow）
               </span>
-              <span className="text-[10px] text-slate-400">点击节点查看 · 点圆圈打勾标记</span>
+              <span className="text-[10px] text-slate-400">共 {module.scenes.length} 幕</span>
+            </div>
+
+            {/* V21: Real-Time Scene Search Bar */}
+            <div className="border-b border-obsidian-800 bg-obsidian-950/90 px-3 py-2 space-y-1.5">
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={sceneSearch}
+                  onChange={(e) => setSceneSearch(e.target.value)}
+                  placeholder="搜索场景标题、章节、NPC/怪物、朗读或秘闻..."
+                  className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder:text-slate-500 focus:border-gold-400 focus:outline-none"
+                />
+                {sceneSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSceneSearch('')}
+                    className="absolute right-2 rounded p-0.5 text-slate-400 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+              {sceneSearch.trim() && (
+                <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-gold-500/30 bg-obsidian-900/95 p-1.5">
+                  {matchedScenes.length === 0 ? (
+                    <div className="px-2 py-1 text-[11px] text-slate-500">
+                      未找到包含“{sceneSearch.trim()}”的场景
+                    </div>
+                  ) : (
+                    matchedScenes.map((sc) => (
+                      <button
+                        key={sc.id}
+                        type="button"
+                        onClick={() => navigateToScene(sc.id, { focus: true })}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] transition ${
+                          sc.id === selectedSceneId
+                            ? 'bg-gold-500/20 text-gold-200 font-bold'
+                            : 'text-slate-200 hover:bg-obsidian-800'
+                        }`}
+                      >
+                        <span className="truncate">
+                          <span className="mr-1.5 text-[10px] text-gold-400">[{sc.chapter}]</span>
+                          {sc.title}
+                        </span>
+                        {sc.id === activeSceneId && (
+                          <span className="shrink-0 rounded bg-emerald-500/20 px-1 text-[9px] text-emerald-300">
+                            进行中
+                          </span>
+                        )}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
 
             {module.meta.dmNotes && (
@@ -349,7 +474,10 @@ export const DmConsole: React.FC = () => {
                 scenes={module.scenes}
                 selectedSceneId={selectedSceneId}
                 activeSceneId={activeSceneId}
-                onSelectScene={(id) => setSelectedSceneId(id)}
+                matchedSceneIds={matchedScenes.map((s) => s.id)}
+                hasActiveSearch={Boolean(sceneSearch.trim())}
+                focusTrigger={focusTrigger}
+                onSelectScene={(id) => navigateToScene(id)}
                 onToggleComplete={handleToggleSceneStatus}
               />
             </div>
@@ -379,18 +507,45 @@ export const DmConsole: React.FC = () => {
                     </h3>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setEditingScene((v) => !v)}
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-semibold ${
-                      editingScene
-                        ? 'border-gold-400 bg-gold-500/20 text-gold-300'
-                        : 'border-obsidian-700 bg-obsidian-900 text-slate-300 hover:text-gold-300'
-                    }`}
-                  >
-                    <Edit3 className="h-3.5 w-3.5" />
-                    {editingScene ? '完成文本微调' : '微调本幕文本'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!prevSceneInHistory}
+                      onClick={handleGoBackScene}
+                      title={
+                        prevSceneInHistory
+                          ? `返回上次查看的场景：${prevSceneInHistory.title}`
+                          : '暂无上一场景浏览记录'
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-500/45 bg-sky-950/50 px-2.5 py-1.5 font-semibold text-sky-200 hover:bg-sky-900/60 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      返回上一场景
+                    </button>
+                    {prevActiveSceneInHistory && (
+                      <button
+                        type="button"
+                        onClick={handleRevertRoomMapToPrevScene}
+                        title={`将全员当前场景与战棋地图一起回退到：${prevActiveSceneInHistory.title}`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-950/45 px-2.5 py-1.5 font-semibold text-amber-200 hover:bg-amber-900/55"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        回退全员地图
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setEditingScene((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-semibold ${
+                        editingScene
+                          ? 'border-gold-400 bg-gold-500/20 text-gold-300'
+                          : 'border-obsidian-700 bg-obsidian-900 text-slate-300 hover:text-gold-300'
+                      }`}
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      {editingScene ? '完成文本微调' : '微调本幕文本'}
+                    </button>
+                  </div>
                 </div>
 
                 {/* One-Click Stage Controls */}
@@ -624,7 +779,7 @@ export const DmConsole: React.FC = () => {
                           type="button"
                           onClick={() => {
                             handleToggleSceneStatus(currentScene.id, 'completed');
-                            setSelectedSceneId(br.targetSceneId);
+                            navigateToScene(br.targetSceneId, { focus: true });
                           }}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-gold-500/50 bg-gold-500/15 px-3.5 py-2 font-semibold text-gold-200 transition hover:bg-gold-500/30"
                         >
