@@ -265,6 +265,7 @@ export const DmOverrideModal: React.FC = () => {
                 <option value="none">无掩体</option>
                 <option value="half">🧱 半掩体 (+2 AC/敏豁)</option>
                 <option value="three_quarters">🏰 四分之三掩体 (+5 AC/敏豁)</option>
+                <option value="total">🛡️ 全身掩体 (不可直接指定目标)</option>
               </select>
             </label>
             <label className="space-y-1">

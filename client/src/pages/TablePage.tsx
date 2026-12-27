@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BellRing,
+  BookOpen,
   Crown,
   Map as MapIcon,
   PanelLeftClose,
@@ -9,8 +10,12 @@ import {
   PanelRightOpen,
   PanelTopOpen,
   UserCircle2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
+import { formatGameClock5e } from '@dnd-vtt/shared';
 import { useVttStore } from '../stores/useVttStore';
+import { ambientAudioEngine } from '../utils/ambientAudioEngine';
 import { LeftSidebar } from '../components/layout/LeftSidebar';
 import { RightSidebar } from '../components/layout/RightSidebar';
 import { BattleMapCanvas } from '../components/map/BattleMapCanvas';
@@ -22,14 +27,42 @@ import { BestiaryPickerModal } from '../components/dm/BestiaryPickerModal';
 import { DmBuffModal } from '../components/dm/DmBuffModal';
 import { DmOverrideModal } from '../components/dm/DmOverrideModal';
 import { DmPlayerSheetModal } from '../components/dm/DmPlayerSheetModal';
+import { DmToolboxModal } from '../components/dm/DmToolboxModal';
 import { RoomSettingsModal } from '../components/dm/RoomSettingsModal';
 import { CombatTurnDock } from '../components/combat/CombatTurnDock';
 import { ReactionOverlayBanner } from '../components/combat/ReactionOverlayBanner';
 import { HandoutAndOverlays } from '../components/handout/HandoutModal';
 
 export const TablePage: React.FC = () => {
-  const { role, activeTab, setActiveTab, setCharacterDrawerOpen, setRequestCheckModalOpen } =
-    useVttStore();
+  const {
+    role,
+    activeTab,
+    setActiveTab,
+    setCharacterDrawerOpen,
+    setRequestCheckModalOpen,
+    setDmToolboxOpen,
+    gameClock,
+    ambientAudio,
+    localAudioMuted,
+    setLocalAudioMuted,
+  } = useVttStore();
+
+  useEffect(() => {
+    ambientAudioEngine.sync(
+      ambientAudio.presetId,
+      ambientAudio.playing,
+      ambientAudio.volume,
+      localAudioMuted
+    );
+  }, [ambientAudio.presetId, ambientAudio.playing, ambientAudio.volume, localAudioMuted]);
+
+  useEffect(() => {
+    return () => {
+      ambientAudioEngine.stop();
+    };
+  }, []);
+
+  const clockLabel = formatGameClock5e(gameClock).formatted;
 
   const [leftWidth, setLeftWidth] = useState(290);
   const [rightWidth, setRightWidth] = useState(340);
@@ -86,8 +119,8 @@ export const TablePage: React.FC = () => {
       {/* Center Stage: Top Tabs + Active View */}
       <main className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
         {/* Top Tab Navigation Bar */}
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-gold-600/30 bg-obsidian-900/95 px-2.5">
-          <div className="flex items-center gap-1.5">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-gold-600/30 bg-obsidian-900/95 px-2.5 overflow-x-auto">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => setLeftCollapsed((v) => !v)}
@@ -101,31 +134,31 @@ export const TablePage: React.FC = () => {
               )}
             </button>
 
-            <nav className="ml-1 flex items-center gap-1 rounded-xl border border-obsidian-700/80 bg-obsidian-950 p-1">
+            <nav className="ml-0.5 flex items-center gap-1 rounded-xl border border-obsidian-700/80 bg-obsidian-950 p-1 whitespace-nowrap">
               <button
                 type="button"
                 onClick={() => setActiveTab('map')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
                   activeTab === 'map'
                     ? 'bg-gold-500/20 text-gold-300 border border-gold-500/40'
                     : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
-                <MapIcon className="h-3.5 w-3.5" />
-                2D 战棋地图
+                <MapIcon className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden xl:inline">2D </span>战棋地图
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveTab('character')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
                   activeTab === 'character'
                     ? 'bg-gold-500/20 text-gold-300 border border-gold-500/40'
                     : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
-                <UserCircle2 className="h-3.5 w-3.5" />
-                完整人物卡
+                <UserCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden xl:inline">完整</span>人物卡
               </button>
 
               {/* Strictly DM-Only Tab */}
@@ -133,20 +166,53 @@ export const TablePage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setActiveTab('dm')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
                     activeTab === 'dm'
                       ? 'bg-gradient-to-r from-gold-600/35 to-amber-600/25 text-gold-300 border border-gold-400/60 shadow-gold'
                       : 'text-gold-400/80 hover:text-gold-300'
                   }`}
                 >
-                  <Crown className="h-3.5 w-3.5" />
-                  DM 模组控制台
+                  <Crown className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden xl:inline">DM </span>模组控制台
                 </button>
               )}
             </nav>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+            {/* Compact Clock + Audio Mute + DM Toolbox / 5e Screen Pill */}
+            <button
+              type="button"
+              onClick={() => setDmToolboxOpen(true)}
+              title={
+                role === 'DM'
+                  ? '打开 DM 跑团工具箱（遭遇计算器、分赃、群体/对抗/盲骰检定、巢穴动作、吞咽、时钟、氛围音、5e 帷幕）'
+                  : '查看冒险时钟、氛围音与 5e 规则速查表'
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-obsidian-950 px-2.5 py-1.5 text-xs font-bold text-amber-200 transition hover:border-gold-400 hover:text-gold-200"
+            >
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-gold-400" />
+              <span>{role === 'DM' ? '工具箱' : '5e速查'}</span>
+              <span className="hidden font-mono text-[10px] text-slate-400 2xl:inline">
+                {clockLabel}
+              </span>
+            </button>
+
+            {ambientAudio.playing && ambientAudio.presetId !== 'none' && (
+              <button
+                type="button"
+                onClick={() => setLocalAudioMuted(!localAudioMuted)}
+                title={localAudioMuted ? '点击恢复房间氛围音' : '点击本地静音氛围音'}
+                className={`rounded-lg border p-1.5 transition ${
+                  localAudioMuted
+                    ? 'border-rose-500/50 bg-crimson-950/50 text-rose-300'
+                    : 'border-purple-400/50 bg-purple-950/50 text-purple-200 animate-pulse'
+                }`}
+              >
+                {localAudioMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              </button>
+            )}
+
             {/* DM One-Click Request Check Button */}
             {role === 'DM' && (
               <button
@@ -223,6 +289,7 @@ export const TablePage: React.FC = () => {
       <DmOverrideModal />
       <DmBuffModal />
       <DmPlayerSheetModal />
+      <DmToolboxModal />
       <RoomSettingsModal />
     </div>
   );

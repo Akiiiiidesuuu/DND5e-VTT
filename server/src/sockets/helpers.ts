@@ -1,5 +1,20 @@
 import type { Server, Socket } from 'socket.io';
-import type { Combatant, ConditionTag, LogEntry, MemberRole, ServerRoomState } from '@dnd-vtt/shared';
+import {
+  calcTokenDistanceFt,
+  computeHealthTier,
+  findTokenForCombatant,
+  getCharacterFeatsAndInvocations5e,
+  getCharacterFightingStyles5e,
+  getPaladinAuraBonus5e,
+  INCAPACITATING_CONDITIONS,
+  isTokenInsideHazardZone5e,
+  type CharacterSheet,
+  type Combatant,
+  type ConditionTag,
+  type LogEntry,
+  type MemberRole,
+  type ServerRoomState,
+} from '@dnd-vtt/shared';
 import {
   sanitizeCombatForRole,
   sanitizeMapForRole,
@@ -209,6 +224,93 @@ export function clearConcentrationLinks(
       if (tgt.type === 'pc' && tgt.ownerClientId) {
         syncMemberFromCombatant(io, room, tgt, { broadcast: false });
         membersTouched = true;
+        const m = room.members[tgt.ownerClientId];
+        if (m?.socketId) {
+          io.to(m.socketId).emit('character:buffs-synced', { customBuffs: tgt.customBuffs });
+        }
+      }
+      continue;
+    }
+    // V25: Shield of Faith concentration break -> remove +2 AC customBuff!
+    if (link.condition === '信仰护盾') {
+      const before = (tgt.customBuffs || []).length;
+      tgt.customBuffs = (tgt.customBuffs || []).filter((b) => !/信仰护盾/.test(b.name));
+      if (tgt.customBuffs.length !== before) {
+        clearedDescriptions.push(`${tgt.name}【信仰护盾 (AC +2) 消散】`);
+        if (tgt.type === 'pc' && tgt.ownerClientId) {
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          membersTouched = true;
+          const m = room.members[tgt.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:buffs-synced', { customBuffs: tgt.customBuffs });
+          }
+        }
+      }
+      continue;
+    }
+    // V25: Slow concentration break -> clear slowedActive & buff
+    if (link.condition === '缓慢') {
+      if (tgt.slowedActive) {
+        tgt.slowedActive = false;
+        tgt.customBuffs = (tgt.customBuffs || []).filter((b) => !/缓慢术/.test(b.name));
+        clearedDescriptions.push(`${tgt.name}【缓慢术结束】`);
+        if (tgt.type === 'pc' && tgt.ownerClientId) {
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          membersTouched = true;
+          const m = room.members[tgt.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:buffs-synced', { customBuffs: tgt.customBuffs });
+          }
+        }
+      }
+      continue;
+    }
+    // V25: Banishment concentration break -> return from demiplane
+    if (link.condition === '放逐') {
+      if (tgt.banished) {
+        tgt.banished = false;
+        tgt.conditions = tgt.conditions.filter((c) => c !== '失能');
+        clearedDescriptions.push(`${tgt.name}【从异位面回归战场】`);
+        if (tgt.type === 'pc' && tgt.ownerClientId) {
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          membersTouched = true;
+        }
+      }
+      continue;
+    }
+    // V25: Polymorph concentration break -> revert beast form
+    if (link.condition === '变形') {
+      if (tgt.wildShapeForm) {
+        const oldName = tgt.wildShapeForm.name;
+        tgt.wildShapeForm = null;
+        const tok = findTokenForCombatant(tgt, room.battleMap.tokens);
+        if (tok && tok.sizeInCells !== 1) {
+          tok.sizeInCells = 1;
+          broadcastMap(io, room);
+        }
+        clearedDescriptions.push(`${tgt.name}【解除变形术（${oldName}）】`);
+        if (tgt.type === 'pc' && tgt.ownerClientId) {
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          membersTouched = true;
+          const m = room.members[tgt.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:wild-shape-updated', { form: null });
+          }
+        }
+      }
+      continue;
+    }
+    // V25+V26.1: Persistent Hazard Zone linked to concentration -> remove from map & resync Silence!
+    if (link.condition === '场地' && link.hazardZoneId) {
+      const zones = room.battleMap.hazardZones || [];
+      const found = zones.find((z) => z.id === link.hazardZoneId);
+      if (found) {
+        room.battleMap.hazardZones = zones.filter((z) => z.id !== link.hazardZoneId);
+        broadcastMap(io, room);
+        if (found.silences) {
+          resyncSilenceZones(io, room);
+        }
+        clearedDescriptions.push(`场地领域【${found.name}】消散`);
       }
       continue;
     }
@@ -243,5 +345,254 @@ export function clearConcentrationLinks(
       senderRole: 'DM',
       content: `💨【${caster.name}】${reason || '专注中断'}，已自动解除关联效果：${clearedDescriptions.join('、')}！`,
     });
+  }
+}
+
+/**
+ * V25: Enforces 5e Exhaustion Lv.4 (Max HP halved) and Lv.6 (Immediate Death) on a combatant
+ * and restores base maxHp when exhaustion drops below 4!
+ */
+export function applyExhaustionLevelEffects(
+  io: Server,
+  room: ServerRoomState,
+  c: Combatant,
+  nextLevel: number
+): void {
+  const clamped = Math.max(0, Math.min(6, Math.floor(nextLevel)));
+  c.exhaustion = clamped;
+  if (clamped > 0 && !c.conditions.includes('力竭')) {
+    c.conditions = [...c.conditions, '力竭'];
+  } else if (clamped === 0) {
+    c.conditions = c.conditions.filter((t) => t !== '力竭');
+  }
+
+  // Lv.4+: Max HP halved (PHB p.291)
+  if (clamped >= 4 && c.maxHp !== undefined) {
+    if (c.baseMaxHpBeforeExhaustion === undefined) {
+      c.baseMaxHpBeforeExhaustion = c.maxHp;
+    }
+    const halvedMax = Math.max(1, Math.floor(c.baseMaxHpBeforeExhaustion / 2));
+    c.maxHp = halvedMax;
+    if (c.hp !== undefined && c.hp > halvedMax) {
+      c.hp = halvedMax;
+    }
+    c.healthTier = computeHealthTier(c.hp ?? halvedMax, halvedMax);
+  } else if (clamped < 4 && c.baseMaxHpBeforeExhaustion !== undefined) {
+    c.maxHp = c.baseMaxHpBeforeExhaustion;
+    c.baseMaxHpBeforeExhaustion = undefined;
+    c.healthTier = computeHealthTier(c.hp ?? c.maxHp, c.maxHp);
+  }
+
+  // Lv.6: Immediate Death (PHB p.291)
+  if (clamped >= 6) {
+    c.hp = 0;
+    c.healthTier = 'dead';
+    if (c.type === 'pc') {
+      c.deathSaves = { successes: 0, failures: 3, stable: false };
+      if (!c.conditions.includes('昏迷')) c.conditions = [...c.conditions, '昏迷'];
+      if (!c.conditions.includes('倒地')) c.conditions = [...c.conditions, '倒地'];
+    }
+    clearConcentrationLinks(io, room, c, '因 6 级力竭身亡');
+    appendLog(io, room, {
+      id: `exh6-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: c.isHidden ? 'dm' : 'public',
+      senderName: '力竭结算',
+      senderRole: 'DM',
+      content: `☠️【${c.name}】承受 6 级【力竭】，体力彻底耗尽当场身亡！`,
+    });
+  }
+
+  syncMemberFromCombatant(io, room, c, { broadcast: false });
+  if (c.type === 'pc' && c.ownerClientId) {
+    const m = room.members[c.ownerClientId];
+    if (m?.socketId) {
+      io.to(m.socketId).emit('character:hp-synced', {
+        hp: c.hp ?? 0,
+        maxHp: c.maxHp,
+        tempHp: c.tempHp ?? 0,
+        conditions: c.conditions,
+        exhaustion: c.exhaustion,
+        delta: 0,
+        reason: clamped >= 6 ? '6 级力竭身亡' : clamped >= 4 ? '4 级力竭：最大 HP 减半' : '力竭等级同步',
+      });
+    }
+  }
+}
+
+/**
+ * V25: Computes highest conscious Paladin Aura of Protection (+CHA saves) &
+ * Aura of Courage (immune to Frightened) covering `target` within 10ft (30ft at Lv.18)!
+ */
+export function getNearbyPaladinAura(
+  room: ServerRoomState,
+  target: Combatant
+): { saveBonus: number; courageImmuneFear: boolean; sourceName?: string } {
+  const targetIsParty = target.type !== 'monster';
+  const tTok = findTokenForCombatant(target, room.battleMap.tokens);
+  let bestBonus = 0;
+  let courageImmuneFear = false;
+  let sourceName: string | undefined;
+
+  for (const c of room.combat.combatants) {
+    if (!c.paladinAura || c.paladinAura.saveBonus <= 0) continue;
+    const palIsParty = c.type !== 'monster';
+    if (palIsParty !== targetIsParty) continue;
+    if ((c.hp ?? 0) <= 0 || c.banished) continue;
+    if (c.conditions.some((cond) => INCAPACITATING_CONDITIONS.includes(cond))) continue;
+
+    let inRange = c.id === target.id;
+    if (!inRange && tTok) {
+      const pTok = findTokenForCombatant(c, room.battleMap.tokens);
+      if (pTok) {
+        const dist = calcTokenDistanceFt(pTok, tTok, room.battleMap.gridSize);
+        inRange = dist <= c.paladinAura.radiusFt;
+      }
+    }
+    if (!inRange) continue;
+
+    if (c.paladinAura.saveBonus > bestBonus) {
+      bestBonus = c.paladinAura.saveBonus;
+      sourceName = c.name;
+    }
+    if (c.paladinAura.courageImmuneFear) {
+      courageImmuneFear = true;
+    }
+  }
+  return { saveBonus: bestBonus, courageImmuneFear, sourceName };
+}
+
+/**
+ * V25: Automatically releases any grapple where forced movement / teleport separated
+ * the grappled target outside the grappler's melee reach (PHB p.195).
+ */
+export function releaseOutOfReachGrapples(
+  io: Server,
+  room: ServerRoomState,
+  movedCombatantId: string
+): void {
+  const g = Math.max(16, room.battleMap.gridSize || 50);
+  let changed = false;
+  for (const c of room.combat.combatants) {
+    if (!c.grappledBy?.combatantId) continue;
+    if (c.id !== movedCombatantId && c.grappledBy.combatantId !== movedCombatantId) continue;
+    const grappler = room.combat.combatants.find((x) => x.id === c.grappledBy?.combatantId);
+    if (!grappler) continue;
+    const cTok = findTokenForCombatant(c, room.battleMap.tokens);
+    const gTok = findTokenForCombatant(grappler, room.battleMap.tokens);
+    if (!cTok || !gTok) continue;
+    const reach = grappler.meleeReachFt || 5;
+    const dist = calcTokenDistanceFt(cTok, gTok, g);
+    if (dist > reach) {
+      c.grappledBy = undefined;
+      c.conditions = c.conditions.filter((t) => t !== '被擒抱');
+      syncMemberFromCombatant(io, room, c, { broadcast: false });
+      if (c.type === 'pc' && c.ownerClientId) {
+        const m = room.members[c.ownerClientId];
+        if (m?.socketId) {
+          io.to(m.socketId).emit('character:condition-delta', {
+            add: [],
+            remove: ['被擒抱'],
+            conditions: c.conditions,
+          });
+        }
+      }
+      appendLog(io, room, {
+        id: `grp-brk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: c.isHidden ? 'dm' : 'public',
+        senderName: '擒抱解除',
+        senderRole: 'DM',
+        content: `🔓【${c.name}】脱离了【${grappler.name}】的触及范围（${dist} 尺 > ${reach} 尺），【被擒抱】自动解除！`,
+      });
+      changed = true;
+    }
+  }
+  if (changed) {
+    broadcastCombat(io, room);
+    broadcastMembers(io, room);
+  }
+}
+
+/**
+ * V25: Populates Tier-2 passive/reaction flags (Paladin Aura, Sentinel, PAM,
+ * Protection Fighting Style, Heavy Armor Master, Barbarian Lv.11 Relentless Rage)
+ * onto a PC Combatant from its CharacterSheet (used both on sync-sheet AND on combat entry).
+ */
+export function syncCombatantSheetTraits(c: Combatant, sheet?: CharacterSheet): void {
+  if (!sheet || c.type !== 'pc') return;
+  const feats = getCharacterFeatsAndInvocations5e(sheet);
+  const styles = getCharacterFightingStyles5e(sheet);
+  const hasShield = (sheet.inventory || []).some((i) => i.equipped && i.kind === 'shield');
+  const hasHeavyArmor = (sheet.inventory || []).some(
+    (i) => i.equipped && i.kind === 'armor' && i.armorCategory === 'heavy'
+  );
+  const palAuraBonus = getPaladinAuraBonus5e(sheet);
+  c.paladinAura =
+    palAuraBonus > 0
+      ? {
+          saveBonus: palAuraBonus,
+          radiusFt: sheet.level >= 18 ? 30 : 10,
+          courageImmuneFear: sheet.level >= 10,
+        }
+      : undefined;
+  c.hasSentinelFeat = feats.sentinel;
+  c.hasPamFeat = feats.pam;
+  c.hasProtectionStyle = styles.protection && hasShield;
+  c.hasHeavyArmorMaster =
+    feats.heavyArmorMaster && (hasHeavyArmor || (sheet.inventory || []).length === 0);
+  c.isBarbarian11Plus = /野蛮人|barbarian/i.test(sheet.className || '') && sheet.level >= 11;
+}
+
+/**
+ * V26.1: Re-evaluates '沉默' condition across all combatants whenever a Silence Hazard Zone
+ * is added or removed so creatures are never left permanently silenced!
+ */
+export function resyncSilenceZones(io: Server, room: ServerRoomState): void {
+  const silenceZones = (room.battleMap.hazardZones || []).filter((z) => z.silences);
+  let changed = false;
+  for (const c of room.combat.combatants) {
+    const cTok = findTokenForCombatant(c, room.battleMap.tokens);
+    const inSilence =
+      Boolean(cTok) &&
+      silenceZones.some((z) =>
+        isTokenInsideHazardZone5e(cTok!, z, room.battleMap, room.combat.combatants)
+      );
+    const hasSilence = c.conditions.includes('沉默');
+    if (inSilence && !hasSilence) {
+      c.conditions = [...c.conditions, '沉默'];
+      syncMemberFromCombatant(io, room, c, { broadcast: false });
+      changed = true;
+      if (c.type === 'pc' && c.ownerClientId) {
+        const m = room.members[c.ownerClientId];
+        if (m?.socketId) {
+          io.to(m.socketId).emit('character:condition-delta', {
+            add: ['沉默'],
+            remove: [],
+            conditions: c.conditions,
+          });
+        }
+      }
+    } else if (!inSilence && hasSilence) {
+      c.conditions = c.conditions.filter((t) => t !== '沉默');
+      syncMemberFromCombatant(io, room, c, { broadcast: false });
+      changed = true;
+      if (c.type === 'pc' && c.ownerClientId) {
+        const m = room.members[c.ownerClientId];
+        if (m?.socketId) {
+          io.to(m.socketId).emit('character:condition-delta', {
+            add: [],
+            remove: ['沉默'],
+            conditions: c.conditions,
+          });
+        }
+      }
+    }
+  }
+  if (changed) {
+    broadcastCombat(io, room);
+    broadcastMembers(io, room);
   }
 }

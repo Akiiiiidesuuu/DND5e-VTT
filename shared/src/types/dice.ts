@@ -77,6 +77,22 @@ export interface LogEntry {
     repellingPushFt?: number;
     /** V24: Marks roll as a spellcast (breaks regular Invisibility) */
     isSpellCast?: boolean;
+    /** V25: Non-lethal melee knockout (PHB p.198): drops creature to 0 HP unconscious & stable instead of dead */
+    nonLethal?: boolean;
+    /** V25: Marks roll as an Opportunity Attack (Sentinel feat sets target movement to 0 on hit!) */
+    isOpportunityAttack?: boolean;
+    /** V25: Attacker has Sentinel feat (stops mover on OA hit) */
+    sentinelStopMove?: boolean;
+    /** V25: Sorcerer Subtle Spell (cannot be Counterspelled) */
+    subtleSpell?: boolean;
+    /** V25: Sorcerer Careful Spell (allies auto-succeed on AoE save) */
+    carefulSpell?: boolean;
+    /** V25: Attack/spell came from a Paladin with Improved Divine Smite (+1d8 radiant) */
+    isMeleeWeapon?: boolean;
+    /** V26 Tier-3: Blind roll submitted by PL (result delivered ONLY to DM) */
+    isBlindRoll?: boolean;
+    /** V26 Tier-3: Group Check ID linked to this roll */
+    groupCheckId?: string;
     pushDistanceFt?: number;
     lifestealActorId?: string;
     reduceMaxHp?: boolean;

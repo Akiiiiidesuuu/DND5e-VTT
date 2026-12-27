@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   CheckCircle2,
   Crosshair,
@@ -23,13 +23,17 @@ import {
   extractSingleWeaponDie5e,
   findTokenForCombatant,
   formatSigned,
+  getBrutalCriticalExtraDice5e,
   getChampionCritThreshold5e,
   getCharacterFeatsAndInvocations5e,
   getRacialPassives5e,
   getSuperiorityDie,
+  hasImprovedDivineSmite5e,
+  inferAttackRangeFt,
   isAttackMagicalOrSilvered5e,
   isCombatantDead,
   isCreatureUndeadOrFiend5e,
+  resolveWeaponAttackProfile5e,
   type AbilityKey,
   type Combatant,
   type ConditionTag,
@@ -51,6 +55,9 @@ export const TargetSelectorBar: React.FC<{
     clearSelectedTargets,
     pushToast,
   } = useVttStore();
+
+  const [smiteSlotKey, setSmiteSlotKey] = useState<string>('');
+  const [nonLethalStrike, setNonLethalStrike] = useState(false);
 
   const socket = getSocket();
 
@@ -248,6 +255,9 @@ export const PendingActionStrip: React.FC = () => {
     pushToast,
   } = useVttStore();
 
+  const [smiteSlotKey, setSmiteSlotKey] = useState<string>('');
+  const [nonLethalStrike, setNonLethalStrike] = useState(false);
+
   const socket = getSocket();
 
   const hasActiveBuffs = Boolean(
@@ -265,6 +275,9 @@ export const PendingActionStrip: React.FC = () => {
   const hasSupDie = Boolean(supRes && supRes.current > 0);
   const kiRes = character.resources.find((r) => r.name.includes('气点'));
   const hasKi = Boolean(kiRes && kiRes.current > 0);
+  const luckyRes = character.resources.find((r) => r.name.includes('幸运点'));
+  const hasLuckyPoint = Boolean(luckyRes && luckyRes.current > 0);
+  const { absorbElementsCharge } = useVttStore();
   const hasFeature = (id: string) => (character.featureActions || []).some((f) => f.id === id);
 
   const myPcCombatant =
@@ -494,15 +507,29 @@ export const PendingActionStrip: React.FC = () => {
     }
   };
 
-  const findLowestAvailableSpellSlot = (): { kind: 'regular' | 'pact'; level: SpellLevel } | null => {
-    for (const lvl of [1, 2, 3, 4, 5] as SpellLevel[]) {
+  const getAvailableSmiteSlots = (): Array<{ kind: 'regular' | 'pact'; level: SpellLevel; key: string; label: string }> => {
+    const list: Array<{ kind: 'regular' | 'pact'; level: SpellLevel; key: string; label: string }> = [];
+    for (const lvl of [1, 2, 3, 4, 5, 6, 7, 8, 9] as SpellLevel[]) {
       const slot = character.spellSlots[lvl];
-      if (slot && slot.used < slot.max) return { kind: 'regular', level: lvl };
+      if (slot && slot.used < slot.max) {
+        list.push({
+          kind: 'regular',
+          level: lvl,
+          key: `regular:${lvl}`,
+          label: `${lvl}环 (${slot.max - slot.used}/${slot.max})`,
+        });
+      }
     }
     if (character.pactSlots.max > 0 && character.pactSlots.used < character.pactSlots.max) {
-      return { kind: 'pact', level: Math.min(5, character.pactSlots.level) as SpellLevel };
+      const pLvl = character.pactSlots.level as SpellLevel;
+      list.push({
+        kind: 'pact',
+        level: pLvl,
+        key: `pact:${pLvl}`,
+        label: `契约${pLvl}环 (${character.pactSlots.max - character.pactSlots.used}/${character.pactSlots.max})`,
+      });
     }
-    return null;
+    return list;
   };
 
   // Roll Damage for Confirmed Hit Attack (Step 2 of Two-Step Gated Flow!)
@@ -514,17 +541,21 @@ export const PendingActionStrip: React.FC = () => {
     let baseExpr = effectiveCrit
       ? doubleDamageDiceExpression(pendingHitAttack.damageExpr)
       : pendingHitAttack.damageExpr;
-    // 5e Half-Orc Savage Attacks: melee weapon critical hit adds +1 extra weapon damage die!
+    // 5e Half-Orc Savage Attacks (+1 die) & Barbarian Lv.9/13/17 Brutal Critical (+1/+2/+3 dice)!
     if (
       effectiveCrit &&
       pendingHitAttack.actorKind === 'pc' &&
       pendingHitAttack.isWeaponAttack &&
-      pendingHitAttack.isMelee &&
-      getRacialPassives5e(character.race).savageAttacks
+      pendingHitAttack.isMelee
     ) {
-      const savageDie = extractSingleWeaponDie5e(pendingHitAttack.damageExpr);
-      if (savageDie) {
-        baseExpr = `${baseExpr}+${savageDie}`;
+      const singleDie = extractSingleWeaponDie5e(pendingHitAttack.damageExpr);
+      if (singleDie) {
+        const extraDiceCount =
+          (getRacialPassives5e(character.race).savageAttacks ? 1 : 0) +
+          getBrutalCriticalExtraDice5e(character);
+        for (let k = 0; k < extraDiceCount; k++) {
+          baseExpr = `${baseExpr}+${singleDie}`;
+        }
       }
     }
     const riderExpr = pendingHitAttack.riderExtraDice
@@ -565,8 +596,10 @@ export const PendingActionStrip: React.FC = () => {
         gwfReroll12: Boolean(pendingHitAttack.gwfEligible),
         isMagicalOrSilvered: isAttackMagicalOrSilvered5e(
           pendingHitAttack.attackName,
-          pendingHitAttack.damageType
+          pendingHitAttack.damageType,
+          pendingHitAttack.actorKind === 'pc' ? character : undefined
         ),
+        nonLethal: Boolean(pendingHitAttack.isMelee && nonLethalStrike),
         lifestealActorId:
           pendingHitAttack.lifesteal === 'all' ? pendingHitAttack.actorId : undefined,
         saveAbility: hasBatchFollowupSave ? undefined : saveAbility,
@@ -636,11 +669,105 @@ export const PendingActionStrip: React.FC = () => {
       setSneakAttackUsedThisTurn(true);
     }
 
+    // V25: Separate Elemental Damage Roll for Absorb Elements (+Nd6 own damage type!)
+    if (
+      pendingHitAttack.actorKind === 'pc' &&
+      pendingHitAttack.isMelee &&
+      absorbElementsCharge?.extraDice
+    ) {
+      const absExpr = effectiveCrit
+        ? doubleDamageDiceExpression(absorbElementsCharge.extraDice)
+        : absorbElementsCharge.extraDice;
+      await rollDice({
+        expression: absExpr,
+        label: `吸收元素附魔 · ${effectiveCrit ? '重击' : ''}${absorbElementsCharge.damageType}伤害`,
+        advantage: 'normal',
+        senderOverride: pendingHitAttack.actorName,
+        consumeInspiration: false,
+        meta: {
+          isCritDamage: effectiveCrit,
+          attackerCombatantId: pendingHitAttack.actorId,
+          targetCombatantId: pendingHitAttack.targetId,
+          applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
+          damageType: absorbElementsCharge.damageType,
+          isMagicalOrSilvered: true,
+        },
+      });
+    }
+
+    // V25: Paladin Lv.11 Improved Divine Smite (+1d8 Radiant on every melee weapon hit!)
+    if (
+      pendingHitAttack.actorKind === 'pc' &&
+      pendingHitAttack.isWeaponAttack &&
+      pendingHitAttack.isMelee &&
+      hasImprovedDivineSmite5e(character)
+    ) {
+      const idsExpr = effectiveCrit ? '2d8' : '1d8';
+      await rollDice({
+        expression: idsExpr,
+        label: `精通至圣斩 · ${effectiveCrit ? '重击' : ''}光耀伤害`,
+        advantage: 'normal',
+        senderOverride: pendingHitAttack.actorName,
+        consumeInspiration: false,
+        meta: {
+          isCritDamage: effectiveCrit,
+          attackerCombatantId: pendingHitAttack.actorId,
+          targetCombatantId: pendingHitAttack.targetId,
+          applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
+          damageType: '光耀',
+          isMagicalOrSilvered: true,
+        },
+      });
+    }
+
+    // V25: Great Weapon Master (PHB p.167): Melee Weapon Crit or Killing Blow unlocks 1 Bonus Action melee strike!
+    if (
+      pendingHitAttack.actorKind === 'pc' &&
+      pendingHitAttack.isWeaponAttack &&
+      pendingHitAttack.isMelee &&
+      getCharacterFeatsAndInvocations5e(character).gwm
+    ) {
+      const targetBefore = pendingHitAttack.targetId
+        ? combat.combatants.find((c) => c.id === pendingHitAttack.targetId)
+        : undefined;
+      const estimatedKilled = Boolean(
+        targetBefore &&
+          targetBefore.hp !== undefined &&
+          primaryRollEntry?.roll?.total !== undefined &&
+          targetBefore.hp > 0 &&
+          targetBefore.hp - primaryRollEntry.roll.total <= 0
+      );
+      if (effectiveCrit || estimatedKilled) {
+        const meleeAtk = (character.attacks || []).find((a) => a.attackType === 'melee');
+        if (meleeAtk) {
+          const prof = resolveWeaponAttackProfile5e(character, meleeAtk);
+          const dmgStr =
+            prof.effectiveDamageBonus === 0
+              ? prof.effectiveDamageDiceExpr
+              : `${prof.effectiveDamageDiceExpr}${formatSigned(prof.effectiveDamageBonus)}`;
+          setActiveStrikeQueue({
+            id: `gwm-cleave-${Date.now()}`,
+            kind: 'frenzy',
+            label: `巨武器大师顺劈 [附赠] · ${meleeAtk.name}`,
+            remaining: 1,
+            total: 1,
+            attackBonus: prof.effectiveAttackBonus,
+            damageExpr: dmgStr,
+            damageType: meleeAtk.damageType,
+            range: inferAttackRangeFt(meleeAtk),
+            isMelee: true,
+            isWeaponAttack: true,
+          });
+          pushToast('🔥 巨武器大师（重击/击杀）触发！已解锁 1 次附赠动作顺劈攻击！', 'gold');
+        }
+      }
+    }
+
     setCritAttack(pendingHitAttack.attackId, false);
-    // V24: Consume one-shot Absorb Elements bonus melee charge upon dealing melee damage!
     if (pendingHitAttack.actorKind === 'pc' && pendingHitAttack.isMelee) {
       setAbsorbElementsCharge(null);
     }
+    setNonLethalStrike(false);
     setPendingHitAttack(null);
   };
 
@@ -812,7 +939,9 @@ export const PendingActionStrip: React.FC = () => {
   const maneuverDc =
     8 + pb + Math.max(calcAbilityMod(character.abilities.str), calcAbilityMod(character.abilities.dex));
   const monkKiDc = 8 + pb + calcAbilityMod(character.abilities.wis);
-  const smiteSlot = role === 'PL' && hasFeature('pal-divine-smite') ? findLowestAvailableSpellSlot() : null;
+  const availableSmiteSlots = role === 'PL' && hasFeature('pal-divine-smite') ? getAvailableSmiteSlots() : [];
+  const smiteSlot =
+    availableSmiteSlots.find((s) => s.key === smiteSlotKey) || availableSmiteSlots[0] || null;
   const sneakDiceCount = Math.ceil(character.level / 2);
 
   return (
@@ -980,33 +1109,117 @@ export const PendingActionStrip: React.FC = () => {
                 </button>
               )}
 
+            {/* V25: Lucky Feat (PHB p.167): Spend 1 Luck Point to reroll d20 on a missed attack! */}
+            {pendingHitAttack.outcome === 'miss' &&
+              role === 'PL' &&
+              pendingHitAttack.actorKind === 'pc' &&
+              hasLuckyPoint &&
+              luckyRes && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    updateCharacter((prev) => ({
+                      ...prev,
+                      resources: prev.resources.map((r) =>
+                        r.id === luckyRes.id ? { ...r, current: Math.max(0, r.current - 1) } : r
+                      ),
+                    }));
+                    const rerollEntry = await rollDice({
+                      expression: '1d20',
+                      label: `🍀 幸运专长重掷（${pendingHitAttack.attackName}）`,
+                      advantage: 'normal',
+                      senderOverride: character.name,
+                      consumeInspiration: false,
+                    });
+                    const d20Val = rerollEntry?.roll?.total || 1;
+                    // Estimate attack bonus delta or use new roll directly against target AC
+                    const bonusEst = Math.max(0, pendingHitAttack.rollTotal - 5);
+                    const newTotal = d20Val + bonusEst;
+                    if (pendingHitAttack.targetId) {
+                      socket.emit(
+                        'combat:recheck-attack-hit',
+                        { targetCombatantId: pendingHitAttack.targetId, newTotal },
+                        (res: { ok: boolean; hit?: boolean }) => {
+                          if (res?.ok && (res.hit || d20Val === 20)) {
+                            setPendingHitAttack({
+                              ...pendingHitAttack,
+                              outcome: 'hit',
+                              isCrit: d20Val === 20,
+                              rollTotal: newTotal,
+                            });
+                            pushToast(`🍀 幸运重掷出 ${d20Val}（总计 ${newTotal}），成功逆转命中！`, 'gold');
+                          } else {
+                            pushToast(`🍀 幸运重掷出 ${d20Val}（总计 ${newTotal}），仍未穿透 AC`, 'warn');
+                          }
+                        }
+                      );
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/35"
+                >
+                  🍀 幸运重掷 ({luckyRes.current})
+                </button>
+              )}
+
+            {/* V25: Non-Lethal Knockout Toggle on Confirmed Melee Hit (PHB p.198) */}
+            {pendingHitAttack.outcome !== 'miss' && pendingHitAttack.isMelee && (
+              <button
+                type="button"
+                onClick={() => setNonLethalStrike((v) => !v)}
+                title="PHB p.198：近战击倒至 0 HP 时击晕留活口（昏迷且稳定）"
+                className={`rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                  nonLethalStrike
+                    ? 'border-sky-400 bg-sky-500/25 text-sky-100'
+                    : 'border-obsidian-700 bg-obsidian-900 text-slate-400 hover:text-sky-200'
+                }`}
+              >
+                💫 {nonLethalStrike ? '非致命：开' : '非致命'}
+              </button>
+            )}
+
             {/* PL Hit-Rider Buttons in the Hit->Damage Window */}
             {pendingHitAttack.outcome !== 'miss' &&
               role === 'PL' &&
               pendingHitAttack.actorKind === 'pc' &&
               pendingHitAttack.isWeaponAttack && (
                 <>
-                  {smiteSlot && !pendingHitAttack.riderLabel?.includes('至圣斩') && (() => {
+                  {smiteSlot && pendingHitAttack.isMelee && !pendingHitAttack.riderLabel?.includes('至圣斩') && (() => {
                     const smiteTarget = pendingHitAttack.targetId
                       ? combat.combatants.find((c) => c.id === pendingHitAttack.targetId)
                       : undefined;
                     const vsUndeadFiend = isCreatureUndeadOrFiend5e(smiteTarget);
-                    // 5e PHB p.85: 2d8 + 1d8/slot above 1st (max 5d8) + 1d8 vs Undead/Fiends (max 6d8)!
+                    // 5e PHB p.85: melee weapon hit ONLY; 2d8 + 1d8/slot above 1st (max 5d8) + 1d8 vs Undead/Fiends (max 6d8)!
                     const smiteDice = Math.min(5, 1 + smiteSlot.level) + (vsUndeadFiend ? 1 : 0);
                     return (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          attachHitRider({
-                            label: `至圣斩(${smiteSlot.level}环${vsUndeadFiend ? '·克制不死/邪魔' : ''})`,
-                            extraDice: `${smiteDice}d8`,
-                            spendSlot: smiteSlot,
-                          })
-                        }
-                        className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
-                      >
-                        ✨ +至圣斩 ({smiteDice}d8{vsUndeadFiend ? ' ☀' : ''})
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        {availableSmiteSlots.length > 1 && (
+                          <select
+                            value={smiteSlot.key}
+                            onChange={(e) => setSmiteSlotKey(e.target.value)}
+                            title="选择至圣斩消耗的法术位环阶"
+                            className="rounded-lg border border-amber-400/50 bg-obsidian-900 px-1.5 py-1 text-[10px] font-bold text-amber-200 focus:outline-none"
+                          >
+                            {availableSmiteSlots.map((s) => (
+                              <option key={s.key} value={s.key} className="bg-obsidian-950 text-amber-100">
+                                {s.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            attachHitRider({
+                              label: `至圣斩(${smiteSlot.level}环${vsUndeadFiend ? '·克制不死/邪魔' : ''})`,
+                              extraDice: `${smiteDice}d8`,
+                              spendSlot: { kind: smiteSlot.kind, level: smiteSlot.level },
+                            })
+                          }
+                          className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
+                        >
+                          ✨ +至圣斩 ({smiteDice}d8{vsUndeadFiend ? ' ☀' : ''})
+                        </button>
+                      </div>
                     );
                   })()}
                   {(hasFeature('rog-sneak-attack') || /游荡者|rogue/i.test(character.className)) &&

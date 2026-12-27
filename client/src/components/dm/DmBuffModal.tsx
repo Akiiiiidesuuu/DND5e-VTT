@@ -15,6 +15,7 @@ export const DmBuffModal: React.FC = () => {
   const [checkBonusExpr, setCheckBonusExpr] = useState('');
   const [acBonus, setAcBonus] = useState(0);
   const [resistText, setResistText] = useState('');
+  const [vulnText, setVulnText] = useState('');
   const [attackAdvantage, setAttackAdvantage] = useState<'' | 'advantage' | 'disadvantage'>('');
   const [saveAdvantage, setSaveAdvantage] = useState<'' | 'advantage' | 'disadvantage'>('');
   const [durationMode, setDurationMode] = useState<'rounds' | 'permanent' | 'concentration'>('rounds');
@@ -84,6 +85,7 @@ export const DmBuffModal: React.FC = () => {
     setCheckBonusExpr(preset.checkBonusExpr || '');
     setAcBonus(preset.acBonus || 0);
     setResistText((preset.resistances || []).join('、'));
+    setVulnText((preset.vulnerabilities || []).join('、'));
     setAttackAdvantage(preset.attackAdvantage || '');
     setSaveAdvantage(preset.saveAdvantage || '');
     setDurationMode(preset.durationMode || 'rounds');
@@ -103,6 +105,10 @@ export const DmBuffModal: React.FC = () => {
       .split(/[,，、\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const vulnerabilities = vulnText
+      .split(/[,，、\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     applyBuffToServer({
       name: cleanName,
       polarity,
@@ -111,6 +117,7 @@ export const DmBuffModal: React.FC = () => {
       checkBonusExpr: checkBonusExpr.trim() || undefined,
       acBonus: acBonus !== 0 ? acBonus : undefined,
       resistances: resistances.length > 0 ? resistances : undefined,
+      vulnerabilities: vulnerabilities.length > 0 ? vulnerabilities : undefined,
       attackAdvantage: attackAdvantage || undefined,
       saveAdvantage: saveAdvantage || undefined,
       durationMode,
@@ -124,6 +131,7 @@ export const DmBuffModal: React.FC = () => {
     setCheckBonusExpr('');
     setAcBonus(0);
     setResistText('');
+    setVulnText('');
     setAttackAdvantage('');
     setSaveAdvantage('');
     setNote('');
@@ -220,6 +228,11 @@ export const DmBuffModal: React.FC = () => {
                     }`}
                   >
                     <span className="font-bold">{b.name}</span>
+                    {b.vulnerabilities && b.vulnerabilities.length > 0 && (
+                      <span className="rounded bg-rose-950/70 px-1 py-0.5 text-[10px] text-rose-200">
+                        易伤:{b.vulnerabilities.join('/')}
+                      </span>
+                    )}
                     {b.durationMode === 'rounds' && b.durationRounds ? (
                       <span className="rounded bg-black/40 px-1 py-0.5 font-mono text-[10px] text-gold-300">
                         {b.durationRounds}轮
@@ -352,7 +365,7 @@ export const DmBuffModal: React.FC = () => {
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="space-y-1">
                   <span className="text-[11px] text-slate-400">攻击优势 / 劣势</span>
                   <select
@@ -389,6 +402,16 @@ export const DmBuffModal: React.FC = () => {
                     onChange={(e) => setResistText(e.target.value)}
                     placeholder="如：火焰、钝击、穿刺"
                     className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1.5 text-slate-100"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-rose-300">赋予伤害易伤（顿号分隔，可与抗性叠加结算）</span>
+                  <input
+                    type="text"
+                    value={vulnText}
+                    onChange={(e) => setVulnText(e.target.value)}
+                    placeholder="如：雷鸣、冷冻、火焰"
+                    className="w-full rounded-lg border border-rose-500/40 bg-obsidian-900 px-2 py-1.5 text-slate-100"
                   />
                 </label>
               </div>

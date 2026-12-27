@@ -3,6 +3,9 @@ import {
   applyGwfReroll12ToRoll5e,
   applyHalflingLuckyToRoll5e,
   buildAttackFlavorNarrative,
+  calcTokenDistanceFt,
+  evaluateGroupCheck5e,
+  findTokenForCombatant,
   INCAPACITATING_CONDITIONS,
   isAttackMagicalOrSilvered5e,
   parseSlashRollCommand,
@@ -12,11 +15,14 @@ import {
   type AoeTemplateGeometry,
   type ConditionTag,
   type LogEntry,
+  type ReactionSpellKind,
   type ReactionSpellWindow,
 } from '@dnd-vtt/shared';
 import {
+  allChannel,
   appendLog,
   broadcastCombat,
+  broadcastMap,
   clearConcentrationLinks,
   dmChannel,
   getAuthorizedRoom,
@@ -266,6 +272,74 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                 '斥力魔爆'
               );
             }
+            // V25: Sentinel feat — Opportunity Attack hit reduces target movement to 0!
+            if (meta.attackHit && targetCombatant && meta.isOpportunityAttack && meta.sentinelStopMove) {
+              if (targetCombatant.turnEconomy) {
+                targetCombatant.turnEconomy.movementRemaining = 0;
+              }
+              combatFlagsChanged = true;
+              appendLog(io, room, {
+                id: `sent-stop-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                timestamp: Date.now(),
+                kind: 'system',
+                visibility: targetCombatant.isHidden ? 'dm' : 'public',
+                senderName: '专长 · 哨兵',
+                senderRole: session.role,
+                content: `🛡️【哨兵】专长生效：【${targetCombatant.name}】遭借机攻击命中，本回合剩余移动力归 0！`,
+              });
+            }
+            // V25: Protection Fighting Style & Sentinel ally-attacked Reaction triggers!
+            if (targetCombatant && attackerCmb && targetCombatant.id !== attackerCmb.id) {
+              const aTok = findTokenForCombatant(attackerCmb, room.battleMap.tokens);
+              const tTok = findTokenForCombatant(targetCombatant, room.battleMap.tokens);
+              if (aTok && tTok) {
+                const targetIsParty = targetCombatant.type !== 'monster';
+                for (const ally of room.combat.combatants) {
+                  if (ally.type !== 'pc' || !ally.ownerClientId) continue;
+                  if (ally.id === targetCombatant.id || ally.id === attackerCmb.id) continue;
+                  if (targetIsParty !== true) continue; // Only trigger for party PCs defending allies
+                  if ((ally.hp ?? 0) <= 0 || ally.surprised || ally.conditions.includes('受惊') || ally.banished || ally.slowedActive) continue;
+                  if (ally.conditions.some((cond) => INCAPACITATING_CONDITIONS.includes(cond))) continue;
+                  if ((ally.turnEconomy?.reactions ?? 1) <= 0) continue;
+                  const allyTok = findTokenForCombatant(ally, room.battleMap.tokens);
+                  if (!allyTok) continue;
+                  const elig: ReactionSpellKind[] = [];
+                  if (
+                    ally.hasProtectionStyle &&
+                    calcTokenDistanceFt(allyTok, tTok, room.battleMap.gridSize) <= 5
+                  ) {
+                    elig.push('protection');
+                  }
+                  if (
+                    ally.hasSentinelFeat &&
+                    !targetCombatant.hasSentinelFeat &&
+                    calcTokenDistanceFt(allyTok, aTok, room.battleMap.gridSize) <= (ally.meleeReachFt || 5)
+                  ) {
+                    elig.push('sentinel_strike');
+                  }
+                  if (elig.length > 0) {
+                    const allyMember = room.members[ally.ownerClientId];
+                    if (allyMember?.socketId) {
+                      io.to(allyMember.socketId).emit('combat:reaction-window', {
+                        window: {
+                          id: `rx-ally-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                          triggerKind: 'ally_attacked',
+                          targetClientId: ally.ownerClientId,
+                          targetCombatantId: targetCombatant.id,
+                          targetName: targetCombatant.name,
+                          attackerCombatantId: attackerCmb.id,
+                          attackerName: attackerCmb.name,
+                          attackRollTotal: result.total,
+                          targetAcBefore: getEffectiveAc(targetCombatant, { ignoreCover: Boolean(meta.ignoreCover) }),
+                          eligibleSpells: elig,
+                          createdAt: Date.now(),
+                        },
+                      });
+                    }
+                  }
+                }
+              }
+            }
             if (attackerCmb?.hiddenStealth !== undefined) {
               attackerCmb.hiddenStealth = undefined;
               combatFlagsChanged = true;
@@ -276,19 +350,73 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
+        const isBlindRoll = Boolean(meta?.isBlindRoll);
         const entry: LogEntry = {
           id: `roll-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           timestamp: Date.now(),
           kind: 'roll',
-          visibility: isSecret ? 'dm' : 'public',
+          visibility: isSecret || isBlindRoll ? 'dm' : 'public',
           senderName: payload.senderOverride || session.nickname,
           senderRole: session.role,
-          title: payload.label?.trim() || undefined,
+          title: payload.label?.trim()
+            ? isBlindRoll
+              ? `🙈 盲骰 · ${payload.label.trim()}`
+              : payload.label.trim()
+            : isBlindRoll
+              ? '🙈 玩家盲骰检定'
+              : undefined,
           roll: result,
           meta,
         };
 
         appendLog(io, room, entry);
+
+        // V26 Tier-3: Blind roll confirmation for PL without revealing roll total or pass/fail!
+        if (isBlindRoll && session.role === 'PL') {
+          socket.emit('log:append', {
+            entry: {
+              id: `blind-ack-${Date.now()}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: 'public',
+              senderName: '暗骰提交',
+              senderRole: 'PL',
+              content: `🙈【${entry.senderName}】完成了暗骰【${payload.label?.trim() || '秘密检定'}】，结果已秘密发送给 DM。`,
+            },
+          });
+        }
+
+        // V26 Tier-3: Group Check auto-tally (PHB p.175 >=50% pass!)
+        if (meta?.groupCheckId && room.activeGroupCheck?.id === meta.groupCheckId) {
+          const gc = room.activeGroupCheck;
+          const passed = result.total >= gc.dc;
+          gc.results[session.clientId] = {
+            clientId: session.clientId,
+            name: entry.senderName,
+            total: result.total,
+            passed,
+          };
+          const tally = evaluateGroupCheck5e(
+            Object.values(gc.results),
+            Math.max(1, gc.targetClientIds.length)
+          );
+          if (tally.allSubmitted && !gc.resolved) {
+            gc.resolved = true;
+            gc.groupPassed = tally.groupPassed;
+            appendLog(io, room, {
+              id: `gc-done-${Date.now()}`,
+              timestamp: Date.now(),
+              kind: 'system',
+              visibility: 'public',
+              senderName: '群体检定结算',
+              senderRole: 'DM',
+              content: tally.groupPassed
+                ? `🎉 全队群体检定【${gc.title}】通过！（${tally.passedCount}/${gc.targetClientIds.length} 人达标，满足 ≥${tally.requiredPasses} 要求）`
+                : `💥 全队群体检定【${gc.title}】失败！（仅 ${tally.passedCount}/${gc.targetClientIds.length} 人达标，未达到 ≥${tally.requiredPasses} 要求）`,
+            });
+          }
+          io.to(allChannel(room.roomCode)).emit('room:group-check-updated', { groupCheck: gc });
+        }
 
         if (halflingLuckyNote) {
           appendLog(io, room, {
@@ -323,6 +451,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           targetCombatant.type === 'pc' &&
           targetCombatant.ownerClientId &&
           (targetCombatant.hp ?? 0) > 0 &&
+          !targetCombatant.surprised &&
+          !targetCombatant.conditions.includes('受惊') &&
+          !targetCombatant.slowedActive &&
           !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
           (targetCombatant.turnEconomy?.reactions ?? 1) > 0
         ) {
@@ -386,6 +517,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           targetCombatant &&
           (targetCombatant.type === 'monster' || targetCombatant.type === 'npc') &&
           (targetCombatant.hp ?? 0) > 0 &&
+          !targetCombatant.surprised &&
+          !targetCombatant.conditions.includes('受惊') &&
+          !targetCombatant.slowedActive &&
           !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
           (targetCombatant.turnEconomy?.reactions ?? 1) > 0
         ) {
@@ -426,6 +560,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           targetCombatant.type === 'pc' &&
           targetCombatant.ownerClientId &&
           (targetCombatant.hp ?? 0) > 0 &&
+          !targetCombatant.surprised &&
+          !targetCombatant.conditions.includes('受惊') &&
+          !targetCombatant.slowedActive &&
           !targetCombatant.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
           (targetCombatant.turnEconomy?.reactions ?? 1) > 0
         ) {
@@ -523,8 +660,49 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                   attackIsMelee: meta.attackIsMelee,
                   attackerCombatantId: dmgAttacker?.id,
                   attackerName: dmgAttacker?.name || entry.senderName,
+                  nonLethal: meta.nonLethal,
                 }
               );
+              // V26 Tier-3: Swallowed victim dealing damage inside swallower triggers CON save to regurgitate!
+              if (dmgAttacker?.swallowedBy?.combatantId === targetCombatant.id && result.total > 0) {
+                dmgAttacker.swallowedBy.damageDealtThisTurn += result.total;
+                const sw = dmgAttacker.swallowedBy;
+                if (sw.damageDealtThisTurn >= sw.escapeDamageThreshold && (targetCombatant.hp ?? 0) > 0) {
+                  sw.damageDealtThisTurn = 0;
+                  const conMod =
+                    targetCombatant.statBlock?.savingThrows?.con ?? 2;
+                  const conRoll = rollDiceExpression(`1d20${conMod >= 0 ? `+${conMod}` : conMod}`);
+                  const keptDown = conRoll.total >= sw.conSaveDc;
+                  appendLog(io, room, {
+                    id: `sw-con-${Date.now()}`,
+                    timestamp: Date.now(),
+                    kind: 'roll',
+                    visibility: 'public',
+                    senderName: targetCombatant.name,
+                    senderRole: 'DM',
+                    title: `体内受创反胃体质豁免 (DC ${sw.conSaveDc})`,
+                    roll: conRoll,
+                    meta: { dcTarget: sw.conSaveDc, dcSuccess: keptDown },
+                  });
+                  if (!keptDown) {
+                    dmgAttacker.swallowedBy = undefined;
+                    dmgAttacker.conditions = dmgAttacker.conditions.filter((c) => c !== '失明' && c !== '束缚');
+                    if (!dmgAttacker.conditions.includes('倒地')) dmgAttacker.conditions.push('倒地');
+                    dmgAttacker.cover = 'none';
+                    syncMemberFromCombatant(io, room, dmgAttacker);
+                    broadcastCombat(io, room);
+                    appendLog(io, room, {
+                      id: `sw-reg-${Date.now()}`,
+                      timestamp: Date.now(),
+                      kind: 'system',
+                      visibility: 'public',
+                      senderName: '吐出脱离',
+                      senderRole: 'DM',
+                      content: `🤮【${targetCombatant.name}】未能扛住腹中剧痛（体质豁免 ${conRoll.total} < DC ${sw.conSaveDc}），被迫将【${dmgAttacker.name}】吐出体外！`,
+                    });
+                  }
+                }
+              }
               // Optional forced push (>0) or pull (<0)
               if (meta.pushDistanceFt && meta.pushDistanceFt !== 0) {
                 pushCombatantTokenAway(
@@ -701,7 +879,13 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
-        ack?.({ ok: true, entry });
+        ack?.({
+          ok: true,
+          entry:
+            isBlindRoll && session.role === 'PL'
+              ? { ...entry, roll: undefined, meta: { ...entry.meta, dcSuccess: undefined } }
+              : entry,
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : '掷骰公式解析失败';
         socket.emit('error:toast', { message: msg });
@@ -776,15 +960,31 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
     'combat:apply-target-effect',
     (payload: {
       targetCombatantId: string;
-      kind: 'heal' | 'damage' | 'save_only' | 'condition' | 'temp_hp' | 'remove_condition' | 'haste' | 'agathys';
+      kind:
+        | 'heal'
+        | 'damage'
+        | 'save_only'
+        | 'condition'
+        | 'temp_hp'
+        | 'remove_condition'
+        | 'haste'
+        | 'agathys'
+        | 'shield_of_faith'
+        | 'slow'
+        | 'banish'
+        | 'fly'
+        | 'spiritual_weapon';
       amount?: number;
       effectName: string;
       sourceName?: string;
+      casterCombatantId?: string;
       saveAbility?: AbilityKey;
       saveDc?: number;
       condition?: ConditionTag;
       invisibilityKind?: 'normal' | 'greater';
       wakeOnDamage?: boolean;
+      castLevel?: number;
+      damageExpr?: string;
       endOfTurnSave?: { condition: ConditionTag; saveAbility: AbilityKey; saveDc: number };
     }) => {
       const ctx = getAuthorizedRoom(socket);
@@ -845,6 +1045,14 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           target.turnEconomy.movementRemaining += target.turnEconomy.maxMovement;
         }
         syncMemberFromCombatant(io, room, target);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const ownerMember = room.members[target.ownerClientId];
+          if (ownerMember?.socketId) {
+            io.to(ownerMember.socketId).emit('character:buffs-synced', {
+              customBuffs: target.customBuffs,
+            });
+          }
+        }
         broadcastCombat(io, room);
         appendLog(io, room, {
           id: `haste-${Date.now()}`,
@@ -854,6 +1062,172 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           senderName: '加速术',
           senderRole: session.role,
           content: `⚡【${sourceName}】对【${target.name}】施放【加速术】：AC +2、敏捷豁免优势、移速翻倍且每回合额外 +1 动作！`,
+        });
+      } else if (payload.kind === 'shield_of_faith') {
+        const sofBuff = {
+          id: `sof-${Date.now()}`,
+          name: '信仰护盾',
+          polarity: 'buff' as const,
+          acBonus: 2,
+          durationMode: 'concentration' as const,
+          note: '专注期间护甲等级 AC +2',
+        };
+        target.customBuffs = [
+          ...(target.customBuffs || []).filter((b) => !/信仰护盾/.test(b.name)),
+          sofBuff,
+        ];
+        syncMemberFromCombatant(io, room, target);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const ownerMember = room.members[target.ownerClientId];
+          if (ownerMember?.socketId) {
+            io.to(ownerMember.socketId).emit('character:buffs-synced', {
+              customBuffs: target.customBuffs,
+            });
+          }
+        }
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `sof-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '信仰护盾',
+          senderRole: session.role,
+          content: `🛡️【${sourceName}】对【${target.name}】专注施放【信仰护盾】：持续期间 AC +2！`,
+        });
+      } else if (payload.kind === 'slow') {
+        target.slowedActive = true;
+        const slowBuff = {
+          id: `slow-${Date.now()}`,
+          name: '缓慢术',
+          polarity: 'debuff' as const,
+          acBonus: -2,
+          durationMode: 'concentration' as const,
+          note: 'AC -2、敏豁 -2、移速减半、禁反应、每回合动作/附赠二选一',
+        };
+        target.customBuffs = [
+          ...(target.customBuffs || []).filter((b) => !/缓慢术/.test(b.name)),
+          slowBuff,
+        ];
+        if (target.turnEconomy) {
+          target.turnEconomy.reactions = 0;
+          target.turnEconomy.maxReactions = 0;
+          target.turnEconomy.movementRemaining = Math.floor(target.turnEconomy.movementRemaining / 2);
+        }
+        if (payload.casterCombatantId) {
+          const caster = room.combat.combatants.find((c) => c.id === payload.casterCombatantId);
+          if (caster) {
+            if (!caster.conditions.includes('专注')) caster.conditions = [...caster.conditions, '专注'];
+            caster.concentrationLinks = [
+              ...(caster.concentrationLinks || []),
+              { targetCombatantId: target.id, condition: '缓慢' },
+            ];
+          }
+        }
+        syncMemberFromCombatant(io, room, target);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const ownerMember = room.members[target.ownerClientId];
+          if (ownerMember?.socketId) {
+            io.to(ownerMember.socketId).emit('character:buffs-synced', {
+              customBuffs: target.customBuffs,
+            });
+          }
+        }
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `slow-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '缓慢术',
+          senderRole: session.role,
+          content: `🐌【${target.name}】陷入【缓慢术】：AC -2、敏捷豁免 -2、移速减半、无法使用反应！`,
+        });
+      } else if (payload.kind === 'banish') {
+        target.banished = true;
+        if (!target.conditions.includes('失能')) {
+          target.conditions = [...target.conditions, '失能'];
+        }
+        if (target.conditions.includes('专注')) {
+          target.conditions = target.conditions.filter((c) => c !== '专注');
+          clearConcentrationLinks(io, room, target, '被放逐至异位面失能');
+        }
+        if (payload.casterCombatantId) {
+          const caster = room.combat.combatants.find((c) => c.id === payload.casterCombatantId);
+          if (caster) {
+            if (!caster.conditions.includes('专注')) caster.conditions = [...caster.conditions, '专注'];
+            caster.concentrationLinks = [
+              ...(caster.concentrationLinks || []),
+              { targetCombatantId: target.id, condition: '放逐' },
+            ];
+          }
+        }
+        syncMemberFromCombatant(io, room, target);
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `ban-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '放逐术',
+          senderRole: session.role,
+          content: `🌀【${target.name}】被【放逐术】放逐至无害异位面（暂离战场并失能，专注中断时回归）！`,
+        });
+      } else if (payload.kind === 'fly') {
+        const flyBuff = {
+          id: `fly-${Date.now()}`,
+          name: '飞行术',
+          polarity: 'buff' as const,
+          durationMode: 'concentration' as const,
+          note: '专注 10 分钟：获得 60 尺飞行速度',
+        };
+        target.customBuffs = [
+          ...(target.customBuffs || []).filter((b) => !/飞行术/.test(b.name)),
+          flyBuff,
+        ];
+        if (target.turnEconomy) {
+          target.turnEconomy.maxMovement = Math.max(target.turnEconomy.maxMovement, 60);
+          target.turnEconomy.movementRemaining = Math.max(target.turnEconomy.movementRemaining, 60);
+        }
+        const flyTok = findTokenForCombatant(target, room.battleMap.tokens);
+        if (flyTok && (flyTok.elevationFt || 0) === 0) {
+          flyTok.elevationFt = 10;
+          broadcastMap(io, room);
+        }
+        syncMemberFromCombatant(io, room, target);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const ownerMember = room.members[target.ownerClientId];
+          if (ownerMember?.socketId) {
+            io.to(ownerMember.socketId).emit('character:buffs-synced', {
+              customBuffs: target.customBuffs,
+            });
+          }
+        }
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `fly-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '飞行术',
+          senderRole: session.role,
+          content: `🪽【${sourceName}】对【${target.name}】专注施放【飞行术】：获得 60 尺飞行速度（已升空 10 尺，可在棋子右键继续调整高度）！`,
+        });
+      } else if (payload.kind === 'spiritual_weapon') {
+        target.spiritualWeaponActive = {
+          castLevel: payload.castLevel || 2,
+          damageExpr: payload.damageExpr || '1d8',
+          remainingRounds: 10,
+        };
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `sw-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '灵体武器',
+          senderRole: session.role,
+          content: `✨【${target.name}】唤出持续 10 轮的【灵体武器】（${payload.damageExpr || '1d8'} 力场），后续回合可直接以附赠动作挥击而不再消耗法术位！`,
         });
       } else if (payload.kind === 'temp_hp' && payload.amount && payload.amount > 0) {
         // 5e Temp HP does not stack; take the higher value

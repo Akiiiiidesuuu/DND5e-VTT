@@ -25,6 +25,10 @@ export interface CheckRequestPayload {
   saveHalfOnSuccess?: boolean;
   effectName?: string;
   contestedSkillOptions?: ('athletics' | 'acrobatics')[];
+  /** V26 Tier-3: Blind roll (result & pass/fail sent ONLY to DM channel, hidden from PL) */
+  isBlindRoll?: boolean;
+  /** V26 Tier-3: Linked GroupCheckState ID */
+  groupCheckId?: string;
 }
 
 export interface MapPingPayload {

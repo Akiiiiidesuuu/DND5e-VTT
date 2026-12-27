@@ -30,20 +30,27 @@ import {
   computeEquipmentDerivedStats5e,
   CONDITION_RULES,
   CONDITION_TAGS,
+  consolidateCurrency5e,
+  convertCurrencyToGp5e,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  evaluateArmorProficiencyPenalty5e,
   evaluateCustomBuffModifiers5e,
   evaluateSneakAttack5e,
   extractSingleWeaponDie5e,
   formatSigned,
   getBarbarianRageDamageBonus,
   getChampionCritThreshold5e,
+  getCharacterFeatsAndInvocations5e,
   getCharacterInitBonus5e,
   getCharacterSaveBonus5e,
   getCharacterSkillBonus5e,
   getExhaustionEffects5e,
   getPaladinAuraBonus5e,
+  getPreparedSpellRule5e,
   getRacialPassives5e,
+  hasBarbarianDangerSense5e,
+  hasBarbarianFeralInstinct5e,
   hasEvasion5e,
   hasJackOfAllTrades5e,
   hasReliableTalent5e,
@@ -55,6 +62,7 @@ import {
   isCombatantIncapacitated,
   resolveClassIdByName,
   resolveWeaponAttackProfile5e,
+  rollDiceExpression,
   SKILL_LIST,
   SRD_ALIGNMENTS,
   SRD_ATTACK_PRESETS,
@@ -331,9 +339,12 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       }
     }
 
+    const warCasterAdv =
+      tag === '专注' && getCharacterFeatsAndInvocations5e(character).warCaster;
     await rollDice({
       expression: `1d20${formatSigned(bonus)}`,
-      label: `${rec.label} (DC ${dc})`,
+      label: `${rec.label} (DC ${dc})${warCasterAdv ? ' [战地施法者优势]' : ''}`,
+      advantage: warCasterAdv ? 'advantage' : undefined,
       senderOverride: character.name,
       meta: {
         dcTarget: dc,
@@ -371,16 +382,21 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     const auraBonus = getPaladinAuraBonus5e(character);
     const bb = computeBlessBaneRollModifier5e(character.conditions);
     const customBuffMod = evaluateCustomBuffModifiers5e(character.customBuffs);
+    const exh = getExhaustionEffects5e(character.exhaustion);
+    const hasAdv = customBuffMod.saveAdvantage === 'advantage';
+    const hasDis = exh.attackSaveDisadv || customBuffMod.saveAdvantage === 'disadvantage';
+    const deathSaveAdv = hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : 'normal';
     const expr = `1d20${auraBonus > 0 ? `+${auraBonus}` : ''}${bb.exprSuffix}${customBuffMod.saveExprSuffix}`;
     const labelParts = ['死亡豁免检定'];
     if (auraBonus > 0) labelParts.push(`守护灵光+${auraBonus}`);
     if (bb.label) labelParts.push(bb.label);
     customBuffMod.saveLabels.forEach((l) => labelParts.push(l));
+    if (exh.attackSaveDisadv) labelParts.push('力竭 3+ 级劣势');
 
     const entry = await rollDice({
       expression: expr,
       label: labelParts.join(' · '),
-      advantage: customBuffMod.saveAdvantage || 'normal',
+      advantage: deathSaveAdv,
       senderOverride: character.name,
       consumeInspiration: false,
     });
@@ -483,6 +499,10 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       pushToast('⚔️ 战斗进行中无法执行长休！', 'error');
       return;
     }
+    if ((character.hp.current <= 0 || character.deathSaves.failures >= 3) && !freeEditAllowed) {
+      pushToast('☠️ 角色处于 0 HP 昏迷或阵亡状态（至少需要 1 HP 才能受益于长休，请先接受治疗或回生术）！', 'error');
+      return;
+    }
     const recoverDice = Math.max(1, Math.ceil(character.hitDice.max / 2));
     const nextHitDice = Math.min(character.hitDice.max, character.hitDice.current + recoverDice);
 
@@ -499,6 +519,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         resetSlots[lvl] = { ...resetSlots[lvl], used: 0 };
       }
       const nextExhaustion = Math.max(0, (prev.exhaustion || 0) - 1);
+      const nextInventory = (prev.inventory || []).map((item) => {
+        if (!item.charges) return item;
+        let recovered = item.charges.max - item.charges.current;
+        if (item.charges.rechargeExpr && recovered > 0) {
+          try {
+            recovered = Math.max(1, rollDiceExpression(item.charges.rechargeExpr).total);
+          } catch {
+            recovered = item.charges.max;
+          }
+        }
+        return {
+          ...item,
+          charges: {
+            ...item.charges,
+            current: Math.min(item.charges.max, item.charges.current + Math.max(0, recovered)),
+          },
+        };
+      });
       return {
         ...prev,
         hp: { current: prev.hp.max, max: prev.hp.max, temp: 0 },
@@ -506,6 +544,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         spellSlots: resetSlots,
         pactSlots: { ...prev.pactSlots, used: 0 },
         resources: prev.resources.map((r) => ({ ...r, current: r.max })),
+        inventory: nextInventory,
+        arcaneRecoveryUsed: false,
         deathSaves: { successes: 0, failures: 0, stable: false },
         relentlessEnduranceUsed: false,
         exhaustion: nextExhaustion,
@@ -926,6 +966,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     b.checkBonusExpr ? `检定 ${b.checkBonusExpr}` : '',
                     b.acBonus ? `AC ${b.acBonus > 0 ? `+${b.acBonus}` : b.acBonus}` : '',
                     b.resistances?.length ? `抗性：${b.resistances.join('、')}` : '',
+                    b.vulnerabilities?.length ? `易伤：${b.vulnerabilities.join('、')}` : '',
                     b.note || '',
                   ]
                     .filter(Boolean)
@@ -969,7 +1010,13 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
           <div ref={sheetMoreRef} className="relative flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setShortRestOpen(true)}
+              onClick={() => {
+                if (combat.activeTurnIndex >= 0 && !freeEditAllowed) {
+                  pushToast('⚔️ 战斗进行中无法执行短休！', 'error');
+                  return;
+                }
+                setShortRestOpen(true);
+              }}
               className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 font-semibold text-amber-200 hover:bg-amber-500/25"
             >
               <Coffee className="h-3.5 w-3.5" />
@@ -1676,13 +1723,15 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
               </div>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const feralAdv = hasBarbarianFeralInstinct5e(character);
                   rollDice({
                     expression: `1d20${formatSigned(initBonus)}`,
-                    label: '先攻检定',
+                    label: `先攻检定${feralAdv ? ' (野性本能优势)' : ''}`,
+                    advantage: feralAdv ? 'advantage' : undefined,
                     senderOverride: character.name,
-                  })
-                }
+                  });
+                }}
                 className="rounded-xl border border-gold-500/40 bg-gold-500/10 p-2 text-center hover:bg-gold-500/20"
               >
                 <div className="text-[10px] text-gold-300">先攻加值 🎲</div>
@@ -1691,9 +1740,10 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 </div>
               </button>
               <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-2 text-center">
-                <div className="text-[10px] text-slate-400">被动察觉</div>
-                <div className="font-mono text-base font-extrabold text-sky-300">
-                  {passivePerception}
+                <div className="text-[10px] text-slate-400">被动察觉 / 调查 / 洞悉</div>
+                <div className="font-mono text-sm font-extrabold text-sky-300">
+                  {passivePerception} / {10 + getCharacterSkillBonus5e(character, 'investigation').bonus} /{' '}
+                  {10 + getCharacterSkillBonus5e(character, 'insight').bonus}
                 </div>
               </div>
               <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-2 text-center">
@@ -1959,15 +2009,35 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                     const conds = character.conditions || [];
                     const exh = getExhaustionEffects5e(character.exhaustion);
+                    const armorPen = evaluateArmorProficiencyPenalty5e(character);
+                    const joat = hasJackOfAllTrades ? Math.floor(pb / 2) : 0;
+                    const rageStrAdv = ab.key === 'str' && conds.includes('狂暴');
+                    const armorDisadv =
+                      armorPen.strDexDisadvantage && (ab.key === 'str' || ab.key === 'dex');
                     const hasDisadv =
-                      conds.includes('中毒') || conds.includes('恐慌') || exh.abilityCheckDisadv;
-                    const advMode = hasDisadv ? 'disadvantage' : undefined;
+                      conds.includes('中毒') ||
+                      conds.includes('恐慌') ||
+                      exh.abilityCheckDisadv ||
+                      armorDisadv;
+                    const advMode =
+                      rageStrAdv && hasDisadv
+                        ? 'normal'
+                        : rageStrAdv
+                          ? 'advantage'
+                          : hasDisadv
+                            ? 'disadvantage'
+                            : undefined;
                     const lbls = [
                       ...cb.checkLabels,
-                      hasDisadv ? '状态/力竭劣势' : '',
+                      joat > 0 ? `万事通 +${joat}` : '',
+                      rageStrAdv ? '狂暴力量优势' : '',
+                      armorDisadv ? '未熟练护甲劣势' : '',
+                      conds.includes('中毒') || conds.includes('恐慌') || exh.abilityCheckDisadv
+                        ? '状态/力竭劣势'
+                        : '',
                     ].filter(Boolean);
                     rollDice({
-                      expression: `1d20${formatSigned(mod)}${cb.checkExprSuffix}`,
+                      expression: `1d20${formatSigned(mod + joat)}${cb.checkExprSuffix}`,
                       label: `${ab.label}属性检定${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
                       advantage: advMode,
                       senderOverride: character.name,
@@ -1984,15 +2054,35 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                     const conds = character.conditions || [];
                     const exh = getExhaustionEffects5e(character.exhaustion);
+                    const armorPen = evaluateArmorProficiencyPenalty5e(character);
+                    const joat = hasJackOfAllTrades ? Math.floor(pb / 2) : 0;
+                    const rageStrAdv = ab.key === 'str' && conds.includes('狂暴');
+                    const armorDisadv =
+                      armorPen.strDexDisadvantage && (ab.key === 'str' || ab.key === 'dex');
                     const hasDisadv =
-                      conds.includes('中毒') || conds.includes('恐慌') || exh.abilityCheckDisadv;
-                    const advMode = hasDisadv ? 'disadvantage' : undefined;
+                      conds.includes('中毒') ||
+                      conds.includes('恐慌') ||
+                      exh.abilityCheckDisadv ||
+                      armorDisadv;
+                    const advMode =
+                      rageStrAdv && hasDisadv
+                        ? 'normal'
+                        : rageStrAdv
+                          ? 'advantage'
+                          : hasDisadv
+                            ? 'disadvantage'
+                            : undefined;
                     const lbls = [
                       ...cb.checkLabels,
-                      hasDisadv ? '状态/力竭劣势' : '',
+                      joat > 0 ? `万事通 +${joat}` : '',
+                      rageStrAdv ? '狂暴力量优势' : '',
+                      armorDisadv ? '未熟练护甲劣势' : '',
+                      conds.includes('中毒') || conds.includes('恐慌') || exh.abilityCheckDisadv
+                        ? '状态/力竭劣势'
+                        : '',
                     ].filter(Boolean);
                     rollDice({
-                      expression: `1d20${formatSigned(mod)}${cb.checkExprSuffix}`,
+                      expression: `1d20${formatSigned(mod + joat)}${cb.checkExprSuffix}`,
                       label: `${ab.label}属性检定${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
                       advantage: advMode,
                       senderOverride: character.name,
@@ -2107,21 +2197,40 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                             const bb = computeBlessBaneRollModifier5e(character.conditions);
                             const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                             const exh = getExhaustionEffects5e(character.exhaustion);
-                            const hasDisadv = exh.attackSaveDisadv;
-                            const hasAdv = cb.saveAdvantage === 'advantage';
+                            const conds = character.conditions || [];
+                            const armorPen = evaluateArmorProficiencyPenalty5e(character);
+                            const rageStrAdv = ab.key === 'str' && conds.includes('狂暴');
+                            const dangerSenseAdv =
+                              ab.key === 'dex' &&
+                              hasBarbarianDangerSense5e(character) &&
+                              !conds.some((c) => c === '目盲' || c === '耳聋' || c === '失能');
+                            const armorDisadv =
+                              armorPen.strDexDisadvantage &&
+                              (ab.key === 'str' || ab.key === 'dex');
+                            const hasDisadv = exh.attackSaveDisadv || armorDisadv;
+                            const hasAdv =
+                              cb.saveAdvantage === 'advantage' || rageStrAdv || dangerSenseAdv;
                             const advMode =
                               hasAdv && hasDisadv
                                 ? 'normal'
                                 : hasDisadv
                                   ? 'disadvantage'
-                                  : cb.saveAdvantage || undefined;
+                                  : hasAdv
+                                    ? 'advantage'
+                                    : cb.saveAdvantage || undefined;
+                            const slowDexPenalty =
+                              ab.key === 'dex' && myPcCombatant?.slowedActive ? -2 : 0;
                             const lbls = [
                               bb.label || '',
                               ...cb.saveLabels,
-                              hasDisadv ? '力竭 3+ 级劣势' : '',
+                              rageStrAdv ? '狂暴力量优势' : '',
+                              dangerSenseAdv ? '危险感应敏豁优势' : '',
+                              armorDisadv ? '未熟练护甲劣势' : '',
+                              exh.attackSaveDisadv ? '力竭 3+ 级劣势' : '',
+                              slowDexPenalty < 0 ? '缓慢 -2' : '',
                             ].filter(Boolean);
                             rollDice({
-                              expression: `1d20${formatSigned(bonus)}${bb.exprSuffix}${cb.saveExprSuffix}`,
+                              expression: `1d20${formatSigned(bonus + slowDexPenalty)}${bb.exprSuffix}${cb.saveExprSuffix}`,
                               label: `${ab.label}豁免${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
                               advantage: advMode,
                               senderOverride: character.name,
@@ -2855,12 +2964,127 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 })}
               </div>
 
+              {/* Sorcerer Flexible Casting (PHB p.101): Sorcery Points <-> Spell Slots */}
+              {(() => {
+                const spRes = character.resources.find((r) => /术法点|sorcery/i.test(r.name));
+                if (!spRes || resolveClassIdByName(character.className) !== 'sorcerer') return null;
+                const COST_BY_SLOT: Record<number, number> = { 1: 2, 2: 3, 3: 5, 4: 6, 5: 7 };
+                const maxCreatableLevel = Math.min(
+                  5,
+                  Math.max(1, Math.ceil(character.level / 2))
+                );
+                return (
+                  <div className="mt-3 rounded-xl border border-fuchsia-500/35 bg-fuchsia-950/20 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-fuchsia-200">
+                        ✨ 灵活施法（术法点 {spRes.current}/{spRes.max}）
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        附赠动作转换 · 1环=2点 / 2环=3点 / 3环=5点 / 4环=6点 / 5环=7点
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {([1, 2, 3, 4, 5] as SpellLevel[])
+                        .filter((lvl) => lvl <= maxCreatableLevel)
+                        .map((lvl) => {
+                          const ptCost = COST_BY_SLOT[lvl];
+                          const slot = character.spellSlots[lvl];
+                          const canRestore = spRes.current >= ptCost && slot.used > 0;
+                          const canMelt = slot.max - slot.used > 0 && spRes.current < spRes.max;
+                          return (
+                            <div
+                              key={lvl}
+                              className="inline-flex items-center gap-1 rounded-lg border border-fuchsia-500/30 bg-obsidian-950 px-2 py-1 text-[10px]"
+                            >
+                              <span className="font-bold text-fuchsia-200">{lvl}环</span>
+                              <button
+                                type="button"
+                                disabled={!canRestore}
+                                title={`消耗 ${ptCost} 术法点恢复 1 个已用的 ${lvl} 环法术位`}
+                                onClick={() => {
+                                  updateCharacter((p) => ({
+                                    ...p,
+                                    resources: p.resources.map((r) =>
+                                      r.id === spRes.id
+                                        ? { ...r, current: Math.max(0, r.current - ptCost) }
+                                        : r
+                                    ),
+                                    spellSlots: {
+                                      ...p.spellSlots,
+                                      [lvl]: {
+                                        ...p.spellSlots[lvl],
+                                        used: Math.max(0, p.spellSlots[lvl].used - 1),
+                                      },
+                                    },
+                                  }));
+                                  pushToast(`✨ 消耗 ${ptCost} 术法点创造 1 个 ${lvl} 环法术位`, 'gold');
+                                }}
+                                className="rounded bg-fuchsia-600/30 px-1.5 py-0.5 font-semibold text-fuchsia-100 hover:bg-fuchsia-600/50 disabled:opacity-35"
+                              >
+                                -{ptCost}点→+位
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canMelt}
+                                title={`熔毁 1 个可用 ${lvl} 环法术位换取 +${lvl} 术法点`}
+                                onClick={() => {
+                                  updateCharacter((p) => ({
+                                    ...p,
+                                    resources: p.resources.map((r) =>
+                                      r.id === spRes.id
+                                        ? { ...r, current: Math.min(r.max, r.current + lvl) }
+                                        : r
+                                    ),
+                                    spellSlots: {
+                                      ...p.spellSlots,
+                                      [lvl]: {
+                                        ...p.spellSlots[lvl],
+                                        used: Math.min(
+                                          p.spellSlots[lvl].max,
+                                          p.spellSlots[lvl].used + 1
+                                        ),
+                                      },
+                                    },
+                                  }));
+                                  pushToast(`✨ 熔毁 1 个 ${lvl} 环法术位换取 +${lvl} 术法点`, 'gold');
+                                }}
+                                className="rounded bg-obsidian-800 px-1.5 py-0.5 font-semibold text-slate-200 hover:bg-obsidian-700 disabled:opacity-35"
+                              >
+                                熔→+{lvl}点
+                              </button>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Learned Spells Quick Manager (feeds directly into BG3 Combat Turn Dock!) */}
+              {(() => {
+                const prepRule = getPreparedSpellRule5e(character);
+                const leveledKnown = (character.knownSpells || []).filter((s) => s.level > 0);
+                const preparedCount = leveledKnown.filter((s) => s.prepared !== false).length;
+                return (
               <div className="mt-3 border-t border-obsidian-800 pt-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-purple-200">
-                    已学会的戏法与法术
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-purple-200">
+                      已学会的戏法与法术
+                    </span>
+                    {prepRule.isPreparedCaster && (
+                      <span
+                        title="点击环位法术标签可切换当日准备状态（戏法常驻无需准备）"
+                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                          preparedCount > prepRule.maxPrepared
+                            ? 'border-amber-500/50 bg-amber-950/60 text-amber-200'
+                            : 'border-emerald-500/40 bg-emerald-950/50 text-emerald-200'
+                        }`}
+                      >
+                        📖 当日已准备 {preparedCount}/{prepRule.maxPrepared}
+                      </span>
+                    )}
+                  </div>
                   {freeEditAllowed ? (
                     <select
                       defaultValue=""
@@ -2875,7 +3099,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           ...p,
                           knownSpells: (p.knownSpells || []).some((x) => x.id === spell.id)
                             ? p.knownSpells
-                            : [...(p.knownSpells || []), spell],
+                            : [...(p.knownSpells || []), { ...spell, prepared: true }],
                         }));
                       }}
                       className="rounded border border-purple-500/40 bg-obsidian-950 px-2 py-1 text-[11px] text-purple-200"
@@ -2899,16 +3123,51 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 </div>
                 {(character.knownSpells || []).length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
-                    {(character.knownSpells || []).map((sp) => (
+                    {(character.knownSpells || []).map((sp) => {
+                      const isPrepared = sp.level === 0 || sp.prepared !== false;
+                      return (
                       <span
                         key={sp.id}
-                        title={sp.summary}
-                        className="inline-flex items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-950/35 px-2 py-1 text-[11px] text-purple-100"
+                        title={
+                          prepRule.isPreparedCaster && sp.level > 0
+                            ? `${sp.summary}\n点击切换准备状态（当前：${isPrepared ? '已准备' : '未准备'}）`
+                            : sp.summary
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+                          isPrepared
+                            ? 'border-purple-500/40 bg-purple-950/35 text-purple-100'
+                            : 'border-obsidian-700 bg-obsidian-950 text-slate-500 line-through'
+                        }`}
                       >
+                        {prepRule.isPreparedCaster && sp.level > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateCharacter((p) => ({
+                                ...p,
+                                knownSpells: (p.knownSpells || []).map((x) =>
+                                  x.id === sp.id ? { ...x, prepared: !isPrepared } : x
+                                ),
+                              }))
+                            }
+                            className={`rounded px-1 text-[9px] font-bold ${
+                              isPrepared
+                                ? 'bg-emerald-500/25 text-emerald-300'
+                                : 'bg-obsidian-800 text-slate-400'
+                            }`}
+                          >
+                            {isPrepared ? '已备' : '未备'}
+                          </button>
+                        )}
                         <span className="text-[9px] text-purple-300">
                           {sp.level === 0 ? '戏法' : `${sp.level}环`}
                         </span>
                         {sp.name}
+                        {sp.ritual && (
+                          <span className="rounded bg-sky-500/20 px-1 text-[9px] text-sky-300">
+                            仪式
+                          </span>
+                        )}
                         {freeEditAllowed && (
                           <button
                             type="button"
@@ -2924,10 +3183,13 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           </button>
                         )}
                       </span>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
+                );
+              })()}
             </div>
 
             {/* Structured 5e Equipment & Battle Consumables Backpack */}
@@ -2936,6 +3198,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
 
               {/* Currency + Equipment & Notes */}
               <div className="fantasy-panel rounded-2xl p-3.5 space-y-3">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-bold text-gold-300">
+                  💰 钱袋总价值：{convertCurrencyToGp5e(character.currency).toFixed(2)} GP
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateCharacter((p) => ({
+                      ...p,
+                      currency: consolidateCurrency5e(p.currency),
+                    }));
+                    pushToast('💰 已按 5e 汇率自动兑换整理钱币', 'gold');
+                  }}
+                  className="rounded-lg border border-gold-500/40 bg-gold-500/15 px-2 py-0.5 text-[10px] font-bold text-gold-200 hover:bg-gold-500/25"
+                >
+                  自动整兑
+                </button>
+              </div>
               <div className="grid grid-cols-5 gap-2 text-center">
                 {(
                   [

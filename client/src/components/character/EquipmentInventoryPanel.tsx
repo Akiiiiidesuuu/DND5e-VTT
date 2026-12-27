@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Backpack, BookOpen, Plus, ScrollText, Search, Shield, Sparkles, Swords, Trash2 } from 'lucide-react';
 import {
+  computeEncumbrance5e,
   computeEquipmentDerivedStats5e,
   createSpellScrollItem5e,
+  evaluateArmorProficiencyPenalty5e,
   evaluateSpellScrollUsability5e,
   formatSigned,
   getCharacterSkillBonus5e,
@@ -179,6 +181,31 @@ export const EquipmentInventoryPanel: React.FC = () => {
             <span className="rounded-md border border-purple-500/40 bg-purple-950/50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-purple-200">
               同调 {derived.attunedCount}/3
             </span>
+            {(() => {
+              const enc = computeEncumbrance5e(character);
+              const encCls =
+                enc.status === 'over'
+                  ? 'border-rose-500/60 bg-crimson-950/70 text-rose-200'
+                  : enc.status === 'heavy'
+                    ? 'border-amber-500/60 bg-amber-950/60 text-amber-200'
+                    : 'border-obsidian-700 bg-obsidian-950 text-slate-300';
+              return (
+                <span
+                  title={`5e 载重上限 STR×15 = ${enc.capacityLb} 磅（含硬币 50 枚=1 磅）`}
+                  className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${encCls}`}
+                >
+                  ⚖️ {enc.totalWeightLb}/{enc.capacityLb} lb{enc.status === 'over' ? ' (超重!)' : ''}
+                </span>
+              );
+            })()}
+            {evaluateArmorProficiencyPenalty5e(character).hasPenalty && (
+              <span
+                title={evaluateArmorProficiencyPenalty5e(character).reason}
+                className="rounded-md border border-rose-500/60 bg-crimson-950/70 px-1.5 py-0.5 text-[10px] font-bold text-rose-200"
+              >
+                ⚠️ 未熟练穿甲（禁施法·力敏劣势）
+              </span>
+            )}
             {derived.acFormula && (
               <span className="rounded-md border border-sky-500/40 bg-sky-950/50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
                 AC：{derived.acFormula}
@@ -414,6 +441,36 @@ export const EquipmentInventoryPanel: React.FC = () => {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {item.charges && (
+                    <div className="inline-flex items-center gap-0.5 rounded-md border border-amber-500/45 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                      <span>⚡{item.charges.current}/{item.charges.max}</span>
+                      <button
+                        type="button"
+                        disabled={item.charges.current <= 0}
+                        onClick={() => {
+                          updateCharacter((prev) => ({
+                            ...prev,
+                            inventory: (prev.inventory || []).map((x) =>
+                              x.id === item.id && x.charges
+                                ? {
+                                    ...x,
+                                    charges: {
+                                      ...x.charges,
+                                      current: Math.max(0, x.charges.current - 1),
+                                    },
+                                  }
+                                : x
+                            ),
+                          }));
+                          pushToast(`⚡ 已消耗【${item.name}】1 点充能`, 'gold');
+                        }}
+                        title="消耗 1 点充能"
+                        className="ml-0.5 rounded bg-amber-500/25 px-1 font-bold hover:bg-amber-500/45 disabled:opacity-30"
+                      >
+                        -1
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => toggleEquipItem(item.id)}

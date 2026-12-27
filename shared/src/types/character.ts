@@ -56,7 +56,15 @@ export interface ClassResource {
 
 export type TargetMode5e = 'self' | 'single' | 'multi' | 'aoe';
 export type TargetDisposition5e = 'ally' | 'ally_other' | 'enemy' | 'any' | 'self';
-export type AoeShape5e = 'sphere' | 'cone' | 'cube' | 'aura';
+export type AoeShape5e = 'sphere' | 'cone' | 'cube' | 'aura' | 'line';
+
+export interface SpellComponents5e {
+  v?: boolean;
+  s?: boolean;
+  m?: string;
+  materialCostGp?: number;
+  materialConsumed?: boolean;
+}
 
 export interface SpellTargetSpec {
   mode: TargetMode5e;
@@ -66,8 +74,10 @@ export interface SpellTargetSpec {
   maxTargets?: number;
   /** For 'aoe': geometric shape */
   aoeShape?: AoeShape5e;
-  /** For 'aoe': radius (sphere/aura), length (cone), or side length (cube) in feet */
+  /** For 'aoe': radius (sphere/aura), length (cone/line), or side length (cube) in feet */
   aoeSizeFt?: number;
+  /** For 'line' AoE: width in feet (default 5ft, e.g. Lightning Bolt 100×5ft) */
+  aoeWidthFt?: number;
   /** For 'aoe': whether origin is anchored at caster ('self') or any point within range ('point') */
   aoeOrigin?: 'self' | 'point';
   /** For multi-beam / multi-dart spells (Scorching Ray, Eldritch Blast, Magic Missile) */
@@ -92,6 +102,12 @@ export interface CharacterSpell {
   addSpellModToDamage?: boolean;
   /** True for mark/buff spells (Hex, Hunter's Mark, Guidance) that should NOT deal immediate damage on cast */
   isMarkBuff?: boolean;
+  /** V25: Ritual casting (+10 min, no spell slot) */
+  ritual?: boolean;
+  /** V25: Prepared flag for Prepared Casters (undefined treated as prepared for legacy compatibility) */
+  prepared?: boolean;
+  /** V25: Spell components (V/S/M & costly materials) */
+  components?: SpellComponents5e;
   targetSpec?: SpellTargetSpec;
   range?: string;
   summary: string;
@@ -236,6 +252,17 @@ export interface InventoryItem {
   consumableEffect?: ConsumableItemEffect;
   /** Present for 5e Spell Scrolls (DMG p.200) */
   spellScroll?: SpellScrollData;
+  /** V25: Single-unit item weight in pounds (lb) for 5e Encumbrance (STR × 15 lb) */
+  weightLb?: number;
+  /** V25: Magic item charges (e.g. Wand of Fireballs 7/7, recharge '1d6+1' at dawn/long rest) */
+  charges?: {
+    current: number;
+    max: number;
+    rechargeExpr?: string;
+    spellId?: string;
+    spellName?: string;
+    castLevel?: SpellLevel;
+  };
 }
 
 export interface DeathSavesState {
@@ -262,9 +289,20 @@ export interface CharacterSheet {
   id: string;
   name: string;
   race: string;
+  /** V25: Optional subrace name (e.g. '变体人类', '木精灵', '丘陵矮人', '敦实半身人') */
+  subrace?: string;
+  /** V25: Optional Dragonborn draconic ancestry element (e.g. '火焰', '寒冷', '闪电', '强酸', '毒素') */
+  dragonAncestry?: string;
   className: string;
   subclass?: string;
   level: number;
+  /** V25: Optional secondary classes for Multiclassing (PHB p.163) */
+  multiclassLevels?: Array<{
+    className: string;
+    level: number;
+    subclass?: string;
+    hitDie: HitDieSize;
+  }>;
   background: string;
   alignment: string;
   hitDie: HitDieSize;
@@ -313,6 +351,8 @@ export interface CharacterSheet {
   exhaustion?: number;
   /** Half-Orc Relentless Endurance (1/long rest): true if already triggered since last long rest */
   relentlessEnduranceUsed?: boolean;
+  /** V25: Wizard Arcane Recovery / Land Druid Natural Recovery (1/long rest, used during Short Rest) */
+  arcaneRecoveryUsed?: boolean;
   /** Structured equipment & battle consumables backpack */
   inventory?: InventoryItem[];
   /** True once PL completes Character Builder (locks race/class/subclass/background/alignment in 5e rule mode) */

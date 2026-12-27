@@ -4,6 +4,7 @@ import { registerDiceHandlers } from './diceHandlers.js';
 import { registerMapHandlers } from './mapHandlers.js';
 import { registerCombatHandlers } from './combatHandlers.js';
 import { registerModuleHandlers } from './moduleHandlers.js';
+import { registerTier3Handlers } from './tier3Handlers.js';
 
 export function registerSocketHandlers(io: Server): void {
   io.on('connection', (socket) => {
@@ -12,5 +13,6 @@ export function registerSocketHandlers(io: Server): void {
     registerMapHandlers(io, socket);
     registerCombatHandlers(io, socket);
     registerModuleHandlers(io, socket);
+    registerTier3Handlers(io, socket);
   });
 }

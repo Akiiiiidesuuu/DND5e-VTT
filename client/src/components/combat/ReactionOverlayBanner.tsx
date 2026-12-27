@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Shield, Sparkles, X } from 'lucide-react';
 import {
   calcAbilityMod,
@@ -28,6 +28,8 @@ export const ReactionOverlayBanner: React.FC = () => {
     canAffordMyAction,
     pushToast,
   } = useVttStore();
+
+  const [chosenCastLevels, setChosenCastLevels] = useState<Record<string, SpellLevel>>({});
 
   if (!reactionWindow) return null;
 
@@ -146,19 +148,23 @@ export const ReactionOverlayBanner: React.FC = () => {
   };
 
   const spellMatches: Array<{
-    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell';
+    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell' | 'feather_fall';
     spell: CharacterSpell;
     availLevel: SpellLevel;
+    availLevels: SpellLevel[];
   }> = [];
   let shieldScrollItem: InventoryItem | undefined;
-  const classMatches: Array<'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'> = [];
+  const classMatches: Array<
+    'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte' | 'protection' | 'sentinel_strike'
+  > = [];
 
   for (const kind of reactionWindow.eligibleSpells) {
     if (
       kind === 'shield' ||
       kind === 'absorb_elements' ||
       kind === 'hellish_rebuke' ||
-      kind === 'counterspell'
+      kind === 'counterspell' ||
+      kind === 'feather_fall'
     ) {
       if (isRaging) continue;
       const sp = known.find((s) =>
@@ -168,12 +174,20 @@ export const ReactionOverlayBanner: React.FC = () => {
             ? s.id === 'sp-absorb-elements' || s.name.includes('吸收元素')
             : kind === 'hellish_rebuke'
               ? s.id === 'sp-hellish-rebuke' || s.name.includes('叱喝')
-              : s.id === 'sp-counterspell' || s.name.includes('法术反制')
+              : kind === 'feather_fall'
+                ? s.id === 'sp-feather-fall' || s.name.includes('羽落术')
+                : s.id === 'sp-counterspell' || s.name.includes('法术反制')
       );
       if (sp) {
         const lvls = getAvailableCastLevels(Math.max(1, sp.level));
         if (lvls.length > 0) {
-          spellMatches.push({ kind, spell: sp, availLevel: lvls[0] });
+          const picked = chosenCastLevels[kind];
+          const defaultLvl =
+            kind === 'counterspell' && reactionWindow.spellLevel
+              ? lvls.find((l) => l >= reactionWindow.spellLevel!) || lvls[0]
+              : lvls[0];
+          const availLevel = picked && lvls.includes(picked) ? picked : defaultLvl;
+          spellMatches.push({ kind, spell: sp, availLevel, availLevels: lvls });
         }
       }
       if (kind === 'shield') {
@@ -205,6 +219,10 @@ export const ReactionOverlayBanner: React.FC = () => {
       if (hasSupDice && acts.some((a) => a.id === 'bm-riposte')) {
         classMatches.push(kind);
       }
+    } else if (kind === 'protection') {
+      classMatches.push(kind);
+    } else if (kind === 'sentinel_strike') {
+      classMatches.push(kind);
     }
   }
 
@@ -220,7 +238,7 @@ export const ReactionOverlayBanner: React.FC = () => {
   const spellSaveDc = 8 + pb + spellMod;
 
   const triggerReactionSpell = (
-    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell',
+    kind: 'shield' | 'absorb_elements' | 'hellish_rebuke' | 'counterspell' | 'feather_fall',
     castLvl: number,
     useScrollItem?: InventoryItem
   ) => {
@@ -311,7 +329,7 @@ export const ReactionOverlayBanner: React.FC = () => {
   };
 
   const triggerClassReaction = (
-    kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte'
+    kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte' | 'protection' | 'sentinel_strike'
   ) => {
     if (!canAffordMyAction('reaction')) {
       pushToast('🚫 本回合反应已耗尽！', 'error');
@@ -341,13 +359,15 @@ export const ReactionOverlayBanner: React.FC = () => {
         casterName: character.name,
         attackerCombatantId: atkCmbId,
         attackerName: reactionWindow.attackerName,
+        attackRollTotal: reactionWindow.attackRollTotal,
+        targetAcBefore: reactionWindow.targetAcBefore,
         damageAmount: reactionWindow.damageAmount,
         damageType: reactionWindow.damageType,
         dexMod,
         characterLevel: character.level,
         superiorityDie: supDie,
       },
-      (res: { ok: boolean; refundedHp?: number; reducedBy?: number }) => {
+      (res: { ok: boolean; refundedHp?: number; reducedBy?: number; deflected?: boolean }) => {
         if (res?.ok) {
           if (kind === 'uncanny_dodge') {
             pushToast(`💨 直觉闪避生效！已自动退回 +${res.refundedHp || 0} HP`, 'gold');
@@ -355,6 +375,39 @@ export const ReactionOverlayBanner: React.FC = () => {
             pushToast(`🥋 拨挡飞箭减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
           } else if (kind === 'bm_parry') {
             pushToast(`⚔️ 战技招架减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
+          } else if (kind === 'protection') {
+            pushToast(
+              res.deflected
+                ? '🛡️ 护卫举盾生效：成功偏折了对盟友的攻击！'
+                : '🛡️ 护卫举盾生效：已迫使敌人劣势重掷！',
+              'gold'
+            );
+          } else if (kind === 'sentinel_strike') {
+            const meleeAtk =
+              (character.attacks || []).find((a) => a.attackType === 'melee') ||
+              (character.attacks || [])[0];
+            if (atkCmbId) setSelectedTargetId(atkCmbId);
+            if (meleeAtk) {
+              const prof = resolveWeaponAttackProfile5e(character, meleeAtk);
+              const dmgExpr =
+                prof.effectiveDamageBonus === 0
+                  ? prof.effectiveDamageDiceExpr
+                  : `${prof.effectiveDamageDiceExpr}${formatSigned(prof.effectiveDamageBonus)}`;
+              setActiveStrikeQueue({
+                id: `sentinel-${Date.now()}`,
+                kind: 'riposte',
+                label: `哨兵反击 · ${meleeAtk.name}`,
+                remaining: 1,
+                total: 1,
+                attackBonus: prof.effectiveAttackBonus,
+                damageExpr: dmgExpr,
+                damageType: meleeAtk.damageType,
+                range: inferAttackRangeFt(meleeAtk),
+                isMelee: true,
+                isWeaponAttack: true,
+              });
+              pushToast('⚔️ 哨兵反击已就绪（自动锁定敌人）！请在上方战斗条点击「掷命中」！', 'gold');
+            }
           } else if (kind === 'bm_riposte') {
             // V24: Restore automated Riposte Strike Queue targeting the melee attacker!
             const meleeAtk =
@@ -406,9 +459,11 @@ export const ReactionOverlayBanner: React.FC = () => {
           : `【${reactionWindow.attackerName}】攻击命中了你（命中 ${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
         : reactionWindow.triggerKind === 'attack_miss'
           ? `【${reactionWindow.attackerName}】近战攻击落空（${reactionWindow.attackRollTotal} vs AC ${reactionWindow.targetAcBefore}）`
-          : reactionWindow.triggerKind === 'enemy_spell'
-            ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
-            : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
+          : reactionWindow.triggerKind === 'ally_attacked'
+            ? `【${reactionWindow.attackerName}】正在攻击你的盟友【${reactionWindow.targetName || '队友'}】（命中 ${reactionWindow.attackRollTotal ?? '?'}）`
+            : reactionWindow.triggerKind === 'enemy_spell'
+              ? `60 尺内【${reactionWindow.attackerName}】正在施放 ${reactionWindow.spellName || '法术'}`
+              : `你刚受到来自【${reactionWindow.attackerName}】的 ${reactionWindow.damageAmount || ''} 点${reactionWindow.damageType || ''}伤害`;
 
   return (
     <div className="animate-banner-drop fixed left-1/2 top-16 z-50 w-[min(94vw,760px)] -translate-x-1/2 rounded-2xl border-2 border-sky-400/80 bg-obsidian-950/95 px-4 py-3 shadow-2xl backdrop-blur-md">
@@ -421,7 +476,7 @@ export const ReactionOverlayBanner: React.FC = () => {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {spellMatches.map(({ kind, spell, availLevel }) => {
+          {spellMatches.map(({ kind, spell, availLevel, availLevels }) => {
             const willDeflect =
               kind === 'shield' &&
               (reactionWindow.triggerKind === 'magic_missile' ||
@@ -429,19 +484,46 @@ export const ReactionOverlayBanner: React.FC = () => {
                   reactionWindow.attackRollTotal !== undefined &&
                   reactionWindow.targetAcBefore !== undefined &&
                   reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 5));
+            const showUpcastPicker = kind !== 'shield' && availLevels.length > 1;
             return (
-              <button
-                key={kind}
-                type="button"
-                onClick={() => triggerReactionSpell(kind, availLevel)}
-                className="rounded-lg bg-gradient-to-r from-sky-400 to-gold-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
-              >
-                ✨ 施放{spell.name} [反应 · {availLevel}环]
-                {willDeflect ? ' · 可挡下！' : ''}
-                {kind === 'absorb_elements' && reactionWindow.damageAmount
-                  ? ` · 退血+${Math.floor(reactionWindow.damageAmount / 2)}`
-                  : ''}
-              </button>
+              <div key={kind} className="inline-flex items-center gap-1">
+                {showUpcastPicker && (
+                  <select
+                    value={availLevel}
+                    onChange={(e) =>
+                      setChosenCastLevels((prev) => ({
+                        ...prev,
+                        [kind]: Number(e.target.value) as SpellLevel,
+                      }))
+                    }
+                    title="选择施放环阶（支持升环反制/加伤）"
+                    className="rounded-lg border border-sky-400/60 bg-obsidian-900 px-1.5 py-1.5 font-mono text-[11px] font-bold text-sky-200 focus:outline-none"
+                  >
+                    {availLevels.map((l) => (
+                      <option key={l} value={l} className="bg-obsidian-950 text-sky-100">
+                        {l}环
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => triggerReactionSpell(kind, availLevel)}
+                  className="rounded-lg bg-gradient-to-r from-sky-400 to-gold-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+                >
+                  ✨ 施放{spell.name} [反应 · {availLevel}环]
+                  {willDeflect ? ' · 可挡下！' : ''}
+                  {kind === 'counterspell' && reactionWindow.spellLevel
+                    ? availLevel >= reactionWindow.spellLevel
+                      ? ' · 直接打断'
+                      : ` · 检定 DC ${10 + reactionWindow.spellLevel}`
+                    : ''}
+                  {kind === 'hellish_rebuke' ? ` · ${1 + availLevel}d10` : ''}
+                  {kind === 'absorb_elements' && reactionWindow.damageAmount
+                    ? ` · 退血+${Math.floor(reactionWindow.damageAmount / 2)}`
+                    : ''}
+                </button>
+              </div>
             );
           })}
           {shieldScrollItem && (
@@ -461,7 +543,11 @@ export const ReactionOverlayBanner: React.FC = () => {
                   ? `🥋 拨挡飞箭 [反应] · 1d10+${calcAbilityMod(character.abilities.dex) + character.level}`
                   : kind === 'bm_parry'
                     ? `⚔️ 战技招架 [反应] · 1d${getSuperiorityDie(character.level)}+${calcAbilityMod(character.abilities.dex)}`
-                    : `⚔️ 战技反击 [反应]`;
+                    : kind === 'protection'
+                      ? `🛡️ 护卫举盾 [反应 · 施加劣势]`
+                      : kind === 'sentinel_strike'
+                        ? `⚔️ 哨兵反击 [反应]`
+                        : `⚔️ 战技反击 [反应]`;
             return (
               <button
                 key={kind}

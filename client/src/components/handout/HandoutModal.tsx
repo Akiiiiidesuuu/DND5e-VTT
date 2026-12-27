@@ -3,16 +3,22 @@ import { AlertTriangle, BellRing, Dices, ScrollText, X } from 'lucide-react';
 import {
   calcAbilityMod,
   calcProficiencyBonus,
+  calcTokenDistanceFt,
   computeBlessBaneRollModifier5e,
+  computeCoverBonus5e,
   computeEquipmentDerivedStats5e,
+  evaluateArmorProficiencyPenalty5e,
   evaluateCustomBuffModifiers5e,
   evaluateRacialSaveAdvantage5e,
+  findTokenForCombatant,
   formatSigned,
   getCharacterFeatsAndInvocations5e,
   getCharacterSaveBonus5e,
   getCharacterSkillBonus5e,
+  hasBarbarianDangerSense5e,
   hasJackOfAllTrades5e,
   hasReliableTalent5e,
+  INCAPACITATING_CONDITIONS,
   SKILL_LIST,
   type AdvantageMode,
   type CheckRequestPayload,
@@ -36,6 +42,9 @@ export const HandoutAndOverlays: React.FC = () => {
     setTurnBannerText,
     character,
     clientId,
+    combat,
+    battleMap,
+    updateCharacter,
     rollDice,
     triggerClassResource,
     toasts,
@@ -87,6 +96,9 @@ export const HandoutAndOverlays: React.FC = () => {
     reliableMinRoll?: number;
   } => {
     const conds = new Set(character.conditions || []);
+    const myPcCmb =
+      combat.combatants.find((c) => c.type === 'pc' && c.ownerClientId === clientId) ||
+      combat.combatants.find((c) => c.type === 'pc' && c.name === character.name);
     const effSkill = overrideSkill || req.skillKey;
     if ((req.checkKind === 'skill' || overrideSkill) && effSkill) {
       const sk = SKILL_LIST.find((s) => s.key === effSkill);
@@ -109,9 +121,12 @@ export const HandoutAndOverlays: React.FC = () => {
       );
       const hasAdv =
         (abKey === 'str' && conds.has('狂暴')) ||
-        (effSkill === 'stealth' && hasCloak);
+        (effSkill === 'stealth' && hasCloak) ||
+        Boolean(myPcCmb?.helpedCheckBy);
+      const armorPen = evaluateArmorProficiencyPenalty5e(character);
       const hasDis =
         (effSkill === 'stealth' && eqDerived.stealthDisadvantage) ||
+        ((abKey === 'str' || abKey === 'dex') && armorPen.strDexDisadvantage) ||
         conds.has('中毒') ||
         conds.has('恐慌') ||
         (character.exhaustion || 0) >= 1;
@@ -129,32 +144,75 @@ export const HandoutAndOverlays: React.FC = () => {
     const abMod = calcAbilityMod(character.abilities[abKey]);
     if (req.checkKind === 'save') {
       const prof = character.savingThrows[abKey] || 0;
-      const { bonus, auraBonus: aura } = getCharacterSaveBonus5e(character, abKey);
+      const { bonus: baseBonus, auraBonus: ownAura, eqSaveBonus } = getCharacterSaveBonus5e(character, abKey);
+      // V25: Check nearby conscious Paladin Aura of Protection within 10ft/30ft!
+      let nearbyPalAura = 0;
+      const myTok = myPcCmb && battleMap ? findTokenForCombatant(myPcCmb, battleMap.tokens) : undefined;
+      for (const c of combat.combatants) {
+        if (!c.paladinAura || c.paladinAura.saveBonus <= 0 || c.type === 'monster') continue;
+        if ((c.hp ?? 0) <= 0 || c.banished) continue;
+        if (c.conditions.some((cond) => INCAPACITATING_CONDITIONS.includes(cond))) continue;
+        if (myPcCmb && c.id === myPcCmb.id) {
+          nearbyPalAura = Math.max(nearbyPalAura, c.paladinAura.saveBonus);
+          continue;
+        }
+        if (myTok && battleMap) {
+          const pTok = findTokenForCombatant(c, battleMap.tokens);
+          if (pTok && calcTokenDistanceFt(pTok, myTok, battleMap.gridSize) <= c.paladinAura.radiusFt) {
+            nearbyPalAura = Math.max(nearbyPalAura, c.paladinAura.saveBonus);
+          }
+        }
+      }
+      const extraAuraBonus = Math.max(0, nearbyPalAura - ownAura);
+      const totalAura = ownAura + extraAuraBonus;
+      const ignoresCover = /圣火术|无视掩体|sacred flame/i.test(`${req.label} ${req.reason || ''}`);
+      const coverBonus =
+        abKey === 'dex' && !ignoresCover
+          ? computeCoverBonus5e(myPcCmb?.cover)
+          : 0;
+      const slowDexPenalty = abKey === 'dex' && myPcCmb?.slowedActive ? -2 : 0;
+      // V25: Shield Master adds equipped Shield AC bonus to single-target DEX saves!
+      const feats = getCharacterFeatsAndInvocations5e(character);
+      const eqShield = (character.inventory || []).find((i) => i.equipped && i.kind === 'shield');
+      const shieldMasterBonus =
+        abKey === 'dex' && feats.shieldMaster && eqShield && !req.saveBatchId
+          ? eqShield.acBonus || 2
+          : 0;
+      const bonus = baseBonus + extraAuraBonus + coverBonus + slowDexPenalty + shieldMasterBonus;
       const profText = prof === 2 ? '专精' : prof === 1 ? '熟练' : '未熟练';
       let autoFailReason: string | undefined;
       if (
         (abKey === 'str' || abKey === 'dex') &&
-        (conds.has('麻痹') || conds.has('昏迷') || conds.has('眩晕'))
+        (conds.has('麻痹') || conds.has('昏迷') || conds.has('眩晕') || conds.has('石化'))
       ) {
-        autoFailReason = '当前陷入麻痹/昏迷/眩晕，力量与敏捷豁免自动失败！';
+        autoFailReason = '当前陷入麻痹/昏迷/眩晕/石化，力量与敏捷豁免自动失败！';
       }
       const racialAdv = evaluateRacialSaveAdvantage5e(
         character.race,
         abKey,
         `${req.label} ${req.reason || ''}`
       );
+      const armorPen = evaluateArmorProficiencyPenalty5e(character);
+      const hasDangerSense = abKey === 'dex' && hasBarbarianDangerSense5e(character);
       const hasAdv =
-        (abKey === 'dex' && conds.has('回避')) ||
+        (abKey === 'dex' && (conds.has('回避') || hasDangerSense)) ||
         (abKey === 'str' && conds.has('狂暴')) ||
         racialAdv.advantage;
-      const hasDis = (abKey === 'dex' && conds.has('束缚')) || (character.exhaustion || 0) >= 3;
+      const hasDis =
+        (abKey === 'dex' && conds.has('束缚')) ||
+        ((abKey === 'str' || abKey === 'dex') && armorPen.strDexDisadvantage) ||
+        (character.exhaustion || 0) >= 3;
       const autoAdv: AdvantageMode | undefined =
         hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : undefined;
       return {
         bonus,
-        detail: `属性 ${formatSigned(abMod)} · ${profText} ${formatSigned(prof * pb)}${aura > 0 ? ` · 守护灵光 +${aura}` : ''}`,
+        detail: `属性 ${formatSigned(abMod)} · ${profText} ${formatSigned(prof * pb)}${totalAura > 0 ? ` · 守护灵光 +${totalAura}` : ''}${eqSaveBonus > 0 ? ` · 装备 +${eqSaveBonus}` : ''}${coverBonus > 0 ? ` · 掩体 +${coverBonus}` : ''}${shieldMasterBonus > 0 ? ` · 盾牌大师 +${shieldMasterBonus}` : ''}${slowDexPenalty < 0 ? ' · 缓慢 -2' : ''}`,
         autoAdv,
-        racialAdvReason: racialAdv.advantage ? racialAdv.reason : undefined,
+        racialAdvReason: racialAdv.advantage
+          ? racialAdv.reason
+          : hasDangerSense
+            ? '🔥 野蛮人 2 级【危险感知】：敏捷豁免优势'
+            : undefined,
         autoFailReason,
       };
     }
@@ -202,6 +260,8 @@ export const HandoutAndOverlays: React.FC = () => {
         onFailCondition: req.onFailCondition,
         onSuccessRemoveCondition: req.onSuccessRemoveCondition,
         reliableMinRoll,
+        isBlindRoll: req.isBlindRoll,
+        groupCheckId: req.groupCheckId,
       },
     });
     dismissCheckRequest(req.id);
@@ -237,15 +297,31 @@ export const HandoutAndOverlays: React.FC = () => {
             return (
               <div
                 key={req.id}
-                className="animate-banner-drop rounded-2xl border-2 border-gold-400 bg-obsidian-900/95 p-4 shadow-2xl"
+                className={`animate-banner-drop rounded-2xl border-2 bg-obsidian-900/95 p-4 shadow-2xl ${
+                  req.isBlindRoll
+                    ? 'border-purple-400'
+                    : req.groupCheckId
+                      ? 'border-emerald-400'
+                      : 'border-gold-400'
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2 text-gold-300">
+                  <div className="flex flex-wrap items-center gap-2 text-gold-300">
                     <BellRing className="h-5 w-5 shrink-0 animate-bounce" />
                     <span className="font-bold text-sm">
                       {req.saveBatchId ? '豁免检定：' : 'DM 请求检定：'}
                       {req.label}
                     </span>
+                    {req.isBlindRoll && (
+                      <span className="rounded-md border border-purple-400/60 bg-purple-500/20 px-1.5 py-0.5 text-[10px] font-bold text-purple-200">
+                        🙈 暗骰检定（结果仅 DM 可见）
+                      </span>
+                    )}
+                    {req.groupCheckId && (
+                      <span className="rounded-md border border-emerald-400/60 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                        👥 群体检定
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -274,7 +350,8 @@ export const HandoutAndOverlays: React.FC = () => {
 
                 {autoAdv && !racialAdvReason && (
                   <div className="mt-2 rounded-lg border border-sky-500/40 bg-sky-950/40 px-2.5 py-1 text-[11px] font-semibold text-sky-200">
-                    ✨ 状态影响：本次豁免具有【{autoAdv === 'advantage' ? '优势' : '劣势'}】
+                    ✨ 状态影响：{req.checkKind === 'save' ? '本次豁免' : '本次检定'}具有【
+                    {autoAdv === 'advantage' ? '优势' : '劣势'}】
                   </div>
                 )}
 
@@ -335,9 +412,19 @@ export const HandoutAndOverlays: React.FC = () => {
                       {indomitableRes && (
                         <button
                           type="button"
-                          onClick={() => triggerClassResource(indomitableRes)}
+                          onClick={() => {
+                            updateCharacter((prev) => ({
+                              ...prev,
+                              resources: prev.resources.map((r) =>
+                                r.id === indomitableRes.id
+                                  ? { ...r, current: Math.max(0, r.current - 1) }
+                                  : r
+                              ),
+                            }));
+                            handleAcceptCheckRequest(req, autoAdv || 'normal');
+                          }}
                           className="rounded-lg border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/25"
-                          title="消耗 1 次战士【不屈】重掷豁免"
+                          title="消耗 1 次战士【不屈】带完整豁免加值重掷本次豁免"
                         >
                           🔥 不屈重掷 ({indomitableRes.current})
                         </button>
@@ -359,10 +446,14 @@ export const HandoutAndOverlays: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleAcceptCheckRequest(req, autoAdv || 'normal')}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-gold-400 px-3.5 py-1.5 text-xs font-extrabold text-obsidian-950 hover:bg-gold-300"
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-extrabold ${
+                          req.isBlindRoll
+                            ? 'bg-purple-500 text-white hover:bg-purple-400'
+                            : 'bg-gold-400 text-obsidian-950 hover:bg-gold-300'
+                        }`}
                       >
                         <Dices className="h-4 w-4" />
-                        一键掷骰 ({expr}
+                        {req.isBlindRoll ? '🙈 秘密掷骰' : '一键掷骰'} ({expr}
                         {autoAdv === 'advantage' ? '·优势' : autoAdv === 'disadvantage' ? '·劣势' : ''})
                       </button>
                     </>

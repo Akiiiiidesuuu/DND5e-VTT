@@ -1,6 +1,6 @@
 import type { BattleMapState } from './map.js';
 import type { CharacterSheet, DeathSavesState } from './character.js';
-import type { CombatState, CustomBuff } from './combat.js';
+import type { CombatState, CoverLevel, CustomBuff } from './combat.js';
 import type { LogEntry } from './dice.js';
 import type { ModulePackage } from './module.js';
 
@@ -21,6 +21,8 @@ export interface RoomHouseRules {
   anyClassCanUseScrolls?: boolean;
   /** False = strict 5e PHB (Medicine DC 10 / Kit stabilizes at 0 HP); True = BG3-style Help Up (1 Action wakes 0 HP ally at 1 HP) */
   bg3HelpUpEnabled?: boolean;
+  /** V26 Tier-3: DMG p.251 optional Flanking rule (two opposite-side melee allies grant melee Advantage) */
+  flankingAdvantage?: boolean;
 }
 
 export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
@@ -31,6 +33,7 @@ export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
   plDiyAllowedClientIds: [],
   anyClassCanUseScrolls: false,
   bg3HelpUpEnabled: false,
+  flankingAdvantage: false,
 };
 
 export interface CharacterSummary {
@@ -46,8 +49,12 @@ export interface CharacterSummary {
   speed?: number;
   initBonus: number;
   passivePerception?: number;
+  /** V26 Tier-3: Passive Investigation (10 + Investigation bonus) */
+  passiveInvestigation?: number;
+  /** V26 Tier-3: Passive Insight (10 + Insight bonus) */
+  passiveInsight?: number;
   exhaustion?: number;
-  cover?: 'none' | 'half' | 'three_quarters';
+  cover?: CoverLevel;
   relentlessEnduranceUsed?: boolean;
   concentrating?: boolean;
   concentrationSpell?: string;
@@ -85,6 +92,45 @@ export interface PublishedHandout {
   pushedAt: number;
 }
 
+export interface GameClockState {
+  /** Total elapsed in-game minutes since Day 1 08:00 (default 480 = Day 1 08:00) */
+  totalMinutes: number;
+  /** In-game totalMinutes when party last took a Long Rest (5e 24h cooldown check) */
+  lastLongRestMinute?: number;
+}
+
+export type AmbientAudioPresetId = 'none' | 'tavern' | 'dungeon' | 'rain' | 'battle' | 'forest';
+
+export interface AmbientAudioState {
+  presetId: AmbientAudioPresetId;
+  playing: boolean;
+  volume: number;
+}
+
+export interface GroupCheckState {
+  id: string;
+  title: string;
+  checkKind: 'skill' | 'save' | 'ability';
+  skillKey?: string;
+  abilityKey?: string;
+  dc: number;
+  hideDc?: boolean;
+  createdAt: number;
+  createdBy: string;
+  targetClientIds: string[];
+  results: Record<
+    string,
+    {
+      clientId: string;
+      name: string;
+      total: number;
+      passed: boolean;
+    }
+  >;
+  resolved?: boolean;
+  groupPassed?: boolean;
+}
+
 export interface ServerRoomState {
   roomCode: string;
   createdAt: number;
@@ -94,6 +140,12 @@ export interface ServerRoomState {
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
   houseRules: RoomHouseRules;
+  /** V26 Tier-3: Shared in-game clock & timed torch/buff tracker */
+  gameClock?: GameClockState;
+  /** V26 Tier-3: Shared ambient audio soundscape preset */
+  ambientAudio?: AmbientAudioState;
+  /** V26 Tier-3: Active party group check */
+  activeGroupCheck?: GroupCheckState | null;
   // Protected DM-only data
   module: ModulePackage | null;
   activeSceneId: string | null;
@@ -108,6 +160,9 @@ export interface ClientRoomState {
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
   houseRules: RoomHouseRules;
+  gameClock?: GameClockState;
+  ambientAudio?: AmbientAudioState;
+  activeGroupCheck?: GroupCheckState | null;
   // Present ONLY for DM clients; undefined for PL clients
   module?: ModulePackage | null;
   activeSceneId?: string | null;

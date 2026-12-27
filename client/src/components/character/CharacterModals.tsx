@@ -12,11 +12,14 @@ import {
   calcProficiencyBonus,
   CLASS_FIGHTING_STYLES,
   CLASS_SUBCLASSES,
+  computeEquipmentDerivedStats5e,
   ELDRITCH_INVOCATIONS,
   FIGHTING_STYLES,
   formatSigned,
   getBarbarianRageMax,
   getBardInspirationDie,
+  getBardSongOfRestDie5e,
+  getCharacterFeatsAndInvocations5e,
   getClassLevelUpInfo,
   getSpellLearningQuota,
   getSpellProgressionForLevel,
@@ -131,16 +134,21 @@ export const LevelUpModal: React.FC<{
   const conMod = calcAbilityMod(effectiveCon);
   // Retroactive HP increase when Constitution modifier rises!
   const retroactiveConHp = Math.max(0, (conMod - oldConMod) * character.level);
+  const alreadyHasTough = getCharacterFeatsAndInvocations5e(character).tough;
   const toughBonus =
     levelInfo.unlocksAsiOrFeat && asiMode === 'feat' && chosenFeat?.hpPerLevelAdd
       ? chosenFeat.hpPerLevelAdd * nextLevel
-      : 0;
+      : alreadyHasTough
+        ? 2
+        : 0;
   const draconicBonus = classId === 'sorcerer' && effectiveSubclass === '龙族血脉' ? 1 : 0;
+  const hillDwarfBonus = (character.subrace || '').includes('丘陵矮人') ? 1 : 0;
   const avgGain =
     Math.max(1, calcHitDieAverage(character.hitDie) + conMod) +
     retroactiveConHp +
     toughBonus +
-    draconicBonus;
+    draconicBonus +
+    hillDwarfBonus;
 
   const existingSpellIds = new Set((character.knownSpells || []).map((s) => s.id));
   const learnableCantrips =
@@ -380,8 +388,7 @@ export const LevelUpModal: React.FC<{
     updateCharacter((prev) => {
       const nextAbilities = { ...prev.abilities };
       const nextSaves = { ...prev.savingThrows };
-      let nextInitOverride = prev.initBonusOverride;
-      let nextAc = prev.ac + (styleObj?.acBonus || 0);
+      const nextInitOverride = prev.initBonusOverride;
       let nextSpeed = prev.speed + levelInfo.monkSpeedIncrement;
 
       if (classId === 'barbarian' && nextLevel === 5) nextSpeed += 10;
@@ -402,12 +409,12 @@ export const LevelUpModal: React.FC<{
           nextAbilities[asiPick1] = Math.min(20, nextAbilities[asiPick1] + 1);
           nextAbilities[asiPick2] = Math.min(20, nextAbilities[asiPick2] + 1);
         } else if (chosenFeat) {
-          if (chosenFeat.initBonusAdd) {
-            const baseInit = prev.initBonusOverride ?? calcAbilityMod(nextAbilities.dex);
-            nextInitOverride = baseInit + chosenFeat.initBonusAdd;
-          }
+          // Alert (+5 init) is computed dynamically by getCharacterInitBonus5e so future DEX / Jack of All Trades still scale!
           if (chosenFeat.speedBonusAdd) {
             nextSpeed += chosenFeat.speedBonusAdd;
+          }
+          if (chosenFeat.id === 'heavy-armor-master') {
+            nextAbilities.str = Math.min(20, nextAbilities.str + 1);
           }
           if (chosenFeat.chooseSaveAbility) {
             nextAbilities[resilientAbility] = Math.min(20, nextAbilities[resilientAbility] + 1);
@@ -589,6 +596,15 @@ export const LevelUpModal: React.FC<{
         ...levelInfo.features.map((f) => `• ${f.name}：${f.description}`),
         ...logNotes.map((n) => `• ${n}`),
       ].join('\n');
+      const nextFeaturesAndNotes = `${prev.featuresAndNotes || ''}${appendedNotes}`;
+      // Recompute AC via equipment/Defense/Unarmored rules so Defense (+1 AC) ONLY applies while wearing armor!
+      const derivedAfter = computeEquipmentDerivedStats5e({
+        ...prev,
+        subclass: effectiveSubclass,
+        abilities: nextAbilities,
+        featuresAndNotes: nextFeaturesAndNotes,
+      });
+      const nextAc = derivedAfter.computedAc ?? prev.ac;
 
       return {
         ...prev,
@@ -1431,26 +1447,47 @@ export const ShortRestModal: React.FC<{
   const { updateCharacter, rollDice, pushToast } = useVttStore();
   const [totalHealed, setTotalHealed] = useState(0);
   const [diceSpent, setDiceSpent] = useState(0);
+  const [songOfRestUsed, setSongOfRestUsed] = useState(false);
+  const [partyBardSong, setPartyBardSong] = useState(false);
+  const [recoveryPicks, setRecoveryPicks] = useState<Partial<Record<SpellLevel, number>>>({});
 
   if (!open) return null;
 
   const conMod = calcAbilityMod(character.abilities.con);
   const shortRestResources = character.resources.filter((r) => r.resetOn === 'short');
+  const ownSongDie = getBardSongOfRestDie5e(character);
+  const effectiveSongDie = ownSongDie > 0 ? ownSongDie : partyBardSong ? 6 : 0;
+
+  // V25: Wizard Arcane Recovery & Land Druid Natural Recovery (1/long rest, budget = ceil(level/2), max 5th-level slots)
+  const isArcaneRecoveryEligible =
+    character.className.includes('法师') ||
+    (character.className.includes('德鲁伊') && (character.subclass || '').includes('大地'));
+  const recoveryBudget = Math.max(1, Math.ceil(character.level / 2));
+  const recoveryName = character.className.includes('法师') ? '奥术复苏' : '自然复苏';
+  const recoveryUsedBudget = ([1, 2, 3, 4, 5] as SpellLevel[]).reduce(
+    (sum, lvl) => sum + lvl * (recoveryPicks[lvl] || 0),
+    0
+  );
+  const expendableRecoveryLevels = ([1, 2, 3, 4, 5] as SpellLevel[]).filter(
+    (lvl) => (character.spellSlots[lvl]?.used || 0) > 0
+  );
 
   const handleSpendHitDie = async () => {
     if (character.hitDice.current <= 0) {
       pushToast('已无剩余生命骰可用', 'warn');
       return;
     }
-    const expr = `1d${character.hitDie}${formatSigned(conMod)}`;
+    const addSong = effectiveSongDie > 0 && !songOfRestUsed;
+    const expr = `1d${character.hitDie}${formatSigned(conMod)}${addSong ? `+1d${effectiveSongDie}` : ''}`;
     const entry = await rollDice({
       expression: expr,
-      label: '短休消耗生命骰回血',
+      label: `短休消耗生命骰回血${addSong ? ` + 休憩曲(1d${effectiveSongDie})` : ''}`,
       advantage: 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
     });
     if (!entry?.roll) return;
+    if (addSong) setSongOfRestUsed(true);
     const heal = Math.max(1, entry.roll.total);
     updateCharacter((prev) => {
       const nextHp = Math.min(prev.hp.max, prev.hp.current + heal);
@@ -1478,26 +1515,54 @@ export const ShortRestModal: React.FC<{
   };
 
   const handleCompleteShortRest = () => {
-    updateCharacter((prev) => ({
-      ...prev,
-      pactSlots: { ...prev.pactSlots, used: 0 },
-      resources: prev.resources.map((r) =>
-        r.resetOn === 'short' ? { ...r, current: r.max } : r
-      ),
-    }));
+    const recoveredNotes: string[] = [];
+    updateCharacter((prev) => {
+      const nextSlots = { ...prev.spellSlots };
+      let usedRecovery = false;
+      if (isArcaneRecoveryEligible && !prev.arcaneRecoveryUsed && recoveryUsedBudget > 0) {
+        usedRecovery = true;
+        for (const lvl of [1, 2, 3, 4, 5] as SpellLevel[]) {
+          const cnt = recoveryPicks[lvl] || 0;
+          if (cnt > 0 && nextSlots[lvl]) {
+            nextSlots[lvl] = {
+              ...nextSlots[lvl],
+              used: Math.max(0, nextSlots[lvl].used - cnt),
+            };
+            recoveredNotes.push(`${lvl}环×${cnt}`);
+          }
+        }
+      }
+      return {
+        ...prev,
+        spellSlots: nextSlots,
+        arcaneRecoveryUsed: prev.arcaneRecoveryUsed || usedRecovery,
+        pactSlots: { ...prev.pactSlots, used: 0 },
+        resources: prev.resources.map((r) =>
+          r.resetOn === 'short'
+            ? { ...r, current: r.max }
+            : usedRecovery && r.effectKind === 'arcaneRecovery'
+              ? { ...r, current: 0 }
+              : r
+        ),
+      };
+    });
     getSocket().emit('log:system-note', {
       title: '短休完成',
-      content: `${character.name} 完成了一次短休（消耗 ${diceSpent} 枚生命骰，共恢复 ${totalHealed} HP），并恢复了所有短休职业资源与契约法术位。`,
+      content: `${character.name} 完成了一次短休（消耗 ${diceSpent} 枚生命骰，共恢复 ${totalHealed} HP）${
+        recoveredNotes.length > 0 ? `，发动【${recoveryName}】恢复法术位：${recoveredNotes.join('、')}` : ''
+      }，并恢复了所有短休职业资源与契约法术位。`,
     });
     pushToast('短休完成，短休资源已恢复！', 'gold');
     setTotalHealed(0);
     setDiceSpent(0);
+    setSongOfRestUsed(false);
+    setRecoveryPicks({});
     onClose();
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="fantasy-panel w-full max-w-md rounded-2xl p-5 shadow-2xl">
+      <div className="fantasy-panel max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl p-5 shadow-2xl">
         <div className="flex items-center justify-between border-b border-gold-500/30 pb-3">
           <div className="flex items-center gap-2 text-amber-300">
             <Coffee className="h-5 w-5" />
@@ -1525,6 +1590,22 @@ export const ShortRestModal: React.FC<{
             </div>
           </div>
 
+          {/* Bard Song of Rest Toggle */}
+          {ownSongDie > 0 ? (
+            <div className="rounded-lg border border-purple-500/40 bg-purple-950/30 px-2.5 py-1.5 text-[11px] text-purple-200">
+              🎵 吟游诗人【休憩曲】：本次短休首次耗生命骰回血自动额外 +{`1d${ownSongDie}`}{songOfRestUsed ? '（已生效）' : ''}
+            </div>
+          ) : (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-obsidian-700 bg-obsidian-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                checked={partyBardSong}
+                onChange={(e) => setPartyBardSong(e.target.checked)}
+              />
+              🎵 队内有吟游诗人演奏【休憩曲】（首次耗生命骰额外 +1d6 HP）
+            </label>
+          )}
+
           <button
             type="button"
             disabled={character.hitDice.current <= 0 || character.hp.current >= character.hp.max}
@@ -1532,8 +1613,67 @@ export const ShortRestModal: React.FC<{
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/50 bg-emerald-500/15 py-2.5 font-bold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Dices className="h-4 w-4" />
-            消耗 1 枚生命骰掷骰回血（1d{character.hitDie}{formatSigned(conMod)}）
+            消耗 1 枚生命骰掷骰回血（1d{character.hitDie}{formatSigned(conMod)}
+            {effectiveSongDie > 0 && !songOfRestUsed ? `+1d${effectiveSongDie}` : ''}）
           </button>
+
+          {/* Wizard Arcane Recovery / Land Druid Natural Recovery */}
+          {isArcaneRecoveryEligible && (
+            <div className="rounded-xl border border-indigo-500/45 bg-indigo-950/25 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-indigo-200">
+                  ✨ {recoveryName}（每日 1 次 · 最高 5 环）
+                </span>
+                <span className="font-mono text-[11px] text-indigo-300">
+                  {character.arcaneRecoveryUsed
+                    ? '今日已用（长休重置）'
+                    : `环阶预算：${recoveryUsedBudget} / ${recoveryBudget}`}
+                </span>
+              </div>
+              {!character.arcaneRecoveryUsed && (
+                expendableRecoveryLevels.length === 0 ? (
+                  <div className="text-[11px] text-slate-400">当前 1–5 环法术位均未消耗</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {expendableRecoveryLevels.map((lvl) => {
+                      const used = character.spellSlots[lvl]?.used || 0;
+                      const picked = recoveryPicks[lvl] || 0;
+                      const canAdd = picked < used && recoveryUsedBudget + lvl <= recoveryBudget;
+                      return (
+                        <div
+                          key={lvl}
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-obsidian-950 px-2 py-1 text-[11px]"
+                        >
+                          <span className="text-indigo-200">{lvl}环(耗{used})</span>
+                          <button
+                            type="button"
+                            disabled={picked <= 0}
+                            onClick={() =>
+                              setRecoveryPicks((p) => ({ ...p, [lvl]: Math.max(0, (p[lvl] || 0) - 1) }))
+                            }
+                            className="rounded bg-obsidian-800 px-1.5 font-bold text-slate-300 disabled:opacity-30"
+                          >
+                            -
+                          </button>
+                          <span className="w-4 text-center font-mono font-bold text-gold-300">{picked}</span>
+                          <button
+                            type="button"
+                            disabled={!canAdd}
+                            onClick={() =>
+                              setRecoveryPicks((p) => ({ ...p, [lvl]: (p[lvl] || 0) + 1 }))
+                            }
+                            className="rounded bg-indigo-500/35 px-1.5 font-bold text-indigo-100 disabled:opacity-30"
+                          >
+                            +
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+            </div>
+          )}
 
           <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-3">
             <div className="mb-1.5 font-semibold text-slate-300">本次短休将恢复以下资源：</div>

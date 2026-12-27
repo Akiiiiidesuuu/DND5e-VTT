@@ -30,6 +30,7 @@ import {
   getAuthorizedRoom,
   plChannel,
   requireDm,
+  syncCombatantSheetTraits,
   type SocketSessionData,
 } from './helpers.js';
 
@@ -254,12 +255,15 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     const member = room.members[session.clientId];
     if (!member) return;
     member.characterSheet = payload.sheet;
-    // V21: If this PC is in combat and has an active Wild Shape form on their sheet, keep combatant in sync!
+    // V21+V25: Keep PC combatant's Wild Shape, Paladin Aura, Feats & Fighting Style reaction hooks in sync!
     const pcCmb = room.combat.combatants.find(
       (c) => c.type === 'pc' && c.ownerClientId === session.clientId
     );
-    if (pcCmb && !pcCmb.wildShapeForm && payload.sheet.wildShapeForm) {
-      pcCmb.wildShapeForm = { ...payload.sheet.wildShapeForm };
+    if (pcCmb) {
+      if (!pcCmb.wildShapeForm && payload.sheet.wildShapeForm) {
+        pcCmb.wildShapeForm = { ...payload.sheet.wildShapeForm };
+      }
+      syncCombatantSheetTraits(pcCmb, payload.sheet);
       broadcastCombat(io, room);
     }
     // Only notify DM channel so DM's PL-sheet inspector updates live without leaking full sheets to other PLs

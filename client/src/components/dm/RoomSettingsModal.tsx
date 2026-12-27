@@ -228,6 +228,31 @@ export const RoomSettingsModal: React.FC = () => {
                 {houseRules.bg3HelpUpEnabled ? 'BG3 房规·1HP拉起' : '标准 5e·仅稳伤/治疗'}
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-obsidian-800 bg-obsidian-950/80 px-3 py-2.5">
+              <div>
+                <div className="font-bold text-slate-100">⚔️ 夹击造优 (DMG p.251 可选房规)</div>
+                <div className="text-[11px] text-slate-400">
+                  两名清醒的同阵营单位站在目标相对两侧 5 尺内时，双方对该目标的近战攻击自动获得优势
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!isDm}
+                onClick={() =>
+                  updateHouseRules({
+                    flankingAdvantage: !houseRules.flankingAdvantage,
+                  })
+                }
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  houseRules.flankingAdvantage
+                    ? 'border-gold-400/70 bg-gold-500/20 text-gold-200'
+                    : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
+                }`}
+              >
+                {houseRules.flankingAdvantage ? '已开启夹击优势' : '已关闭（标准5e）'}
+              </button>
+            </div>
           </div>
 
           {/* Section 2: PL Character Sheet DIY Permission Control */}

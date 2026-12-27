@@ -217,6 +217,12 @@ export function registerModuleHandlers(io: Server, socket: Socket): void {
               max: statBlock.legendaryResistancesMax,
             }
           : undefined,
+        legendaryActions: statBlock.legendaryActionsMax
+          ? {
+              current: statBlock.legendaryActionsMax,
+              max: statBlock.legendaryActionsMax,
+            }
+          : undefined,
         healthTier: computeHealthTier(entity.hp, entity.hp),
         conditions: [],
         isHidden: false,

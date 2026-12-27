@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   buildStatBlockFromEntity,
+  calcTokenDistance3dFt,
   calcTokenDistanceFt,
   calcTokenMoveCostFt,
   createDefaultTurnEconomy,
@@ -30,6 +31,7 @@ import {
   isTargetAllyOf,
   isTokenInsideAoeTemplate,
   resolveMonsterStatBlock,
+  type AmbientLightLevel,
   type AoeTemplateGeometry,
   type MapToken,
 } from '@dnd-vtt/shared';
@@ -37,7 +39,19 @@ import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 import { compressImageFile } from '../../utils/imageCompress';
 
-type MapTool = 'select' | 'target' | 'pan' | 'ruler' | 'ping';
+type MapTool =
+  | 'select'
+  | 'target'
+  | 'pan'
+  | 'ruler'
+  | 'ping'
+  | 'draw'
+  | 'fog-reveal'
+  | 'fog-hide'
+  | 'terrain-add'
+  | 'terrain-erase';
+
+type RulerShape = 'distance' | 'sphere' | 'cone' | 'cube' | 'line';
 
 const WORLD_W = 1600;
 const WORLD_H = 1040;
@@ -70,20 +84,47 @@ export const BattleMapCanvas: React.FC = () => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const mapUploadRef = useRef<HTMLInputElement>(null);
   const mapMenuRef = useRef<HTMLDivElement>(null);
+  const layerMenuRef = useRef<HTMLDivElement>(null);
+  const tacticalMenuRef = useRef<HTMLDivElement>(null);
+  const companionMenuRef = useRef<HTMLDivElement>(null);
 
   const [tool, setTool] = useState<MapTool>('select');
+  const [rulerShape, setRulerShape] = useState<RulerShape>('distance');
+  const [drawColor, setDrawColor] = useState('#f59e0b');
+  const [brushRadius, setBrushRadius] = useState(1);
+  const [activeStroke, setActiveStroke] = useState<Array<{ x: number; y: number }> | null>(null);
+  const paintActiveRef = useRef(false);
+  const paintedCellsRef = useRef<Set<string>>(new Set());
+  const [companionMenuOpen, setCompanionMenuOpen] = useState(false);
+  const [tacticalMenuOpen, setTacticalMenuOpen] = useState(false);
+  const [layerMenuOpen, setLayerMenuOpen] = useState(false);
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [mapMenuOpen, setMapMenuOpen] = useState(false);
 
   useEffect(() => {
-    if (!mapMenuOpen) return;
+    if (!mapMenuOpen && !layerMenuOpen && !tacticalMenuOpen && !companionMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (mapMenuRef.current && !mapMenuRef.current.contains(e.target as Node)) {
+      const t = e.target as Node;
+      if (mapMenuOpen && mapMenuRef.current && !mapMenuRef.current.contains(t)) {
         setMapMenuOpen(false);
+      }
+      if (layerMenuOpen && layerMenuRef.current && !layerMenuRef.current.contains(t)) {
+        setLayerMenuOpen(false);
+      }
+      if (tacticalMenuOpen && tacticalMenuRef.current && !tacticalMenuRef.current.contains(t)) {
+        setTacticalMenuOpen(false);
+      }
+      if (companionMenuOpen && companionMenuRef.current && !companionMenuRef.current.contains(t)) {
+        setCompanionMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMapMenuOpen(false);
+      if (e.key === 'Escape') {
+        setMapMenuOpen(false);
+        setLayerMenuOpen(false);
+        setTacticalMenuOpen(false);
+        setCompanionMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -91,7 +132,7 @@ export const BattleMapCanvas: React.FC = () => {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [mapMenuOpen]);
+  }, [mapMenuOpen, layerMenuOpen, tacticalMenuOpen, companionMenuOpen]);
   const [zoom, setZoom] = useState(0.85);
   const [pan, setPan] = useState({ x: 32, y: 24 });
 
@@ -173,6 +214,7 @@ export const BattleMapCanvas: React.FC = () => {
     const geom: AoeTemplateGeometry = {
       shape: aoePlacement.shape,
       sizeFt: aoePlacement.sizeFt,
+      widthFt: aoePlacement.widthFt,
       originMode: aoePlacement.originMode,
       originX,
       originY,
@@ -427,6 +469,51 @@ export const BattleMapCanvas: React.FC = () => {
       return;
     }
 
+    if (tool === 'draw' && e.button === 0) {
+      e.preventDefault();
+      const pt = screenToWorld(e.clientX, e.clientY);
+      setActiveStroke([pt]);
+      return;
+    }
+
+    if (
+      role === 'DM' &&
+      e.button === 0 &&
+      (tool === 'fog-reveal' ||
+        tool === 'fog-hide' ||
+        tool === 'terrain-add' ||
+        tool === 'terrain-erase')
+    ) {
+      e.preventDefault();
+      paintActiveRef.current = true;
+      paintedCellsRef.current = new Set();
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const gx = Math.floor(pt.x / gridSize);
+      const gy = Math.floor(pt.y / gridSize);
+      const batch: string[] = [];
+      for (let dx = -(brushRadius - 1); dx <= brushRadius - 1; dx++) {
+        for (let dy = -(brushRadius - 1); dy <= brushRadius - 1; dy++) {
+          const cx = gx + dx;
+          const cy = gy + dy;
+          if (cx >= 0 && cy >= 0) {
+            const key = `${cx},${cy}`;
+            paintedCellsRef.current.add(key);
+            batch.push(key);
+          }
+        }
+      }
+      if (tool === 'fog-reveal') {
+        socket.emit('map:update-fog', { enabled: true, revealCells: batch });
+      } else if (tool === 'fog-hide') {
+        socket.emit('map:update-fog', { enabled: true, hideCells: batch });
+      } else if (tool === 'terrain-add') {
+        socket.emit('map:update-terrain', { addCells: batch });
+      } else if (tool === 'terrain-erase') {
+        socket.emit('map:update-terrain', { removeCells: batch });
+      }
+      return;
+    }
+
     if (tool === 'ruler' && e.button === 0) {
       const pt = screenToWorld(e.clientX, e.clientY);
       setRuler({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
@@ -442,6 +529,7 @@ export const BattleMapCanvas: React.FC = () => {
     if (!active) return null;
     const token = battleMap.tokens.find((t) => t.id === draggingToken.id);
     if (!token) return null;
+    if (role === 'PL' && token.kind === 'Companion') return null;
     if (role === 'DM') {
       const tokCmb = findCombatantForToken(token, combat.combatants);
       if (!tokCmb || tokCmb.id !== active.id) return null;
@@ -512,6 +600,47 @@ export const BattleMapCanvas: React.FC = () => {
             y: Math.round(nextY),
             dmFreeMode: role === 'DM' && Boolean(draggingToken.freeDrag),
           });
+        }
+      }
+      return;
+    }
+
+    if (activeStroke) {
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const last = activeStroke[activeStroke.length - 1];
+      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 6) {
+        setActiveStroke((prev) => (prev ? [...prev, pt] : null));
+      }
+      return;
+    }
+
+    if (paintActiveRef.current && role === 'DM') {
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const gx = Math.floor(pt.x / gridSize);
+      const gy = Math.floor(pt.y / gridSize);
+      const batch: string[] = [];
+      for (let dx = -(brushRadius - 1); dx <= brushRadius - 1; dx++) {
+        for (let dy = -(brushRadius - 1); dy <= brushRadius - 1; dy++) {
+          const cx = gx + dx;
+          const cy = gy + dy;
+          if (cx >= 0 && cy >= 0) {
+            const key = `${cx},${cy}`;
+            if (!paintedCellsRef.current.has(key)) {
+              paintedCellsRef.current.add(key);
+              batch.push(key);
+            }
+          }
+        }
+      }
+      if (batch.length > 0) {
+        if (tool === 'fog-reveal') {
+          socket.emit('map:update-fog', { enabled: true, revealCells: batch });
+        } else if (tool === 'fog-hide') {
+          socket.emit('map:update-fog', { enabled: true, hideCells: batch });
+        } else if (tool === 'terrain-add') {
+          socket.emit('map:update-terrain', { addCells: batch });
+        } else if (tool === 'terrain-erase') {
+          socket.emit('map:update-terrain', { removeCells: batch });
         }
       }
       return;
@@ -603,6 +732,14 @@ export const BattleMapCanvas: React.FC = () => {
       }
       setDraggingToken(null);
     }
+    if (activeStroke) {
+      if (activeStroke.length >= 2) {
+        socket.emit('map:add-drawing', { color: drawColor, width: 3, points: activeStroke });
+      }
+      setActiveStroke(null);
+    }
+    paintActiveRef.current = false;
+    paintedCellsRef.current.clear();
     panStartRef.current = null;
     if (ruler) {
       setRuler(null);
@@ -610,6 +747,18 @@ export const BattleMapCanvas: React.FC = () => {
   };
 
   const handleTokenMouseDown = (e: React.MouseEvent, token: MapToken) => {
+    if (pendingTeleport) {
+      e.stopPropagation();
+      e.preventDefault();
+      if (e.button === 2) {
+        cancelPendingTeleport();
+        setTpCursor(null);
+      } else if (e.button === 0) {
+        confirmTeleport();
+      }
+      return;
+    }
+
     if (aoePlacement) {
       // Clicking on a token while aiming an AoE template confirms placement right there!
       e.stopPropagation();
@@ -620,6 +769,19 @@ export const BattleMapCanvas: React.FC = () => {
       } else if (e.button === 0) {
         confirmAoePlacement();
       }
+      return;
+    }
+
+    // Pass through to canvas when using drawing, fog, terrain, ping, or pan tools
+    if (
+      tool === 'draw' ||
+      tool === 'fog-reveal' ||
+      tool === 'fog-hide' ||
+      tool === 'terrain-add' ||
+      tool === 'terrain-erase' ||
+      tool === 'ping' ||
+      tool === 'pan'
+    ) {
       return;
     }
 
@@ -644,16 +806,24 @@ export const BattleMapCanvas: React.FC = () => {
     }
 
     const canMove =
-      role === 'DM' || (token.kind === 'PC' && (!token.ownerClientId || token.ownerClientId === clientId));
+      role === 'DM' ||
+      ((token.kind === 'PC' || token.kind === 'Companion') &&
+        (!token.ownerClientId || token.ownerClientId === clientId));
     if (!canMove) {
       // BG3 UX: PL left-clicking a monster/NPC token directly locks it as target!
       lockTargetByToken(token, e.shiftKey);
       return;
     }
 
-    // Strict turn check for PL token dragging during active combat!
+    // Strict turn check for PL PC token dragging during active combat (Companions move freely under PL control)
     const isDmFreeDrag = role === 'DM' && (dmMoveMode === 'free' || e.ctrlKey);
-    if (role === 'PL' && combat.combatants.length > 0 && combat.activeTurnIndex >= 0) {
+    const isCompanionFreeMove = role === 'PL' && token.kind === 'Companion';
+    if (
+      role === 'PL' &&
+      !isCompanionFreeMove &&
+      combat.combatants.length > 0 &&
+      combat.activeTurnIndex >= 0
+    ) {
       const active = combat.combatants[combat.activeTurnIndex];
       const tokCmb = findCombatantForToken(token, combat.combatants);
       const isMyTurn =
@@ -715,7 +885,7 @@ export const BattleMapCanvas: React.FC = () => {
       offsetX: pt.x - token.x,
       offsetY: pt.y - token.y,
       moved: false,
-      freeDrag: isDmFreeDrag,
+      freeDrag: isDmFreeDrag || isCompanionFreeMove,
     });
   };
 
@@ -795,9 +965,9 @@ export const BattleMapCanvas: React.FC = () => {
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-obsidian-950">
       {/* Map Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-700/80 bg-obsidian-900/95 px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-700/80 bg-obsidian-900/95 px-3 py-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Tool Mode Switch */}
+          {/* Core Mode Switch */}
           <div className="inline-flex rounded-lg border border-obsidian-700 bg-obsidian-950 p-0.5">
             <button
               type="button"
@@ -808,7 +978,7 @@ export const BattleMapCanvas: React.FC = () => {
               }`}
             >
               <MousePointer2 className="h-3.5 w-3.5" />
-              选择
+              <span className="hidden sm:inline">选择</span>
             </button>
             <button
               type="button"
@@ -819,7 +989,7 @@ export const BattleMapCanvas: React.FC = () => {
               }`}
             >
               <Crosshair className="h-3.5 w-3.5" />
-              锁目标
+              <span className="hidden sm:inline">锁目标</span>
             </button>
             <button
               type="button"
@@ -830,46 +1000,314 @@ export const BattleMapCanvas: React.FC = () => {
               }`}
             >
               <Hand className="h-3.5 w-3.5" />
-              平移
-            </button>
-            <button
-              type="button"
-              onClick={() => setTool('ruler')}
-              title="5尺测距工具 (R 或空白处右键拖拽)"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
-                tool === 'ruler' ? 'bg-gold-500/20 text-gold-300' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Ruler className="h-3.5 w-3.5" />
-              测距(R)
-            </button>
-            <button
-              type="button"
-              onClick={() => setTool('ping')}
-              title="地图信号打点通知全员 (P 或 Alt+左键)"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
-                tool === 'ping' ? 'bg-gold-500/20 text-gold-300' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Crosshair className="h-3.5 w-3.5" />
-              打点(P)
+              <span className="hidden sm:inline">平移</span>
             </button>
           </div>
 
-          {/* Add Token */}
-          <button
-            type="button"
-            onClick={handleQuickAddMyPcToken}
-            title={
-              myExistingPcToken
-                ? '你在地图上已有角色棋子，点击立即居中定位'
-                : '将你的角色棋子放置到战棋地图（每名玩家最多 1 枚）'
-            }
-            className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 font-semibold text-sky-200 hover:bg-sky-500/25"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {myExistingPcToken ? '定位己方棋子' : '放置己方棋子'}
-          </button>
+          {/* Folded Tactical Tools (Ruler / Ping / Draw) */}
+          <div ref={tacticalMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setTacticalMenuOpen((v) => !v)}
+              title="测距模板(R)、信号打点(P)、自由画笔标注"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold transition ${
+                tool === 'ruler' || tool === 'ping' || tool === 'draw' || tacticalMenuOpen
+                  ? 'border-gold-400 bg-gold-500/20 text-gold-200'
+                  : 'border-obsidian-700 bg-obsidian-950 text-slate-300 hover:border-gold-500/40 hover:text-gold-200'
+              }`}
+            >
+              <Ruler className="h-3.5 w-3.5" />
+              {tool === 'ruler'
+                ? '测距中'
+                : tool === 'ping'
+                  ? '打点中'
+                  : tool === 'draw'
+                    ? '画笔中'
+                    : '战术工具'}{' '}
+              ▾
+            </button>
+            {tacticalMenuOpen && (
+              <div className="absolute left-0 top-8 z-40 w-44 space-y-1 rounded-xl border border-gold-500/40 bg-obsidian-950 p-1.5 text-xs shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('ruler');
+                    setTacticalMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left ${
+                    tool === 'ruler' ? 'bg-gold-500/20 font-bold text-gold-200' : 'text-slate-200 hover:bg-obsidian-800'
+                  }`}
+                >
+                  <span>📏 测距 / 范围尺</span>
+                  <span className="font-mono text-[10px] text-slate-400">R</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('ping');
+                    setTacticalMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left ${
+                    tool === 'ping' ? 'bg-gold-500/20 font-bold text-gold-200' : 'text-slate-200 hover:bg-obsidian-800'
+                  }`}
+                >
+                  <span>📍 地图打点信号</span>
+                  <span className="font-mono text-[10px] text-slate-400">P</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool((t) => (t === 'draw' ? 'select' : 'draw'));
+                    setTacticalMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left ${
+                    tool === 'draw' ? 'bg-amber-500/20 font-bold text-amber-200' : 'text-slate-200 hover:bg-obsidian-800'
+                  }`}
+                >
+                  <span>✏️ 自由画笔标注</span>
+                </button>
+                {(tool === 'ruler' || tool === 'ping' || tool === 'draw') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTool('select');
+                      setTacticalMenuOpen(false);
+                    }}
+                    className="w-full rounded-lg border-t border-obsidian-800 pt-1.5 text-center text-[11px] text-slate-400 hover:text-white"
+                  >
+                    返回选择模式 (V)
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {tool === 'ruler' && (
+            <div className="inline-flex items-center gap-1 rounded-lg border border-gold-500/35 bg-obsidian-950 px-1.5 py-0.5 text-[11px]">
+              {(
+                [
+                  ['distance', '直尺'],
+                  ['sphere', '球形'],
+                  ['cone', '锥形'],
+                  ['cube', '立方'],
+                  ['line', '线形'],
+                ] as const
+              ).map(([sh, lbl]) => (
+                <button
+                  key={sh}
+                  type="button"
+                  onClick={() => setRulerShape(sh)}
+                  className={`rounded px-1.5 py-0.5 font-semibold ${
+                    rulerShape === sh
+                      ? 'bg-gold-500/25 text-gold-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {tool === 'draw' && (
+            <div className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-obsidian-950 px-1.5 py-0.5 text-[11px]">
+              {['#f59e0b', '#ef4444', '#38bdf8', '#22c55e', '#c084fc'].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setDrawColor(c)}
+                  style={{ backgroundColor: c }}
+                  className={`h-3.5 w-3.5 rounded-full border ${
+                    drawColor === c ? 'border-white scale-110' : 'border-obsidian-700'
+                  }`}
+                />
+              ))}
+              <button
+                type="button"
+                onClick={() => socket.emit('map:undo-drawing')}
+                className="ml-1 rounded bg-obsidian-800 px-1.5 py-0.5 text-slate-300 hover:text-white"
+              >
+                撤销
+              </button>
+              {role === 'DM' && (
+                <button
+                  type="button"
+                  onClick={() => socket.emit('map:clear-drawings')}
+                  className="rounded bg-crimson-900/60 px-1.5 py-0.5 text-rose-200 hover:bg-crimson-700"
+                >
+                  清屏
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setTool('select')}
+                className="rounded bg-obsidian-800 px-1.5 py-0.5 text-slate-200 hover:text-white"
+              >
+                完成
+              </button>
+            </div>
+          )}
+
+          {role === 'DM' &&
+            (tool === 'fog-reveal' ||
+              tool === 'fog-hide' ||
+              tool === 'terrain-add' ||
+              tool === 'terrain-erase') && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-950/35 px-2 py-0.5 text-[11px] text-purple-200">
+                <span className="font-bold">
+                  {tool === 'fog-reveal'
+                    ? '🌫️ 擦除迷雾'
+                    : tool === 'fog-hide'
+                      ? '🌫️ 涂抹迷雾'
+                      : tool === 'terrain-add'
+                        ? '⛰️ 绘制困难地形'
+                        : '⛰️ 擦除困难地形'}
+                </span>
+                <span>笔刷</span>
+                {[1, 2, 3].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setBrushRadius(r)}
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      brushRadius === r
+                        ? 'bg-gold-500 text-obsidian-950 font-bold'
+                        : 'bg-obsidian-900 text-slate-300'
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setTool('select')}
+                  className="rounded bg-obsidian-800 px-1.5 py-0.5 text-slate-200 hover:text-white"
+                >
+                  完成
+                </button>
+              </div>
+            )}
+
+          {/* PL-Only Add/Locate PC Token + Companion Tokens */}
+          {role === 'PL' && (
+            <>
+              <button
+                type="button"
+                onClick={handleQuickAddMyPcToken}
+                title={
+                  myExistingPcToken
+                    ? '你在地图上已有角色棋子，点击立即居中定位'
+                    : '将你的角色棋子放置到战棋地图（每名玩家最多 1 枚）'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 font-semibold text-sky-200 hover:bg-sky-500/25"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {myExistingPcToken ? '定位己方棋子' : '放置己方棋子'}
+              </button>
+
+              {(() => {
+                const myCompanions = (battleMap?.tokens || []).filter(
+                  (t) => t.kind === 'Companion' && t.ownerClientId === clientId
+                );
+                return (
+                  <div ref={companionMenuRef} className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setCompanionMenuOpen((v) => !v)}
+                      title="召唤与管理魔宠、坐骑、召唤兽或灵体武器独立棋子（每人最多 4 枚）"
+                      className="inline-flex items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-500/15 px-2 py-1 font-semibold text-purple-200 hover:bg-purple-500/25"
+                    >
+                      🦉 从属 ({myCompanions.length}/4) ▾
+                    </button>
+                    {companionMenuOpen && (
+                      <div className="absolute left-0 top-8 z-40 w-56 rounded-xl border border-purple-500/40 bg-obsidian-950 p-2 text-xs shadow-2xl space-y-1.5">
+                        {myCompanions.length > 0 && (
+                          <div className="space-y-1 border-b border-obsidian-800 pb-1.5">
+                            <div className="text-[10px] font-bold text-purple-300">
+                              已放置从属棋子（可直接拖拽）
+                            </div>
+                            {myCompanions.map((ct) => (
+                              <div
+                                key={ct.id}
+                                className="flex items-center justify-between gap-1 rounded-lg bg-obsidian-900 px-2 py-1"
+                              >
+                                <span className="truncate text-[11px] text-slate-200">{ct.name}</span>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const vw = viewportRef.current?.clientWidth || 800;
+                                      const vh = viewportRef.current?.clientHeight || 540;
+                                      setPan({ x: vw / 2 - ct.x * zoom, y: vh / 2 - ct.y * zoom });
+                                      setCompanionMenuOpen(false);
+                                    }}
+                                    className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-obsidian-700"
+                                  >
+                                    定位
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => socket.emit('token:remove', { tokenId: ct.id })}
+                                    className="rounded bg-crimson-900/60 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-crimson-700"
+                                  >
+                                    移除
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <div className="text-[10px] font-bold text-slate-400">召唤新从属棋子</div>
+                        {(
+                          [
+                            ['familiar', '🦉 魔宠（猫头鹰等）', '#a855f7', 1],
+                            ['mount', '🐴 坐骑 / 战马', '#d97706', 2],
+                            ['summon', '🐺 召唤野兽/元素', '#10b981', 1],
+                            ['spiritual_weapon', '⚔️ 灵体武器', '#38bdf8', 1],
+                          ] as const
+                        ).map(([kind, label, color, sz]) => (
+                          <button
+                            key={kind}
+                            type="button"
+                            disabled={myCompanions.length >= 4}
+                            onClick={() => {
+                              const baseX = myExistingPcToken ? myExistingPcToken.x + gridSize : 256;
+                              const baseY = myExistingPcToken ? myExistingPcToken.y : 256;
+                              socket.emit(
+                                'token:add',
+                                {
+                                  token: {
+                                    name: `${character.name}·${label.replace(/^[^\s]+\s/, '')}`,
+                                    kind: 'Companion',
+                                    companionKind: kind,
+                                    ownerClientId: clientId,
+                                    x: baseX,
+                                    y: baseY,
+                                    sizeInCells: sz,
+                                    color,
+                                    isHidden: false,
+                                    label: label.slice(0, 2),
+                                  },
+                                },
+                                (res: { ok: boolean; error?: string }) => {
+                                  if (res?.ok) pushToast(`已放置从属棋子：${label}`, 'gold');
+                                  else if (res?.error) pushToast(res.error, 'error');
+                                }
+                              );
+                              setCompanionMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800 disabled:opacity-40"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </>
+          )}
 
           {role === 'DM' && (
             <>
@@ -892,8 +1330,8 @@ export const BattleMapCanvas: React.FC = () => {
           )}
         </div>
 
-        {/* Right Controls: Compact Map Settings & View Dropdown */}
-        <div ref={mapMenuRef} className="relative flex items-center gap-1.5">
+        {/* Right Controls: DM Move Mode + DM Layers Dropdown + View Settings Dropdown */}
+        <div className="flex items-center gap-1.5">
           {role === 'DM' && (
             <button
               type="button"
@@ -908,115 +1346,330 @@ export const BattleMapCanvas: React.FC = () => {
               {dmMoveMode === 'free' ? '👑 自由场控' : '⚔️ 规则移动'}
             </button>
           )}
-          <span className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-[11px] text-slate-300">
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={() => setMapMenuOpen((v) => !v)}
-            title="展开地图视角、网格、吸附与底图上传设置"
-            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold transition ${
-              mapMenuOpen
-                ? 'border-gold-400 bg-gold-500/20 text-gold-200'
-                : 'border-obsidian-700 bg-obsidian-950 text-slate-300 hover:border-gold-500/40 hover:text-gold-200'
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            地图设置 ▾
-          </button>
 
-          {mapMenuOpen && (
-            <div className="absolute right-0 top-9 z-40 w-64 space-y-2.5 rounded-xl border border-gold-500/45 bg-obsidian-950 p-3 text-xs shadow-2xl">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-300">棋子吸附网格</span>
-                <button
-                  type="button"
-                  onClick={() => setSnapToGrid((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
-                    snapToGrid
-                      ? 'border-gold-500/50 bg-gold-500/20 text-gold-200'
-                      : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
-                  }`}
-                >
-                  <Magnet className="h-3 w-3" />
-                  {snapToGrid ? '已开启' : '已关闭'}
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <span className="text-slate-300">画布缩放</span>
-                <div className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-900 px-1 py-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.15).toFixed(2))))}
-                    className="p-1 text-slate-300 hover:text-gold-300"
-                    title="缩小"
-                  >
-                    <ZoomOut className="h-3.5 w-3.5" />
-                  </button>
-                  <span className="w-10 text-center font-mono text-[11px] text-slate-200">
-                    {Math.round(zoom * 100)}%
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
-                    className="p-1 text-slate-300 hover:text-gold-300"
-                    title="放大"
-                  >
-                    <ZoomIn className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setZoom(0.85);
-                      setPan({ x: 32, y: 24 });
-                    }}
-                    className="p-1 text-slate-400 hover:text-gold-300"
-                    title="重置视角"
-                  >
-                    <Maximize2 className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
-
-              {role === 'DM' && battleMap && (
-                <div className="space-y-1 border-t border-obsidian-800 pt-2">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="flex items-center gap-1 text-slate-300">
-                      <Grid className="h-3.5 w-3.5 text-slate-400" />
-                      网格大小 (1格=5尺)
-                    </span>
-                    <span className="font-mono text-gold-300">{gridSize}px</span>
+          {/* DM Tactical Layers Popover (Fog, Terrain, Lighting, Hazard Zones) */}
+          {role === 'DM' && (
+            <div ref={layerMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setLayerMenuOpen((v) => !v)}
+                title="管理战争迷雾、困难地形、环境光照、光源与法术持续场地"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold transition ${
+                  layerMenuOpen ||
+                  battleMap?.fog?.enabled ||
+                  (battleMap?.lighting?.ambient && battleMap.lighting.ambient !== 'bright') ||
+                  (battleMap?.hazardZones || []).length > 0
+                    ? 'border-purple-400/70 bg-purple-950/45 text-purple-200'
+                    : 'border-obsidian-700 bg-obsidian-950 text-slate-300 hover:border-purple-400/50 hover:text-purple-200'
+                }`}
+              >
+                🗺️ 图层 ▾
+              </button>
+              {layerMenuOpen && (
+                <div className="absolute right-0 top-9 z-40 max-h-[72vh] w-72 space-y-2.5 overflow-y-auto rounded-xl border border-purple-500/45 bg-obsidian-950 p-3 text-xs shadow-2xl">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-purple-200">🌫️ 战争迷雾 (Fog)</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          socket.emit('map:update-fog', {
+                            enabled: !battleMap?.fog?.enabled,
+                          })
+                        }
+                        className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                          battleMap?.fog?.enabled
+                            ? 'bg-purple-500/30 text-purple-200 border border-purple-400/60'
+                            : 'bg-obsidian-800 text-slate-400'
+                        }`}
+                      >
+                        {battleMap?.fog?.enabled ? '已开启' : '未开启'}
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTool('fog-reveal');
+                          setLayerMenuOpen(false);
+                        }}
+                        className="rounded bg-obsidian-850 px-2 py-1 text-emerald-200 hover:bg-obsidian-800"
+                      >
+                        擦除揭开
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTool('fog-hide');
+                          setLayerMenuOpen(false);
+                        }}
+                        className="rounded bg-obsidian-850 px-2 py-1 text-slate-300 hover:bg-obsidian-800"
+                      >
+                        重新覆盖
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => socket.emit('map:update-fog', { enabled: true, revealAll: true })}
+                        className="rounded bg-obsidian-900 px-2 py-1 text-slate-300 hover:text-white"
+                      >
+                        全图揭开
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => socket.emit('map:update-fog', { enabled: true, hideAll: true })}
+                        className="rounded bg-obsidian-900 px-2 py-1 text-rose-300 hover:text-rose-200"
+                      >
+                        全图遮蔽
+                      </button>
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={32}
-                    max={120}
-                    step={4}
-                    value={gridSize}
-                    onChange={(e) =>
-                      socket.emit('map:update-config', { gridSize: Number(e.target.value) })
-                    }
-                    className="w-full accent-gold-400"
-                  />
-                </div>
-              )}
 
-              {role === 'DM' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    mapUploadRef.current?.click();
-                    setMapMenuOpen(false);
-                  }}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-gold-500/45 bg-gold-500/15 py-1.5 font-semibold text-gold-200 hover:bg-gold-500/25"
-                >
-                  <ImagePlus className="h-3.5 w-3.5" />
-                  上传本地地图底图
-                </button>
+                  <div className="space-y-1.5 border-t border-obsidian-800 pt-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-amber-200">⛰️ 困难地形层</span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {(battleMap?.difficultTerrainCells || []).length} 格
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTool('terrain-add');
+                          setLayerMenuOpen(false);
+                        }}
+                        className="rounded bg-amber-950/60 px-1.5 py-1 text-amber-200 hover:bg-amber-900/70"
+                      >
+                        绘制
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTool('terrain-erase');
+                          setLayerMenuOpen(false);
+                        }}
+                        className="rounded bg-obsidian-850 px-1.5 py-1 text-slate-300 hover:bg-obsidian-800"
+                      >
+                        擦除
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => socket.emit('map:update-terrain', { clearAll: true })}
+                        className="rounded bg-obsidian-900 px-1.5 py-1 text-rose-300 hover:text-rose-200"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 border-t border-obsidian-800 pt-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-sky-200">🔦 环境光照与光源</span>
+                      <span className="text-[10px] text-slate-400">
+                        光源 {(battleMap?.lighting?.sources || []).length}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 text-[10px]">
+                      {(
+                        [
+                          ['bright', '☀️ 明亮'],
+                          ['dim', '🌆 微光'],
+                          ['darkness', '🌑 黑暗'],
+                        ] as Array<[AmbientLightLevel, string]>
+                      ).map(([lvl, lbl]) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() => socket.emit('map:update-lighting', { ambient: lvl })}
+                          className={`rounded px-1.5 py-1 font-semibold ${
+                            (battleMap?.lighting?.ambient || 'bright') === lvl
+                              ? 'border border-gold-400 bg-gold-500/20 text-gold-200'
+                              : 'bg-obsidian-900 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    {(battleMap?.lighting?.sources || []).length > 0 && (
+                      <div className="space-y-1 pt-1">
+                        {(battleMap?.lighting?.sources || []).map((src) => (
+                          <div
+                            key={src.id}
+                            className="flex items-center justify-between gap-1 rounded bg-obsidian-900 px-2 py-1 text-[10px]"
+                          >
+                            <span className="truncate text-amber-200">
+                              🔥 {src.name} ({src.brightRadiusFt}/{src.brightRadiusFt + src.dimRadiusFt}尺)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                socket.emit('map:update-lighting', { removeSourceId: src.id })
+                              }
+                              className="shrink-0 text-slate-400 hover:text-rose-300"
+                              title="熄灭此光源"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => socket.emit('map:update-lighting', { clearSources: true })}
+                          className="w-full rounded bg-obsidian-900 py-1 text-[10px] text-rose-300 hover:bg-obsidian-800"
+                        >
+                          熄灭全部光源
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {(battleMap?.hazardZones || []).length > 0 && (
+                    <div className="space-y-1.5 border-t border-obsidian-800 pt-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold text-rose-200">🌀 持续法术场地</span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {(battleMap?.hazardZones || []).length}
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {(battleMap?.hazardZones || []).map((hz) => (
+                          <div
+                            key={hz.id}
+                            className="flex items-center justify-between gap-1 rounded bg-obsidian-900 px-2 py-1 text-[10px]"
+                          >
+                            <span className="truncate text-slate-200">
+                              {hz.name} ({hz.sizeFt}尺)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => socket.emit('map:remove-hazard-zone', { zoneId: hz.id })}
+                              className="shrink-0 text-slate-400 hover:text-rose-300"
+                              title="移除此法术场地"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
+
+          {/* Compact View & Map Settings Dropdown */}
+          <div ref={mapMenuRef} className="relative flex items-center gap-1.5">
+            <span className="hidden rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-[11px] text-slate-300 sm:inline">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={() => setMapMenuOpen((v) => !v)}
+              title="展开地图视角、网格、吸附与底图上传设置"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold transition ${
+                mapMenuOpen
+                  ? 'border-gold-400 bg-gold-500/20 text-gold-200'
+                  : 'border-obsidian-700 bg-obsidian-950 text-slate-300 hover:border-gold-500/40 hover:text-gold-200'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              视图 ▾
+            </button>
+
+            {mapMenuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-60 space-y-2.5 rounded-xl border border-gold-500/45 bg-obsidian-950 p-3 text-xs shadow-2xl">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">棋子吸附网格</span>
+                  <button
+                    type="button"
+                    onClick={() => setSnapToGrid((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                      snapToGrid
+                        ? 'border-gold-500/50 bg-gold-500/20 text-gold-200'
+                        : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
+                    }`}
+                  >
+                    <Magnet className="h-3 w-3" />
+                    {snapToGrid ? '已开启' : '已关闭'}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">画布缩放</span>
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-900 px-1 py-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.15).toFixed(2))))}
+                      className="p-1 text-slate-300 hover:text-gold-300"
+                      title="缩小"
+                    >
+                      <ZoomOut className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="w-10 text-center font-mono text-[11px] text-slate-200">
+                      {Math.round(zoom * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
+                      className="p-1 text-slate-300 hover:text-gold-300"
+                      title="放大"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setZoom(0.85);
+                        setPan({ x: 32, y: 24 });
+                      }}
+                      className="p-1 text-slate-400 hover:text-gold-300"
+                      title="重置视角"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+
+                {role === 'DM' && battleMap && (
+                  <>
+                    <div className="space-y-1 border-t border-obsidian-800 pt-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="flex items-center gap-1 text-slate-300">
+                          <Grid className="h-3.5 w-3.5 text-slate-400" />
+                          网格大小 (1格=5尺)
+                        </span>
+                        <span className="font-mono text-gold-300">{gridSize}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={32}
+                        max={120}
+                        step={4}
+                        value={gridSize}
+                        onChange={(e) =>
+                          socket.emit('map:update-config', { gridSize: Number(e.target.value) })
+                        }
+                        className="w-full accent-gold-400"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mapUploadRef.current?.click();
+                        setMapMenuOpen(false);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-gold-500/45 bg-gold-500/15 py-1.5 font-semibold text-gold-200 hover:bg-gold-500/25"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      上传本地地图底图
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1208,6 +1861,16 @@ export const BattleMapCanvas: React.FC = () => {
                   transform: 'translate(-50%, -50%)',
                 }}
                 className={`group absolute flex cursor-grab items-center justify-center rounded-full border-2 shadow-lg transition-all active:cursor-grabbing ${
+                  tool === 'draw' ||
+                  tool === 'fog-reveal' ||
+                  tool === 'fog-hide' ||
+                  tool === 'terrain-add' ||
+                  tool === 'terrain-erase' ||
+                  tool === 'ping' ||
+                  tool === 'pan'
+                    ? 'pointer-events-none'
+                    : ''
+                } ${
                   isDeadMonster
                     ? 'border-slate-600 opacity-45 grayscale'
                     : token.isHidden
@@ -1220,7 +1883,9 @@ export const BattleMapCanvas: React.FC = () => {
                             ? 'border-gold-300 shadow-gold'
                             : token.kind === 'Monster'
                               ? 'border-rose-400'
-                              : 'border-sky-300'
+                              : token.kind === 'Companion'
+                                ? 'border-purple-400'
+                                : 'border-sky-300'
                 } ${isDragging ? 'z-30 ring-4 ring-gold-400/50' : 'z-10 hover:z-20'}`}
               >
                 <div
@@ -1252,6 +1917,16 @@ export const BattleMapCanvas: React.FC = () => {
                 {token.isHidden && role === 'DM' && (
                   <span className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-purple-700 text-white shadow">
                     <EyeOff className="h-3 w-3" />
+                  </span>
+                )}
+
+                {/* V26 Tier-3: Elevation / Flying Badge */}
+                {(token.elevationFt || 0) > 0 && (
+                  <span
+                    title={`当前高度：${token.elevationFt} 尺（高空/飞行状态，右键可调整高度或结算坠落）`}
+                    className="pointer-events-none absolute -top-3.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border border-sky-400/70 bg-sky-950/95 px-1.5 py-0.2 font-mono text-[9px] font-bold text-sky-200 shadow"
+                  >
+                    🪽{token.elevationFt}尺
                   </span>
                 )}
 
@@ -1294,7 +1969,7 @@ export const BattleMapCanvas: React.FC = () => {
                       ? findTokenForCombatant(actorCmb, battleMap.tokens)
                       : undefined;
                     if (actorTok && actorTok.id !== token.id) {
-                      distFt = calcTokenDistanceFt(actorTok, token, gridSize);
+                      distFt = calcTokenDistance3dFt(actorTok, token, gridSize);
                     }
                   }
                   return (
@@ -1436,6 +2111,113 @@ export const BattleMapCanvas: React.FC = () => {
                   />
                 );
               })()}
+              {aoeState.geom.shape === 'line' && (() => {
+                const len = aoeState.sizePx;
+                const w = ((aoeState.geom.widthFt || 5) / 5) * gridSize;
+                const deg = (aoeState.geom.angleRad * 180) / Math.PI;
+                return (
+                  <g transform={`translate(${aoeState.geom.originX}, ${aoeState.geom.originY}) rotate(${deg})`}>
+                    <rect
+                      x={0}
+                      y={-w / 2}
+                      width={len}
+                      height={w}
+                      rx={4 / zoom}
+                      fill="rgba(56, 189, 248, 0.26)"
+                      stroke="#38bdf8"
+                      strokeWidth={3 / zoom}
+                      strokeDasharray={`${10 / zoom} ${6 / zoom}`}
+                    />
+                  </g>
+                );
+              })()}
+            </svg>
+          )}
+
+          {/* V25: Persistent Map Hazard Zones & Spell Auras (Spirit Guardians, Web, Grease, Darkness, Silence, Wall of Fire) */}
+          {battleMap && (battleMap.hazardZones || []).length > 0 && (
+            <svg
+              width={WORLD_W}
+              height={WORLD_H}
+              className="pointer-events-none absolute inset-0 z-20"
+            >
+              {(battleMap.hazardZones || []).map((z) => {
+                let cx = z.x;
+                let cy = z.y;
+                if (z.attachedToCombatantId) {
+                  const anchorCmb = combat.combatants.find((c) => c.id === z.attachedToCombatantId);
+                  const anchorTok = anchorCmb
+                    ? battleMap.tokens.find(
+                        (t) =>
+                          (anchorCmb.ownerClientId && t.ownerClientId === anchorCmb.ownerClientId) ||
+                          (anchorCmb.entityId && t.entityId === anchorCmb.entityId) ||
+                          t.name === anchorCmb.name
+                      )
+                    : undefined;
+                  if (anchorTok) {
+                    cx = anchorTok.x;
+                    cy = anchorTok.y;
+                  }
+                }
+                const sizePx = (z.sizeFt / 5) * gridSize;
+                const widthPx = ((z.widthFt || 5) / 5) * gridSize;
+                return (
+                  <g key={z.id}>
+                    {(z.shape === 'sphere' || z.shape === 'aura') && (
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={sizePx}
+                        fill={z.color}
+                        fillOpacity={z.blocksSight ? 0.58 : 0.22}
+                        stroke={z.color}
+                        strokeWidth={2.5 / zoom}
+                        strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                      />
+                    )}
+                    {z.shape === 'cube' && (
+                      <rect
+                        x={cx - sizePx / 2}
+                        y={cy - sizePx / 2}
+                        width={sizePx}
+                        height={sizePx}
+                        rx={6 / zoom}
+                        fill={z.color}
+                        fillOpacity={0.22}
+                        stroke={z.color}
+                        strokeWidth={2.5 / zoom}
+                        strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                      />
+                    )}
+                    {z.shape === 'line' && (
+                      <g transform={`translate(${cx}, ${cy}) rotate(${z.angleDeg || 0})`}>
+                        <rect
+                          x={0}
+                          y={-widthPx / 2}
+                          width={sizePx}
+                          height={widthPx}
+                          rx={4 / zoom}
+                          fill={z.color}
+                          fillOpacity={0.32}
+                          stroke={z.color}
+                          strokeWidth={2.5 / zoom}
+                          strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                        />
+                      </g>
+                    )}
+                    <text
+                      x={cx}
+                      y={cy - (z.shape === 'line' ? widthPx / 2 + 10 / zoom : sizePx - 14 / zoom)}
+                      textAnchor="middle"
+                      fill="#f8fafc"
+                      fontSize={11 / zoom}
+                      fontWeight="bold"
+                    >
+                      🌀 {z.name}
+                    </text>
+                  </g>
+                );
+              })}
             </svg>
           )}
 
@@ -1566,13 +2348,244 @@ export const BattleMapCanvas: React.FC = () => {
             </svg>
           )}
 
-          {/* 5ft Distance Ruler SVG Overlay */}
+          {/* V26 Tier-3: Painted Difficult Terrain Layer */}
+          {battleMap && (battleMap.difficultTerrainCells || []).length > 0 && (
+            <svg width={WORLD_W} height={WORLD_H} className="pointer-events-none absolute inset-0 z-[5]">
+              <defs>
+                <pattern id="diff-hatch" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <line x1="0" y1="0" x2="0" y2="12" stroke="#f59e0b" strokeWidth="2.5" strokeOpacity="0.45" />
+                </pattern>
+              </defs>
+              {(battleMap.difficultTerrainCells || []).map((key) => {
+                const [gx, gy] = key.split(',').map(Number);
+                if (!Number.isFinite(gx) || !Number.isFinite(gy)) return null;
+                return (
+                  <rect
+                    key={key}
+                    x={gx * gridSize}
+                    y={gy * gridSize}
+                    width={gridSize}
+                    height={gridSize}
+                    fill="url(#diff-hatch)"
+                    stroke="#f59e0b"
+                    strokeOpacity={0.38}
+                    strokeWidth={1}
+                  />
+                );
+              })}
+            </svg>
+          )}
+
+          {/* V26 Tier-3: Ambient Lighting & Dynamic Light Sources Overlay */}
+          {battleMap?.lighting &&
+            (battleMap.lighting.ambient !== 'bright' || (battleMap.lighting.sources || []).length > 0) && (
+              <svg width={WORLD_W} height={WORLD_H} className="pointer-events-none absolute inset-0 z-[22]">
+                <defs>
+                  <mask id="vtt-light-mask">
+                    <rect x={0} y={0} width={WORLD_W} height={WORLD_H} fill="white" />
+                    {(battleMap.lighting.sources || []).map((src) => {
+                      const att = src.attachedTokenId
+                        ? battleMap.tokens.find((t) => t.id === src.attachedTokenId)
+                        : undefined;
+                      const sx = att ? att.x : src.x;
+                      const sy = att ? att.y : src.y;
+                      const brightPx = (src.brightRadiusFt / 5) * gridSize;
+                      const totalPx = ((src.brightRadiusFt + src.dimRadiusFt) / 5) * gridSize;
+                      return (
+                        <g key={src.id}>
+                          <circle cx={sx} cy={sy} r={totalPx} fill="#666666" />
+                          <circle cx={sx} cy={sy} r={brightPx} fill="black" />
+                        </g>
+                      );
+                    })}
+                  </mask>
+                </defs>
+                {battleMap.lighting.ambient !== 'bright' && (
+                  <rect
+                    x={0}
+                    y={0}
+                    width={WORLD_W}
+                    height={WORLD_H}
+                    fill="#02040a"
+                    fillOpacity={
+                      battleMap.lighting.ambient === 'darkness'
+                        ? role === 'DM'
+                          ? 0.42
+                          : 0.78
+                        : role === 'DM'
+                          ? 0.2
+                          : 0.4
+                    }
+                    mask="url(#vtt-light-mask)"
+                  />
+                )}
+                {(battleMap.lighting.sources || []).map((src) => {
+                  const att = src.attachedTokenId
+                    ? battleMap.tokens.find((t) => t.id === src.attachedTokenId)
+                    : undefined;
+                  const sx = att ? att.x : src.x;
+                  const sy = att ? att.y : src.y;
+                  const brightPx = (src.brightRadiusFt / 5) * gridSize;
+                  const totalPx = ((src.brightRadiusFt + src.dimRadiusFt) / 5) * gridSize;
+                  return (
+                    <g key={`glow-${src.id}`}>
+                      <circle
+                        cx={sx}
+                        cy={sy}
+                        r={totalPx}
+                        fill="none"
+                        stroke={src.color || '#fbbf24'}
+                        strokeOpacity={0.35}
+                        strokeDasharray="6 6"
+                        strokeWidth={1.5 / zoom}
+                      />
+                      <circle
+                        cx={sx}
+                        cy={sy}
+                        r={brightPx}
+                        fill={src.color || '#fbbf24'}
+                        fillOpacity={0.08}
+                        stroke={src.color || '#fbbf24'}
+                        strokeOpacity={0.55}
+                        strokeWidth={1.5 / zoom}
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+            )}
+
+          {/* V26 Tier-3: Fog of War Overlay (Solid black for PL; semi-transparent for DM) */}
+          {battleMap?.fog?.enabled && (
+            <svg width={WORLD_W} height={WORLD_H} className="pointer-events-none absolute inset-0 z-[26]">
+              <defs>
+                <mask id="vtt-fog-mask">
+                  <rect x={0} y={0} width={WORLD_W} height={WORLD_H} fill="white" />
+                  {(battleMap.fog.revealedCells || []).map((key) => {
+                    const [gx, gy] = key.split(',').map(Number);
+                    if (!Number.isFinite(gx) || !Number.isFinite(gy)) return null;
+                    return (
+                      <rect
+                        key={key}
+                        x={gx * gridSize}
+                        y={gy * gridSize}
+                        width={gridSize + 1}
+                        height={gridSize + 1}
+                        fill="black"
+                      />
+                    );
+                  })}
+                </mask>
+              </defs>
+              <rect
+                x={0}
+                y={0}
+                width={WORLD_W}
+                height={WORLD_H}
+                fill="#04060c"
+                fillOpacity={role === 'DM' ? 0.56 : 0.98}
+                mask="url(#vtt-fog-mask)"
+              />
+            </svg>
+          )}
+
+          {/* V26 Tier-3: Freehand Tactical Drawings Overlay */}
+          {((battleMap?.drawings || []).length > 0 || activeStroke) && (
+            <svg width={WORLD_W} height={WORLD_H} className="pointer-events-none absolute inset-0 z-[28]">
+              {(battleMap?.drawings || []).map((st) => (
+                <polyline
+                  key={st.id}
+                  points={st.points.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="none"
+                  stroke={st.color}
+                  strokeWidth={st.width / zoom}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeOpacity={0.9}
+                />
+              ))}
+              {activeStroke && activeStroke.length >= 2 && (
+                <polyline
+                  points={activeStroke.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="none"
+                  stroke={drawColor}
+                  strokeWidth={3 / zoom}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+            </svg>
+          )}
+
+          {/* 5ft Distance & Free Geometry Ruler SVG Overlay */}
           {ruler && rulerStats && (
             <svg
               width={WORLD_W}
               height={WORLD_H}
               className="pointer-events-none absolute inset-0 z-40"
             >
+              {rulerShape === 'sphere' && (
+                <circle
+                  cx={ruler.x1}
+                  cy={ruler.y1}
+                  r={Math.hypot(ruler.x2 - ruler.x1, ruler.y2 - ruler.y1)}
+                  fill="rgba(243, 217, 139, 0.16)"
+                  stroke="#f3d98b"
+                  strokeWidth={2.5 / zoom}
+                  strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                />
+              )}
+              {rulerShape === 'cube' && (() => {
+                const side = Math.max(gridSize, Math.hypot(ruler.x2 - ruler.x1, ruler.y2 - ruler.y1) * 2);
+                return (
+                  <rect
+                    x={ruler.x1 - side / 2}
+                    y={ruler.y1 - side / 2}
+                    width={side}
+                    height={side}
+                    fill="rgba(243, 217, 139, 0.16)"
+                    stroke="#f3d98b"
+                    strokeWidth={2.5 / zoom}
+                    strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                  />
+                );
+              })()}
+              {rulerShape === 'cone' && (() => {
+                const len = Math.max(10, Math.hypot(ruler.x2 - ruler.x1, ruler.y2 - ruler.y1));
+                const ang = Math.atan2(ruler.y2 - ruler.y1, ruler.x2 - ruler.x1);
+                const half = Math.atan(0.5);
+                const p1x = ruler.x1 + Math.cos(ang - half) * len;
+                const p1y = ruler.y1 + Math.sin(ang - half) * len;
+                const p2x = ruler.x1 + Math.cos(ang + half) * len;
+                const p2y = ruler.y1 + Math.sin(ang + half) * len;
+                return (
+                  <polygon
+                    points={`${ruler.x1},${ruler.y1} ${p1x},${p1y} ${p2x},${p2y}`}
+                    fill="rgba(243, 217, 139, 0.16)"
+                    stroke="#f3d98b"
+                    strokeWidth={2.5 / zoom}
+                    strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                  />
+                );
+              })()}
+              {rulerShape === 'line' && (() => {
+                const len = Math.max(10, Math.hypot(ruler.x2 - ruler.x1, ruler.y2 - ruler.y1));
+                const deg = (Math.atan2(ruler.y2 - ruler.y1, ruler.x2 - ruler.x1) * 180) / Math.PI;
+                return (
+                  <g transform={`translate(${ruler.x1}, ${ruler.y1}) rotate(${deg})`}>
+                    <rect
+                      x={0}
+                      y={-gridSize / 2}
+                      width={len}
+                      height={gridSize}
+                      fill="rgba(56, 189, 248, 0.2)"
+                      stroke="#38bdf8"
+                      strokeWidth={2.5 / zoom}
+                      strokeDasharray={`${8 / zoom} ${5 / zoom}`}
+                    />
+                  </g>
+                );
+              })()}
               <line
                 x1={ruler.x1}
                 y1={ruler.y1}
@@ -1616,7 +2629,10 @@ export const BattleMapCanvas: React.FC = () => {
       {/* Token Right-Click Context Menu */}
       {contextMenu && (
         <div
-          style={{ left: contextMenu.clientX, top: contextMenu.clientY }}
+          style={{
+            left: Math.max(8, Math.min(contextMenu.clientX, window.innerWidth - 208)),
+            top: Math.max(8, Math.min(contextMenu.clientY, window.innerHeight - 280)),
+          }}
           onClick={(e) => e.stopPropagation()}
           className="fixed z-50 w-48 rounded-xl border border-gold-500/40 bg-obsidian-900 p-1.5 text-xs shadow-2xl"
         >
@@ -1791,6 +2807,104 @@ export const BattleMapCanvas: React.FC = () => {
                 </div>
               </div>
             </>
+          )}
+
+          {/* V26 Tier-3: Elevation / Flight & Torch Light Controls in Token Context Menu */}
+          {(role === 'DM' || contextMenu.token.ownerClientId === clientId) && (
+            <div className="my-1 space-y-1 border-t border-obsidian-800 pt-1.5 px-2">
+              <div className="flex items-center justify-between text-[11px] text-sky-200">
+                <span>🪽 高度 {contextMenu.token.elevationFt || 0}尺</span>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      socket.emit('token:set-elevation', {
+                        tokenId: contextMenu.token.id,
+                        elevationFt: (contextMenu.token.elevationFt || 0) + 10,
+                      });
+                      setContextMenu(null);
+                    }}
+                    className="rounded bg-sky-900/70 px-1.5 py-0.5 font-mono text-[10px] text-sky-100 hover:bg-sky-800"
+                  >
+                    +10
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      socket.emit('token:set-elevation', {
+                        tokenId: contextMenu.token.id,
+                        elevationFt: Math.max(0, (contextMenu.token.elevationFt || 0) - 10),
+                      });
+                      setContextMenu(null);
+                    }}
+                    className="rounded bg-obsidian-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 hover:bg-obsidian-700"
+                  >
+                    -10
+                  </button>
+                  {(contextMenu.token.elevationFt || 0) >= 10 && (
+                    <button
+                      type="button"
+                      title="结算 5e 坠落伤害 (1d6/10尺 钝击 + 倒地)"
+                      onClick={() => {
+                        socket.emit('token:set-elevation', {
+                          tokenId: contextMenu.token.id,
+                          elevationFt: 0,
+                          dropFall: true,
+                        });
+                        setContextMenu(null);
+                      }}
+                      className="rounded bg-crimson-900/80 px-1.5 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-crimson-700"
+                    >
+                      坠落
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex gap-1 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    socket.emit('map:update-lighting', {
+                      addSource: {
+                        name: `${contextMenu.token.name}·火把`,
+                        x: contextMenu.token.x,
+                        y: contextMenu.token.y,
+                        brightRadiusFt: 20,
+                        dimRadiusFt: 20,
+                        attachedTokenId: contextMenu.token.id,
+                        color: '#f59e0b',
+                        durationMinutes: 60,
+                      },
+                    });
+                    setContextMenu(null);
+                  }}
+                  className="flex-1 rounded bg-amber-950/60 px-1.5 py-1 text-amber-200 hover:bg-amber-900/70"
+                >
+                  🔥 火把(20/40)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    socket.emit('map:update-lighting', {
+                      addSource: {
+                        name: `${contextMenu.token.name}·光亮术`,
+                        x: contextMenu.token.x,
+                        y: contextMenu.token.y,
+                        brightRadiusFt: 20,
+                        dimRadiusFt: 20,
+                        attachedTokenId: contextMenu.token.id,
+                        color: '#7dd3fc',
+                        durationMinutes: 60,
+                      },
+                    });
+                    setContextMenu(null);
+                  }}
+                  className="flex-1 rounded bg-sky-950/60 px-1.5 py-1 text-sky-200 hover:bg-sky-900/70"
+                >
+                  ✨ 光亮术
+                </button>
+              </div>
+            </div>
           )}
 
           {(role === 'DM' || contextMenu.token.ownerClientId === clientId) && (

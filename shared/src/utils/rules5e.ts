@@ -14,7 +14,7 @@ import type {
 } from '../types/character.js';
 import type { Combatant, CoverLevel, CustomBuff, OpportunityAttackWindow } from '../types/combat.js';
 import type { AdvantageMode, RollResult } from '../types/dice.js';
-import type { BattleMapState, MapToken } from '../types/map.js';
+import type { BattleMapState, MapHazardZone, MapToken } from '../types/map.js';
 import type { MonsterAction } from '../types/monster.js';
 import {
   getCantripScalingMultiplier,
@@ -162,6 +162,21 @@ export function parseRangeStringFt(
 }
 
 export function inferAttackRangeFt(atk: CharacterAttack): ParsedRange {
+  const name = atk.name || '';
+  const isThrownMelee =
+    atk.attackType === 'melee' &&
+    (Boolean(atk.weaponProperties?.includes('thrown')) || /匕首|手斧|标枪|短矛|投掷|dagger|handaxe|javelin|spear/i.test(name));
+  if (isThrownMelee) {
+    const isJavelin = /标枪|javelin/i.test(name);
+    const normalThrown = atk.rangeFt && atk.rangeFt > 5 ? atk.rangeFt : isJavelin ? 30 : 20;
+    const longThrown = atk.longRangeFt ?? (isJavelin ? 120 : 60);
+    return {
+      kind: 'ranged',
+      meleeReachFt: 5,
+      normalFt: normalThrown,
+      longFt: longThrown,
+    };
+  }
   if (atk.rangeFt !== undefined) {
     return {
       kind: atk.attackType === 'melee' ? 'melee' : 'ranged',
@@ -169,12 +184,10 @@ export function inferAttackRangeFt(atk: CharacterAttack): ParsedRange {
       longFt: atk.longRangeFt,
     };
   }
-  const name = atk.name || '';
   if (atk.attackType === 'melee') {
     if (/戟|长柄|长鞭|长枪|长矛|关刀|长斧|glaive|halberd|pike|whip|lance|reach/i.test(name)) {
       return { kind: 'melee', normalFt: 10 };
     }
-    if (/匕首|手斧|标枪|投掷/.test(name)) return { kind: 'melee', normalFt: 5, longRangeFt: 60 } as ParsedRange;
     return { kind: 'melee', normalFt: 5 };
   }
   if (atk.attackType === 'ranged') {
@@ -485,6 +498,7 @@ export function computeAttackAdvantage5e(params: {
   if (tgtConds.has('束缚')) advSources.push('目标【束缚】');
   if (tgtConds.has('失明') && !tgtSight.canSee) advSources.push('目标【失明】');
   if (tgtConds.has('眩晕')) advSources.push('目标【眩晕】');
+  if (tgtConds.has('石化')) advSources.push('目标【石化】');
   if (tgtConds.has('麻痹')) {
     advSources.push('目标【麻痹】');
     if (within5ft) autoCritOnHit = true;
@@ -553,13 +567,42 @@ export function computeUpcastSpellEffect(
     return { tempHp, note: `${castLevel}环：${tempHp} 临时HP` };
   }
   if (extra === 0 || !spell.damageExpr) {
-    if (extra > 0 && (spell.id === 'sp-hold-person' || spell.id === 'sp-bless' || spell.id === 'sp-invisibility')) {
+    if (
+      extra > 0 &&
+      ['sp-hold-person', 'sp-hold-monster', 'sp-bless', 'sp-bane', 'sp-invisibility', 'sp-banishment', 'sp-fly'].includes(
+        spell.id
+      )
+    ) {
       return {
         damageExpr: spell.damageExpr,
         extraTargets: extra,
         note: `${castLevel}环升阶：可额外指定 +${extra} 个目标`,
       };
     }
+    return { damageExpr: spell.damageExpr };
+  }
+
+  // Heal (PHB p.250): 70 + 10 per slot level above 6th
+  if (spell.id === 'sp-heal') {
+    const healed = 70 + extra * 10;
+    return {
+      damageExpr: String(healed),
+      note: `${castLevel}环升阶：恢复 ${healed} HP（每高1环 +10）`,
+    };
+  }
+
+  // Disintegrate (PHB p.233): 10d6+40 + 3d6 per slot level above 6th
+  if (spell.id === 'sp-disintegrate') {
+    const diceCount = 10 + extra * 3;
+    const scaled = `${diceCount}d6+40`;
+    return {
+      damageExpr: scaled,
+      note: `${castLevel}环升阶：10d6+40 → ${scaled}（每高1环 +3d6）`,
+    };
+  }
+
+  // Spells that do NOT scale damage dice when upcast (PHB)
+  if (spell.id === 'sp-sunburst' || spell.id === 'sp-hunger-of-hadar') {
     return { damageExpr: spell.damageExpr };
   }
 
@@ -614,8 +657,12 @@ export function inferCharacterDamageTraits(character: CharacterSheet): {
   if (character.race.includes('提夫林')) {
     res.add('火焰');
   }
-  if (character.race.includes('矮人')) {
+  if (character.race.includes('矮人') || (character.subrace || '').includes('敦实')) {
     res.add('毒素');
+  }
+  // Monk Lv.10 Purity of Body: Immune to poison damage & poisoned condition!
+  if (/武僧|monk/i.test(character.className || '') && character.level >= 10) {
+    imm.add('毒素');
   }
 
   return {
@@ -630,23 +677,33 @@ export function applyDamageModifiers5e(
   damageType: string | undefined,
   target: Pick<
     Combatant,
-    'resistances' | 'immunities' | 'vulnerabilities' | 'damageAbsorption' | 'conditions' | 'statBlock' | 'customBuffs' | 'bearTotemRage'
+    | 'resistances'
+    | 'immunities'
+    | 'vulnerabilities'
+    | 'damageAbsorption'
+    | 'conditions'
+    | 'statBlock'
+    | 'customBuffs'
+    | 'bearTotemRage'
+    | 'absorbElementsResistance'
+    | 'hasHeavyArmorMaster'
   >,
-  opts?: { isMagicalOrSilvered?: boolean }
+  opts?: { isMagicalOrSilvered?: boolean; isWeaponDamage?: boolean; isMagical?: boolean }
 ): {
   finalDamage: number;
   absorbedHeal?: number;
   tag?: 'resistant' | 'immune' | 'vulnerable' | 'absorb';
   note?: string;
 } {
-  const cleanDmg = Math.max(0, Math.floor(rawDamage));
+  let cleanDmg = Math.max(0, Math.floor(rawDamage));
   const dtype = (damageType || '').trim();
   if (!dtype || cleanDmg === 0) {
     return { finalDamage: cleanDmg };
   }
 
-  // 5e Lycanthrope / Monster Non-Magical Non-Silvered Physical Immunity (e.g. Wererat, Werewolf)
   const isPhysical = /钝击|穿刺|挥砍/.test(dtype);
+
+  // 5e Lycanthrope / Monster Non-Magical Non-Silvered Physical Immunity (e.g. Wererat, Werewolf)
   if (isPhysical && !opts?.isMagicalOrSilvered) {
     const hasSilverImmunity = (target.statBlock?.traits || []).some((t) =>
       /银器弱点|非魔法且非镀银/.test(`${t.name} ${t.description}`)
@@ -673,10 +730,24 @@ export function applyDamageModifiers5e(
     ...(target.statBlock?.resistances || []),
     ...((target.customBuffs || []).flatMap((b) => b.resistances || [])),
   ]);
+  if (target.absorbElementsResistance) {
+    resistances.add(target.absorbElementsResistance);
+  }
   const vulnerabilities = new Set<string>([
     ...(target.vulnerabilities || []),
     ...(target.statBlock?.vulnerabilities || []),
+    ...((target.customBuffs || []).flatMap((b) => b.vulnerabilities || [])),
   ]);
+
+  // V25: Petrified (PHB p.291): Immune to Poison & Resistance to ALL damage!
+  if ((target.conditions || []).includes('石化')) {
+    immunities.add('毒素');
+    resistances.add(dtype);
+  }
+  // V25: Silence zone (PHB p.275): Immune to Thunder damage while silenced!
+  if ((target.conditions || []).includes('沉默')) {
+    immunities.add('雷鸣');
+  }
 
   if ((target.conditions || []).includes('狂暴')) {
     if (target.bearTotemRage) {
@@ -691,14 +762,18 @@ export function applyDamageModifiers5e(
     }
   }
 
+  const dtypeParts = dtype.split(/[\/、,，\s]+/).filter(Boolean);
   const matches = (set: Set<string>, checkMagicBypass = false) =>
-    Array.from(set).some((t) => {
-      if (checkMagicBypass && opts?.isMagicalOrSilvered && /非魔法|非银|非镀银/.test(t)) {
-        return false;
-      }
-      return dtype.includes(t) || t.includes(dtype);
-    });
+    dtypeParts.every((part) =>
+      Array.from(set).some((t) => {
+        if (checkMagicBypass && opts?.isMagicalOrSilvered && /非魔法|非银|非镀银/.test(t)) {
+          return false;
+        }
+        return part.includes(t) || t.includes(part);
+      })
+    );
 
+  // 1. Absorption & Immunity take precedence BEFORE flat damage reduction (Heavy Armor Master)!
   if (matches(absorptions)) {
     return {
       finalDamage: 0,
@@ -710,16 +785,50 @@ export function applyDamageModifiers5e(
   if (matches(immunities, true)) {
     return { finalDamage: 0, tag: 'immune', note: `免疫${dtype}伤害 → 0` };
   }
-  if (matches(resistances, true)) {
-    const half = Math.floor(cleanDmg / 2);
-    return { finalDamage: half, tag: 'resistant', note: `${dtype}抗性减半：${cleanDmg} → ${half}` };
-  }
-  if (matches(vulnerabilities)) {
-    const doubled = cleanDmg * 2;
-    return { finalDamage: doubled, tag: 'vulnerable', note: `${dtype}易伤翻倍：${cleanDmg} → ${doubled}` };
+
+  // 2. V25+V26.1: Heavy Armor Master feat (PHB p.167): -3 non-magical WEAPON physical damage before Resistance/Vulnerability
+  let hamNote = '';
+  const isNonMagicalWeapon =
+    opts?.isWeaponDamage !== false &&
+    !(opts?.isMagical ?? opts?.isMagicalOrSilvered);
+  if (isPhysical && isNonMagicalWeapon && target.hasHeavyArmorMaster && cleanDmg > 0) {
+    const reduced = Math.min(3, cleanDmg);
+    cleanDmg = Math.max(0, cleanDmg - 3);
+    hamNote = `重甲大师 -${reduced}`;
+    if (cleanDmg === 0) {
+      return { finalDamage: 0, tag: 'resistant', note: `${hamNote} → 0 伤害` };
+    }
   }
 
-  return { finalDamage: cleanDmg };
+  const hasRes = matches(resistances, true);
+  const hasVul = matches(vulnerabilities);
+  if (hasRes && hasVul) {
+    // 5e PHB p.197: Apply resistance (halve, round down), then vulnerability (double)
+    const half = Math.floor(cleanDmg / 2);
+    const finalDmg = half * 2;
+    return {
+      finalDamage: finalDmg,
+      note: `${hamNote ? `${hamNote}；` : ''}${dtype}抗性与易伤并存：${cleanDmg} → 减半 ${half} → 翻倍 ${finalDmg}`,
+    };
+  }
+  if (hasRes) {
+    const half = Math.floor(cleanDmg / 2);
+    return {
+      finalDamage: half,
+      tag: 'resistant',
+      note: `${hamNote ? `${hamNote}；` : ''}${dtype}抗性减半：${cleanDmg} → ${half}`,
+    };
+  }
+  if (hasVul) {
+    const doubled = cleanDmg * 2;
+    return {
+      finalDamage: doubled,
+      tag: 'vulnerable',
+      note: `${hamNote ? `${hamNote}；` : ''}${dtype}易伤翻倍：${cleanDmg} → ${doubled}`,
+    };
+  }
+
+  return hamNote ? { finalDamage: cleanDmg, note: `${hamNote} → ${cleanDmg}` } : { finalDamage: cleanDmg };
 }
 
 /**
@@ -816,12 +925,12 @@ export function resolveSpellMeta5e(
     if (firstNum) castRangeFt = parseInt(firstNum[1], 10);
   }
 
-  // Multi-target upcast scaling (Hold Person, Hold Monster, Bless, Invisibility, Banishment)
+  // Multi-target upcast scaling (Hold Person, Hold Monster, Bless, Bane, Invisibility, Banishment)
   if (
     extra > 0 &&
     baseSpec.mode === 'multi' &&
     baseSpec.maxTargets !== undefined &&
-    ['sp-hold-person', 'sp-hold-monster', 'sp-bless', 'sp-invisibility', 'sp-banishment'].includes(
+    ['sp-hold-person', 'sp-hold-monster', 'sp-bless', 'sp-bane', 'sp-invisibility', 'sp-banishment', 'sp-fly'].includes(
       merged.id
     )
   ) {
@@ -931,6 +1040,8 @@ export function resolveMonsterActionTargetSpec(act: MonsterAction): {
 export interface AoeTemplateGeometry {
   shape: AoeShape5e;
   sizeFt: number;
+  /** Width in feet for 'line' shape (default 5ft, e.g. Lightning Bolt 100×5ft) */
+  widthFt?: number;
   originMode: 'self' | 'point';
   originX: number;
   originY: number;
@@ -956,6 +1067,17 @@ export function isTokenInsideAoeTemplate(
 
   if (template.shape === 'sphere' || template.shape === 'aura') {
     return dist <= sizePx + tokRadiusPx * 0.65;
+  }
+
+  if (template.shape === 'line') {
+    // 5e PHB p.205 Line: rectangle extending length `sizeFt` and width `widthFt` (default 5ft) along `angleRad`
+    const halfWidthPx = ((template.widthFt || 5) * pxPerFt) / 2;
+    const ux = Math.cos(template.angleRad);
+    const uy = Math.sin(template.angleRad);
+    const along = dx * ux + dy * uy;
+    const perp = Math.abs(-dx * uy + dy * ux);
+    if (template.originMode === 'self' && dist < 2) return false;
+    return along >= -tokRadiusPx * 0.3 && along <= sizePx + tokRadiusPx * 0.65 && perp <= halfWidthPx + tokRadiusPx * 0.6;
   }
 
   if (template.shape === 'cube') {
@@ -1262,7 +1384,7 @@ export function validateManualTargets5e(params: {
 // 6. D&D 5e Turn Movement Cost, Opportunity Attack Detection & Class Passives
 // ============================================================================
 
-export const IMMOBILIZING_CONDITIONS = ['束缚', '被擒抱', '麻痹', '昏迷', '眩晕'] as const;
+export const IMMOBILIZING_CONDITIONS = ['束缚', '被擒抱', '麻痹', '昏迷', '眩晕', '石化'] as const;
 
 /**
  * Computes movement cost in feet for moving a token from (fromX, fromY) to (toX, toY).
@@ -1320,7 +1442,6 @@ export function findOpportunityAttackThreateners(params: {
   getObserverSenses?: (c: Combatant) => string | undefined;
 }): Combatant[] {
   const { mover, moverToken, fromX, fromY, toX, toY, battleMap, combatants, getObserverSenses } = params;
-  if (mover.disengaged) return [];
   const startTok: MapToken = { ...moverToken, x: fromX, y: fromY };
   const endTok: MapToken = { ...moverToken, x: toX, y: toY };
   const g = battleMap.gridSize || 50;
@@ -1329,7 +1450,8 @@ export function findOpportunityAttackThreateners(params: {
   for (const other of combatants) {
     if (other.id === mover.id) continue;
     if ((other.hp ?? 1) <= 0) continue;
-    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕')) continue;
+    if (other.surprised || other.conditions.includes('受惊') || other.banished || other.slowedActive) continue;
+    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕' || c === '石化' || c === '失能')) continue;
     const isHostile =
       (mover.type === 'pc' && other.type === 'monster') ||
       (mover.type === 'npc' && other.type === 'monster') ||
@@ -1337,14 +1459,21 @@ export function findOpportunityAttackThreateners(params: {
     if (!isHostile) continue;
     if (other.turnEconomy && other.turnEconomy.reactions <= 0) continue;
 
+    // 5e PHB p.169 Sentinel feat: ignores Disengage! Otherwise Disengage prevents OA.
+    if (mover.disengaged && !other.hasSentinelFeat) continue;
+
     const otherTok = findTokenForCombatant(other, battleMap.tokens);
     if (!otherTok || otherTok.isHidden) continue;
 
     const reachFt = other.meleeReachFt || 5;
     const startDist = calcTokenDistanceFt(startTok, otherTok, g);
     const endDist = calcTokenDistanceFt(endTok, otherTok, g);
-    if (startDist <= reachFt && endDist > reachFt) {
-      // PHB p.195: Opportunity Attacks require SEEING the creature leaving your reach!
+    const leftReach = startDist <= reachFt && endDist > reachFt;
+    // 5e PHB p.168 Polearm Master (PAM): provokes OA when a creature ENTERS your reach!
+    const enteredPamReach = Boolean(other.hasPamFeat) && startDist > reachFt && endDist <= reachFt;
+
+    if (leftReach || enteredPamReach) {
+      // PHB p.195: Opportunity Attacks require SEEING the creature!
       const obsSenses = [other.statBlock?.senses || '', getObserverSenses?.(other) || '']
         .filter(Boolean)
         .join(' ');
@@ -1354,7 +1483,7 @@ export function findOpportunityAttackThreateners(params: {
         observerSensesText: obsSenses,
         targetId: mover.id,
         targetConditions: mover.conditions,
-        distanceFt: startDist,
+        distanceFt: leftReach ? startDist : endDist,
       });
       if (!sight.canSee) continue;
       threateners.push(other);
@@ -1411,22 +1540,24 @@ export function getCharacterSkillBonus5e(
 export function getCharacterSaveBonus5e(
   character: CharacterSheet,
   abilityKey: AbilityKey
-): { bonus: number; auraBonus: number } {
+): { bonus: number; auraBonus: number; eqSaveBonus: number } {
   const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
   const abMod = calcAbilityMod(character.abilities[abilityKey]);
   const prof = character.savingThrows[abilityKey] || 0;
   const auraBonus = getPaladinAuraBonus5e(character);
-  return { bonus: abMod + prof * pb + auraBonus, auraBonus };
+  const eqSaveBonus = computeEquipmentDerivedStats5e(character).saveBonus;
+  return { bonus: abMod + prof * pb + auraBonus + eqSaveBonus, auraBonus, eqSaveBonus };
 }
 
 export function getCharacterInitBonus5e(character: CharacterSheet): number {
   if (character.initBonusOverride !== null) return character.initBonusOverride;
   const dexMod = calcAbilityMod(character.abilities.dex);
-  if (hasJackOfAllTrades5e(character)) {
-    const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
-    return dexMod + Math.floor(pb / 2);
-  }
-  return dexMod;
+  const jack = hasJackOfAllTrades5e(character)
+    ? Math.floor((character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level)) / 2)
+    : 0;
+  const feats = getCharacterFeatsAndInvocations5e(character);
+  const alertBonus = feats.alert ? 5 : 0;
+  return dexMod + jack + alertBonus;
 }
 
 // ============================================================================
@@ -1439,8 +1570,9 @@ export function getCharacterMeleeReachFt(character: CharacterSheet): number {
   for (const atk of character.attacks || []) {
     if (atk.attackType !== 'melee') continue;
     const r = inferAttackRangeFt(atk);
-    if (r.kind === 'melee' && r.normalFt > maxReach) {
-      maxReach = r.normalFt;
+    const reach = r.kind === 'melee' ? r.normalFt : (r.meleeReachFt ?? 0);
+    if (reach > maxReach) {
+      maxReach = reach;
     }
   }
   return maxReach;
@@ -1504,7 +1636,9 @@ export function isCombatantIncapacitated(
   if (hp !== undefined && hp <= 0) {
     return { incapacitated: true, reason: '生命值归 0（昏迷濒死）' };
   }
-  const culprit = conditions.find((c) => c === '麻痹' || c === '昏迷' || c === '眩晕');
+  const culprit = conditions.find(
+    (c) => c === '麻痹' || c === '昏迷' || c === '眩晕' || c === '石化' || c === '失能'
+  );
   if (culprit) {
     return { incapacitated: true, reason: `陷入【${culprit}】（失能状态，无法执行动作、附赠动作或反应）` };
   }
@@ -1756,6 +1890,10 @@ export function computeCoverBonus5e(cover?: CoverLevel): number {
   return 0;
 }
 
+export function hasTotalCover5e(cover?: CoverLevel): boolean {
+  return cover === 'total';
+}
+
 export interface ExhaustionEffects5e {
   level: number;
   abilityCheckDisadv: boolean;
@@ -1795,13 +1933,20 @@ export function getExhaustionEffects5e(rawLevel?: number): ExhaustionEffects5e {
  */
 export function validateBonusActionSpellRule5e(params: {
   bonusLeveledSpellCast?: boolean;
+  actionLeveledSpellCast?: boolean;
   spellLevel: number;
   actionCost: 'action' | 'bonus' | 'reaction' | 'free';
 }): { ok: boolean; reason?: string } {
   if (params.bonusLeveledSpellCast && params.actionCost === 'action' && params.spellLevel > 0) {
     return {
       ok: false,
-      reason: '5e 规则（PHB p.202）：本回合已使用附赠动作施法，动作施法仅限 0 环戏法！',
+      reason: '5e 规则（PHB p.202）：本回合已使用附赠动作施法，标准动作施法仅限 0 环戏法！',
+    };
+  }
+  if (params.actionLeveledSpellCast && params.actionCost === 'bonus') {
+    return {
+      ok: false,
+      reason: '5e 规则（PHB p.202）：本回合已用标准动作施放环阶法术，同回合无法再以附赠动作施法！',
     };
   }
   return { ok: true };
@@ -1897,6 +2042,13 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
 
   const fightingStyles = getCharacterFightingStyles5e(character);
   const featInv = getCharacterFeatsAndInvocations5e(character);
+
+  // V25: Dual Wielder feat (+1 AC while wielding a separate melee weapon in each hand!)
+  const eqMeleeCount = equippedWeaponAttacks.filter((a) => a.attackType === 'melee').length;
+  const hasShieldEq = inv.some((i) => i.equipped && i.kind === 'shield');
+  if (featInv.dualWielder && !hasShieldEq && eqMeleeCount >= 2) {
+    flatAcBonus += 1;
+  }
 
   let computedAc: number | null = null;
   if (armorBase !== null) {
@@ -2250,11 +2402,24 @@ export function evaluateRacialSaveAdvantage5e(
   return { advantage: false };
 }
 
-/** Detects whether an attack/spell is magical or silvered (for bypassing non-magical physical immunity). */
-export function isAttackMagicalOrSilvered5e(attackName: string, damageType?: string): boolean {
+/** Detects whether an attack/spell is magical or silvered (incl. Monk Lv.6 Ki-Empowered Strikes!). */
+export function isAttackMagicalOrSilvered5e(
+  attackName: string,
+  damageType?: string,
+  attacker?: Pick<CharacterSheet, 'className' | 'level'>
+): boolean {
   const raw = `${attackName || ''} ${damageType || ''}`;
   if (/火焰|寒冷|闪电|雷鸣|光耀|暗蚀|力场|心灵|强酸|毒素/.test(damageType || '')) return true;
-  return /\+[123]|魔法|镀银|银质|白银|圣|魔能|法术|戏法|至圣斩/.test(raw);
+  if (/\+[123]|魔法|镀银|银质|白银|圣|魔能|法术|戏法|至圣斩/.test(raw)) return true;
+  if (
+    attacker &&
+    /武僧|monk/i.test(attacker.className || '') &&
+    attacker.level >= 6 &&
+    /徒手|空手|疾风|武艺|unarmed|flurry/i.test(attackName || '')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Computes Dragonborn Breath Weapon damage dice by character level (PHB p.34: 2d6/3d6/4d6/5d6). */
@@ -2675,6 +2840,12 @@ export interface CharacterFeatsAndInvocations5e {
   sharpshooter: boolean;
   sentinel: boolean;
   pam: boolean;
+  alert: boolean;
+  tough: boolean;
+  heavyArmorMaster: boolean;
+  shieldMaster: boolean;
+  dualWielder: boolean;
+  crossbowExpert: boolean;
   agonizingBlast: boolean;
   repellingBlast: boolean;
   eldritchSpear: boolean;
@@ -2698,6 +2869,12 @@ export function getCharacterFeatsAndInvocations5e(
     sharpshooter: /神射手|Sharpshooter/i.test(text),
     sentinel: /哨兵|Sentinel/i.test(text),
     pam: /长柄武器大师|Polearm Master/i.test(text),
+    alert: /(?:专长[：:]\s*|\[专长\]\s*)警觉|警觉[（(]Alert[）)]|\bAlert\b/i.test(text),
+    tough: /(?:专长[：:]\s*|\[专长\]\s*)健壮|健壮[（(]Tough[）)]|\bTough\b/i.test(text),
+    heavyArmorMaster: /重甲大师|Heavy Armor Master/i.test(text),
+    shieldMaster: /盾牌大师|Shield Master/i.test(text),
+    dualWielder: /双持客|Dual Wielder/i.test(text),
+    crossbowExpert: /弩手专家|Crossbow Expert/i.test(text),
     agonizingBlast: /苦痛魔爆|Agonizing Blast/i.test(text),
     repellingBlast: /斥力魔爆|Repelling Blast/i.test(text),
     eldritchSpear: /魔能长枪|Eldritch Spear/i.test(text),
@@ -2767,7 +2944,7 @@ export function getCharacterFightingStyles5e(
     .map((f) => `${f.name} ${f.summary}`)
     .join('\n')}`;
   return {
-    defense: /战斗风格[：:]\s*防御|防御（Defense）|Fighting Style.*Defense/i.test(text),
+    defense: /(?:战斗风格[：:]\s*|\[战斗风格\]\s*)防御|防御[（(]Defense[）)]|Fighting Style.*Defense/i.test(text),
     archery: /战斗风格[：:]\s*箭术|箭术（Archery）|Fighting Style.*Archery/i.test(text),
     dueling: /战斗风格[：:]\s*对决|对决（Dueling）|Fighting Style.*Dueling/i.test(text),
     gwf: /战斗风格[：:]\s*巨武器战斗|巨武器战斗（Great Weapon Fighting）|Great Weapon Fighting/i.test(
@@ -2859,7 +3036,8 @@ export function inferWeaponProperties5e(
  */
 export function validateAndApplyEquipHands5e(
   inventory: InventoryItem[],
-  itemId: string
+  itemId: string,
+  opts?: { dualWielder?: boolean }
 ): {
   nextInventory: InventoryItem[];
   unequippedNames: string[];
@@ -2885,14 +3063,14 @@ export function validateAndApplyEquipHands5e(
   const targetIsLightMelee =
     target.kind === 'weapon' &&
     target.linkedAttack?.attackType === 'melee' &&
-    targetProps.includes('light');
+    !targetIsTwoHanded &&
+    (Boolean(opts?.dualWielder) || targetProps.includes('light'));
 
   const equippedWeapons = inventory.filter((i) => i.equipped && i.kind === 'weapon' && i.id !== itemId);
   const equippedShield = inventory.find((i) => i.equipped && i.kind === 'shield' && i.id !== itemId);
 
   const nextInventory = inventory.map((item) => {
     if (item.id === itemId) {
-      // If equipping a versatile weapon while wearing a shield, ensure one-handed grip
       if (
         item.kind === 'weapon' &&
         item.linkedAttack &&
@@ -2909,13 +3087,11 @@ export function validateAndApplyEquipHands5e(
       return { ...item, equipped: true };
     }
 
-    // Armor slot exclusivity
     if (target.kind === 'armor' && item.kind === 'armor' && item.equipped) {
       unequippedNames.push(item.name);
       return { ...item, equipped: false };
     }
 
-    // Equipping Shield: unequip two-handed weapons, force versatile to 1H, keep at most 1 one-handed weapon
     if (target.kind === 'shield') {
       if (item.kind === 'shield' && item.equipped) {
         unequippedNames.push(item.name);
@@ -2927,7 +3103,6 @@ export function validateAndApplyEquipHands5e(
           unequippedNames.push(item.name);
           return { ...item, equipped: false };
         }
-        // If already holding 2 light weapons, unequip the 2nd weapon to free shield hand
         if (equippedWeapons.length > 1 && item.id !== equippedWeapons[0].id) {
           unequippedNames.push(item.name);
           return { ...item, equipped: false };
@@ -2942,7 +3117,6 @@ export function validateAndApplyEquipHands5e(
       return item;
     }
 
-    // Equipping Two-Handed weapon: unequip shield + all other weapons
     if (targetIsTwoHanded) {
       if ((item.kind === 'shield' || item.kind === 'weapon') && item.equipped) {
         unequippedNames.push(item.name);
@@ -2951,27 +3125,23 @@ export function validateAndApplyEquipHands5e(
       return item;
     }
 
-    // Equipping One-Handed / Versatile / Light weapon
     if (target.kind === 'weapon') {
       if (item.kind === 'weapon' && item.equipped && item.linkedAttack) {
         const otherProps = inferWeaponProperties5e(item.linkedAttack);
-        // Always unequip two-handed weapons
         if (otherProps.includes('two-handed')) {
           unequippedNames.push(item.name);
           return { ...item, equipped: false };
         }
-        // If wearing a shield, only 1 hand is free -> replace existing weapon
         if (equippedShield) {
           unequippedNames.push(item.name);
           return { ...item, equipped: false };
         }
-        // Dual-wielding allowed ONLY when both weapons are Light melee and at most 1 other weapon is equipped!
         const otherIsLightMelee =
-          item.linkedAttack.attackType === 'melee' && otherProps.includes('light');
+          item.linkedAttack.attackType === 'melee' &&
+          (Boolean(opts?.dualWielder) || otherProps.includes('light'));
         if (targetIsLightMelee && otherIsLightMelee && equippedWeapons.length === 1) {
           return item;
         }
-        // Otherwise replace previous weapon
         unequippedNames.push(item.name);
         return { ...item, equipped: false };
       }
@@ -3024,6 +3194,8 @@ export interface ResolvedWeaponAttackProfile5e {
   /** V24: Sharpshooter ignores Half & Three-Quarters Cover + Long Range disadvantage */
   ignoreCover: boolean;
   ignoreLongRangeDisadv: boolean;
+  /** V25: Monk Lv.6 Ki-Empowered Strikes (unarmed strikes count as magical) */
+  isKiEmpoweredMagical?: boolean;
 }
 
 /**
@@ -3070,10 +3242,21 @@ export function resolveWeaponAttackProfile5e(
       : 'one-handed';
   const isTwoHandedNow = gripMode === 'two-handed';
 
-  // Effective ability (Finesse picks higher of STR/DEX unless overridden; Monk Martial Arts uses DEX if higher for unarmed/shortsword/simple melee)
+  // Effective ability (Finesse picks higher of STR/DEX unless overridden; Monk Lv.1 Martial Arts uses DEX if higher for unarmed/shortsword/simple non-heavy non-2H melee!)
+  const isMonk = /武僧|monk/i.test(character.className || '');
+  const isMonkWeapon =
+    isMonk &&
+    !isSpell &&
+    attack.attackType === 'melee' &&
+    !properties.includes('heavy') &&
+    !properties.includes('two-handed') &&
+    (/徒手|空手|短剑|长棍|匕首|矛|手斧|木棒|轻锤|镰刀|unarmed|shortsword|quarterstaff|dagger|spear|handaxe|club|mace/i.test(
+      attack.name || ''
+    ));
+
   let effectiveAbility: AbilityKey | 'spell' = attack.ability;
   if (!isSpell) {
-    if (isFinesse) {
+    if (isFinesse || isMonkWeapon) {
       if (attack.finesseAbilityOverride) {
         effectiveAbility = attack.finesseAbilityOverride;
       } else {
@@ -3133,9 +3316,19 @@ export function resolveWeaponAttackProfile5e(
     ? `小体型（${character.race}）使用重型武器【${attack.name}】攻击劣势`
     : undefined;
 
-  // Damage dice expression (Versatile 2H upgrade!)
-  const effectiveDamageDiceExpr =
+  // Damage dice expression (Versatile 2H upgrade + Monk Martial Arts die floor, including flat '1' unarmed strike!)
+  let effectiveDamageDiceExpr =
     isTwoHandedNow && isVersatile && versatileExpr ? versatileExpr : attack.damageExpr;
+  if (isMonkWeapon) {
+    const maDie = getMonkMartialArtsDie(character.level);
+    const trimmed = effectiveDamageDiceExpr.trim();
+    const dm = /^1d(\d+)(.*)$/i.exec(trimmed);
+    if (trimmed === '1' || trimmed === '1d1') {
+      effectiveDamageDiceExpr = `1d${maDie}`;
+    } else if (dm && parseInt(dm[1], 10) < maDie) {
+      effectiveDamageDiceExpr = `1d${maDie}${dm[2] || ''}`;
+    }
+  }
 
   // Damage ability modifier (5e TWF off-hand rule: do NOT add positive ability modifier unless TWF fighting style!)
   let abilityDmgPart = 0;
@@ -3176,6 +3369,9 @@ export function resolveWeaponAttackProfile5e(
     fightingStyleNotes.push(powerAttackFeat === 'gwm' ? '巨武器大师(-5/+10)' : '神射手(-5/+10)');
   }
 
+  const isKiEmpoweredMagical =
+    isMonk && character.level >= 6 && /徒手|空手|unarmed/i.test(attack.name || '');
+
   return {
     properties,
     effectiveAbility,
@@ -3197,6 +3393,7 @@ export function resolveWeaponAttackProfile5e(
     powerAttackFeat,
     ignoreCover,
     ignoreLongRangeDisadv,
+    isKiEmpoweredMagical,
   };
 }
 
@@ -3209,16 +3406,18 @@ export function getTwoWeaponOffhandAttack5e(character: CharacterSheet): Characte
   const hasShield = inv.some((i) => i.equipped && i.kind === 'shield');
   if (hasShield) return null;
 
+  const feats = getCharacterFeatsAndInvocations5e(character);
   const equippedWeapons = inv.filter((i) => i.equipped && i.kind === 'weapon' && i.linkedAttack);
-  const lightMelees = equippedWeapons.filter(
-    (w) =>
-      w.linkedAttack!.attackType === 'melee' &&
-      inferWeaponProperties5e(w.linkedAttack!).includes('light')
-  );
+  const eligibleMelees = equippedWeapons.filter((w) => {
+    if (w.linkedAttack!.attackType !== 'melee') return false;
+    const props = inferWeaponProperties5e(w.linkedAttack!);
+    if (props.includes('two-handed')) return false;
+    return feats.dualWielder ? true : props.includes('light');
+  });
 
-  // Case 1: Two distinct equipped light melee weapons -> pick offhand slot or second weapon
-  if (lightMelees.length >= 2) {
-    const offItem = lightMelees.find((w) => w.slot === 'offhand') || lightMelees[1];
+  // Case 1: Two distinct equipped eligible melee weapons -> pick offhand slot or second weapon
+  if (eligibleMelees.length >= 2) {
+    const offItem = eligibleMelees.find((w) => w.slot === 'offhand') || eligibleMelees[1];
     return {
       ...offItem.linkedAttack!,
       id: `twf-offhand-${offItem.id}`,
@@ -3230,9 +3429,9 @@ export function getTwoWeaponOffhandAttack5e(character: CharacterSheet): Characte
     };
   }
 
-  // Case 2: One equipped light melee weapon stack with quantity >= 2 (e.g. 2x Dagger or 2x Handaxe) and no other weapon
-  if (lightMelees.length === 1 && equippedWeapons.length === 1 && (lightMelees[0].quantity || 1) >= 2) {
-    const offItem = lightMelees[0];
+  // Case 2: One equipped eligible melee weapon stack with quantity >= 2 (e.g. 2x Dagger or 2x Handaxe) and no other weapon
+  if (eligibleMelees.length === 1 && equippedWeapons.length === 1 && (eligibleMelees[0].quantity || 1) >= 2) {
+    const offItem = eligibleMelees[0];
     return {
       ...offItem.linkedAttack!,
       id: `twf-offhand-${offItem.id}`,
@@ -3339,4 +3538,286 @@ export function applyGwfReroll12ToRoll5e(
     rerolledCount: details.length,
     note: `⚔️【${actorName}】触发【巨武器战斗】风格：双手武器伤骰出 1/2 自动重掷（${details.join('，')}，最终伤害 ${result.total}）！`,
   };
+}
+
+// ============================================================================
+// 12. V25 Tier-2 Rules: Armor Proficiency, Prepared Spells, Class Passives,
+//     PAM/Grapple Hand Check, Encumbrance, Currency & Hazard Zone Geometry
+// ============================================================================
+
+export function evaluateArmorProficiencyPenalty5e(
+  character: Pick<CharacterSheet, 'className' | 'subclass' | 'race' | 'subrace' | 'proficienciesText' | 'inventory'>
+): {
+  hasPenalty: boolean;
+  nonProficientItems: string[];
+  blocksSpellcasting: boolean;
+  strDexDisadvantage: boolean;
+  reason?: string;
+} {
+  const inv = character.inventory || [];
+  const equippedArmorOrShield = inv.filter(
+    (i) => i.equipped && (i.kind === 'armor' || i.kind === 'shield')
+  );
+  if (equippedArmorOrShield.length === 0) {
+    return { hasPenalty: false, nonProficientItems: [], blocksSpellcasting: false, strDexDisadvantage: false };
+  }
+
+  const classId = resolveClassIdByName(character.className);
+  const classPreset = SRD_CLASSES.find((c) => c.id === classId);
+  const profBlob = [
+    classPreset?.armorAndWeaponProficiencies || '',
+    character.proficienciesText || '',
+    character.subclass || '',
+    character.subrace || '',
+  ].join(' ');
+
+  const hasAll = /所有护甲|全部护甲|all armor/i.test(profBlob);
+  const hasLight = hasAll || /轻甲|山地矮人|light armor/i.test(profBlob);
+  const hasMedium = hasAll || /中甲|山地矮人|勇气学院|medium armor/i.test(profBlob);
+  const hasHeavy = hasAll || /重甲|生命领域|暴风领域|战争领域|heavy armor/i.test(profBlob);
+  const hasShield = /盾牌|勇气学院|shield/i.test(profBlob);
+
+  const nonProficientItems: string[] = [];
+  for (const item of equippedArmorOrShield) {
+    if (item.kind === 'shield' || item.armorCategory === 'shield') {
+      if (!hasShield) nonProficientItems.push(item.name);
+    } else if (item.armorCategory === 'heavy') {
+      if (!hasHeavy) nonProficientItems.push(item.name);
+    } else if (item.armorCategory === 'medium') {
+      if (!hasMedium) nonProficientItems.push(item.name);
+    } else if (item.armorCategory === 'light') {
+      if (!hasLight) nonProficientItems.push(item.name);
+    }
+  }
+
+  if (nonProficientItems.length === 0) {
+    return { hasPenalty: false, nonProficientItems: [], blocksSpellcasting: false, strDexDisadvantage: false };
+  }
+
+  return {
+    hasPenalty: true,
+    nonProficientItems,
+    blocksSpellcasting: true,
+    strDexDisadvantage: true,
+    reason: `未熟练穿戴【${nonProficientItems.join('、')}】（PHB p.144）：无法施法，且力量/敏捷攻击、检定与豁免均处于劣势！`,
+  };
+}
+
+export function getPreparedSpellRule5e(
+  character: Pick<CharacterSheet, 'className' | 'level' | 'abilities' | 'spellcastingAbility' | 'knownSpells'>
+): {
+  isPreparedCaster: boolean;
+  maxPrepared: number;
+  currentPreparedCount: number;
+} {
+  const cid = resolveClassIdByName(character.className);
+  const isPreparedCaster = cid === 'cleric' || cid === 'druid' || cid === 'paladin' || cid === 'wizard';
+  if (!isPreparedCaster) {
+    return { isPreparedCaster: false, maxPrepared: 99, currentPreparedCount: 0 };
+  }
+  const ab: AbilityKey =
+    character.spellcastingAbility ||
+    (cid === 'wizard' ? 'int' : cid === 'paladin' ? 'cha' : 'wis');
+  const mod = calcAbilityMod(character.abilities[ab]);
+  const lvlFactor = cid === 'paladin' ? Math.floor(character.level / 2) : character.level;
+  const maxPrepared = Math.max(1, lvlFactor + mod);
+  const currentPreparedCount = (character.knownSpells || []).filter(
+    (s) => s.level >= 1 && s.prepared !== false
+  ).length;
+  return { isPreparedCaster, maxPrepared, currentPreparedCount };
+}
+
+export function hasBarbarianDangerSense5e(
+  character: Pick<CharacterSheet, 'className' | 'level' | 'conditions'>
+): boolean {
+  if (!/野蛮人|barbarian/i.test(character.className || '') || character.level < 2) return false;
+  const conds = new Set(character.conditions || []);
+  return !conds.has('失明') && !conds.has('耳聋') && !conds.has('失能') && !conds.has('昏迷') && !conds.has('麻痹') && !conds.has('眩晕') && !conds.has('石化');
+}
+
+export function hasBarbarianFeralInstinct5e(
+  character: Pick<CharacterSheet, 'className' | 'level'>
+): boolean {
+  return /野蛮人|barbarian/i.test(character.className || '') && character.level >= 7;
+}
+
+export function getBrutalCriticalExtraDice5e(
+  character: Pick<CharacterSheet, 'className' | 'level'>
+): number {
+  if (!/野蛮人|barbarian/i.test(character.className || '')) return 0;
+  if (character.level >= 17) return 3;
+  if (character.level >= 13) return 2;
+  if (character.level >= 9) return 1;
+  return 0;
+}
+
+export function hasImprovedDivineSmite5e(
+  character: Pick<CharacterSheet, 'className' | 'level'>
+): boolean {
+  return /圣武士|paladin/i.test(character.className || '') && character.level >= 11;
+}
+
+export function getBardSongOfRestDie5e(
+  character: Pick<CharacterSheet, 'className' | 'level'>
+): number {
+  if (!/吟游诗人|bard/i.test(character.className || '') || character.level < 2) return 0;
+  if (character.level >= 17) return 12;
+  if (character.level >= 13) return 10;
+  if (character.level >= 9) return 8;
+  return 6;
+}
+
+export function getPamBonusAttack5e(character: CharacterSheet): CharacterAttack | null {
+  const feats = getCharacterFeatsAndInvocations5e(character);
+  if (!feats.pam) return null;
+  const inv = character.inventory || [];
+  const pamItem = inv.find(
+    (i) =>
+      i.equipped &&
+      i.kind === 'weapon' &&
+      i.linkedAttack &&
+      /戟|长柄|长棍|短矛|长矛|glaive|halberd|quarterstaff|spear/i.test(i.linkedAttack.name)
+  );
+  if (!pamItem?.linkedAttack) return null;
+  return {
+    ...pamItem.linkedAttack,
+    id: `pam-butt-${pamItem.id}`,
+    name: `${pamItem.linkedAttack.name}（杖尾钝击 · PAM）`,
+    actionCost: 'bonus',
+    damageExpr: '1d4',
+    damageType: '钝击',
+    versatileDamageExpr: undefined,
+    isOffhand: false,
+    sourceItemId: pamItem.id,
+  };
+}
+
+export function checkFreeHandForGrapple5e(
+  character: Pick<CharacterSheet, 'inventory'>
+): { ok: boolean; reason?: string } {
+  const inv = character.inventory || [];
+  const eqWeapons = inv.filter((i) => i.equipped && i.kind === 'weapon' && i.linkedAttack);
+  const hasShield = inv.some((i) => i.equipped && i.kind === 'shield');
+  const hasTwoHanded = eqWeapons.some(
+    (w) =>
+      inferWeaponProperties5e(w.linkedAttack!).includes('two-handed') ||
+      w.linkedAttack!.gripMode === 'two-handed'
+  );
+  if (hasTwoHanded) {
+    return { ok: false, reason: '双手正握持双手武器，发起擒抱须至少腾出一只空闲手！' };
+  }
+  if (hasShield && eqWeapons.length >= 1) {
+    return { ok: false, reason: '当前同时持盾与武器，双手已占满，发起擒抱须至少腾出一只空闲手！' };
+  }
+  if (eqWeapons.length >= 2) {
+    return { ok: false, reason: '当前正在双持武器，双手已占满，发起擒抱须至少腾出一只空闲手！' };
+  }
+  return { ok: true };
+}
+
+export function inferItemWeightLb5e(item: InventoryItem): number {
+  if (item.weightLb !== undefined) return item.weightLb;
+  if (item.kind === 'armor') {
+    if (item.armorCategory === 'heavy') return 55;
+    if (item.armorCategory === 'medium') return 25;
+    return 10;
+  }
+  if (item.kind === 'shield') return 6;
+  if (item.kind === 'weapon') {
+    const props = item.linkedAttack ? inferWeaponProperties5e(item.linkedAttack) : [];
+    if (props.includes('heavy')) return 7;
+    if (props.includes('light')) return 1.5;
+    return 3;
+  }
+  if (item.kind === 'consumable') return 0.5;
+  return 1;
+}
+
+export function computeEncumbrance5e(
+  character: Pick<CharacterSheet, 'abilities' | 'inventory' | 'currency'>
+): {
+  totalWeightLb: number;
+  capacityLb: number;
+  encumberedThresholdLb: number;
+  heavyThresholdLb: number;
+  status: 'normal' | 'encumbered' | 'heavy' | 'over';
+} {
+  const str = character.abilities?.str ?? 10;
+  const capacityLb = str * 15;
+  const encumberedThresholdLb = str * 5;
+  const heavyThresholdLb = str * 10;
+  let total = 0;
+  for (const item of character.inventory || []) {
+    total += inferItemWeightLb5e(item) * Math.max(0, item.quantity || 1);
+  }
+  const c = character.currency;
+  const totalCoins = (c?.cp || 0) + (c?.sp || 0) + (c?.ep || 0) + (c?.gp || 0) + (c?.pp || 0);
+  total += totalCoins / 50;
+  const totalWeightLb = Math.round(total * 10) / 10;
+  const status =
+    totalWeightLb > capacityLb
+      ? 'over'
+      : totalWeightLb > heavyThresholdLb
+        ? 'heavy'
+        : totalWeightLb > encumberedThresholdLb
+          ? 'encumbered'
+          : 'normal';
+  return { totalWeightLb, capacityLb, encumberedThresholdLb, heavyThresholdLb, status };
+}
+
+export function convertCurrencyToGp5e(currency: CharacterSheet['currency']): number {
+  const totalCp =
+    (currency.cp || 0) +
+    (currency.sp || 0) * 10 +
+    (currency.ep || 0) * 50 +
+    (currency.gp || 0) * 100 +
+    (currency.pp || 0) * 1000;
+  return Math.round((totalCp / 100) * 100) / 100;
+}
+
+export function consolidateCurrency5e(currency: CharacterSheet['currency']): CharacterSheet['currency'] {
+  let totalCp =
+    (currency.cp || 0) +
+    (currency.sp || 0) * 10 +
+    (currency.ep || 0) * 50 +
+    (currency.gp || 0) * 100 +
+    (currency.pp || 0) * 1000;
+  const pp = Math.floor(totalCp / 1000);
+  totalCp -= pp * 1000;
+  const gp = Math.floor(totalCp / 100);
+  totalCp -= gp * 100;
+  const sp = Math.floor(totalCp / 10);
+  totalCp -= sp * 10;
+  return { pp, gp, ep: 0, sp, cp: totalCp };
+}
+
+export function isTokenInsideHazardZone5e(
+  token: MapToken,
+  zone: MapHazardZone,
+  battleMap: BattleMapState,
+  combatants?: Combatant[]
+): boolean {
+  let originX = zone.x;
+  let originY = zone.y;
+  if (zone.attachedToCombatantId && combatants) {
+    const anchorCmb = combatants.find((c) => c.id === zone.attachedToCombatantId);
+    const anchorTok = anchorCmb ? findTokenForCombatant(anchorCmb, battleMap.tokens) : undefined;
+    if (anchorTok) {
+      originX = anchorTok.x;
+      originY = anchorTok.y;
+    }
+  }
+  return isTokenInsideAoeTemplate(
+    token,
+    {
+      shape: zone.shape,
+      sizeFt: zone.sizeFt,
+      widthFt: zone.widthFt,
+      originMode: zone.shape === 'line' ? 'point' : zone.shape === 'aura' ? 'self' : 'point',
+      originX,
+      originY,
+      angleRad: ((zone.angleDeg || 0) * Math.PI) / 180,
+    },
+    battleMap.gridSize
+  );
 }

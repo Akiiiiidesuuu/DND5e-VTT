@@ -14,6 +14,7 @@ import {
   formatSigned,
   getBarbarianRageDamageBonus,
   getBardInspirationDie,
+  getCharacterFeatsAndInvocations5e,
   getCharacterInitBonus5e,
   getCharacterMeleeReachFt,
   getCharacterSkillBonus5e,
@@ -34,6 +35,7 @@ import {
   type AbilityKey,
   type ActionCostType,
   type AdvantageMode,
+  type AmbientAudioState,
   type AoeShape5e,
   type AoeTemplateGeometry,
   type BattleMapState,
@@ -46,6 +48,8 @@ import {
   type ConcentrationPromptPayload,
   type ConditionTag,
   type CustomBuff,
+  type GameClockState,
+  type GroupCheckState,
   type InventoryItem,
   type LogEntry,
   type MapPingPayload,
@@ -298,6 +302,7 @@ export interface AoePlacementDraft {
   label: string;
   shape: AoeShape5e;
   sizeFt: number;
+  widthFt?: number;
   castRangeFt: number;
   originMode: 'self' | 'point';
   actorCombatantId?: string;
@@ -320,6 +325,11 @@ interface VttStore {
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
   houseRules: RoomHouseRules;
+  gameClock: GameClockState;
+  ambientAudio: AmbientAudioState;
+  activeGroupCheck: GroupCheckState | null;
+  dmToolboxOpen: boolean;
+  localAudioMuted: boolean;
   module: ModulePackage | null;
   activeSceneId: string | null;
 
@@ -385,6 +395,8 @@ interface VttStore {
   cancelPendingTeleport: () => void;
   setPendingShieldAlert: (alert: PendingShieldAlert | null) => void;
   setRoomSettingsOpen: (open: boolean) => void;
+  setDmToolboxOpen: (open: boolean) => void;
+  setLocalAudioMuted: (muted: boolean) => void;
   setReactionWindow: (win: ReactionSpellWindow | null) => void;
   setAbsorbElementsCharge: (c: { damageType: string; extraDice: string } | null) => void;
   setDeathSaveRolledThisTurn: (rolled: boolean) => void;
@@ -472,6 +484,11 @@ export const useVttStore = create<VttStore>((set, get) => ({
   logs: [],
   publishedHandouts: [],
   houseRules: { ...DEFAULT_ROOM_HOUSE_RULES },
+  gameClock: { totalMinutes: 480 },
+  ambientAudio: { presetId: 'none', playing: false, volume: 0.35 },
+  activeGroupCheck: null,
+  dmToolboxOpen: false,
+  localAudioMuted: false,
   module: null,
   activeSceneId: null,
 
@@ -561,6 +578,52 @@ export const useVttStore = create<VttStore>((set, get) => ({
     socket.on('room:house-rules-updated', ({ houseRules }: { houseRules: RoomHouseRules }) => {
       set({ houseRules });
     });
+
+    socket.on('room:clock-updated', ({ gameClock }: { gameClock: GameClockState }) => {
+      set({ gameClock });
+    });
+
+    socket.on('room:audio-updated', ({ ambientAudio }: { ambientAudio: AmbientAudioState }) => {
+      set({ ambientAudio });
+    });
+
+    socket.on(
+      'room:group-check-updated',
+      ({ groupCheck }: { groupCheck: GroupCheckState | null }) => {
+        set({ activeGroupCheck: groupCheck });
+      }
+    );
+
+    socket.on(
+      'character:loot-received',
+      (payload: { xp?: number; gp?: number; sp?: number; cp?: number; note?: string }) => {
+        const gp = payload.gp || 0;
+        const sp = payload.sp || 0;
+        const cp = payload.cp || 0;
+        const xp = payload.xp || 0;
+        if (gp > 0 || sp > 0 || cp > 0) {
+          get().updateCharacter((prev) => ({
+            ...prev,
+            currency: {
+              ...prev.currency,
+              gp: (prev.currency.gp || 0) + gp,
+              sp: (prev.currency.sp || 0) + sp,
+              cp: (prev.currency.cp || 0) + cp,
+            },
+          }));
+        }
+        const parts = [
+          xp > 0 ? `+${xp} XP` : '',
+          gp > 0 ? `+${gp} GP` : '',
+          sp > 0 ? `+${sp} SP` : '',
+          cp > 0 ? `+${cp} CP` : '',
+        ].filter(Boolean);
+        get().pushToast(
+          `💰 获得战利品奖励（${payload.note || '遭遇结算'}）：${parts.join(' · ') || '荣誉嘉奖'}！`,
+          'gold'
+        );
+      }
+    );
 
     socket.on('log:append', ({ entry }: { entry: LogEntry }) => {
       set((s) => ({ logs: [...s.logs.slice(-299), entry] }));
@@ -1322,6 +1385,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
   },
   setPendingShieldAlert: (pendingShieldAlert) => set({ pendingShieldAlert }),
   setRoomSettingsOpen: (roomSettingsOpen) => set({ roomSettingsOpen }),
+  setDmToolboxOpen: (dmToolboxOpen) => set({ dmToolboxOpen }),
+  setLocalAudioMuted: (localAudioMuted) => set({ localAudioMuted }),
   setReactionWindow: (reactionWindow) => set({ reactionWindow }),
   setAbsorbElementsCharge: (absorbElementsCharge) => set({ absorbElementsCharge }),
   setDeathSaveRolledThisTurn: (deathSaveRolledThisTurn) => set({ deathSaveRolledThisTurn }),
@@ -1511,11 +1576,34 @@ export const useVttStore = create<VttStore>((set, get) => ({
     const target = (state.character.inventory || []).find((i) => i.id === itemId);
     if (!target || target.kind === 'consumable') return;
     const equipping = !target.equipped;
+    const freeEdit =
+      state.role === 'DM' ||
+      Boolean(state.houseRules.allowAllPlDiy) ||
+      (state.houseRules.plDiyAllowedClientIds || []).includes(state.clientId);
+
+    // 5e PHB p.146 Combat Armor/Shield don/doff timing:
+    // - Armor takes 1-10 minutes (blocked during combat unless free DIY)
+    // - Shield takes 1 Standard Action to don/doff during combat!
+    if (state.combat.activeTurnIndex >= 0 && !freeEdit && state.role === 'PL') {
+      if (target.kind === 'armor') {
+        state.pushToast('🛡️ 5e 规则：战斗中无法穿脱护甲（穿脱护甲需耗时 1~10 分钟）！', 'error');
+        return;
+      }
+      if (target.kind === 'shield') {
+        if (!state.tryConsumeMyAction('action')) {
+          return;
+        }
+      }
+    }
+
     let handNotice: string | undefined;
+    const hasDualWielder = getCharacterFeatsAndInvocations5e(state.character).dualWielder;
 
     state.updateCharacter((prev) => {
       const prevDerived = computeEquipmentDerivedStats5e(prev);
-      const handRes = validateAndApplyEquipHands5e(prev.inventory || [], itemId);
+      const handRes = validateAndApplyEquipHands5e(prev.inventory || [], itemId, {
+        dualWielder: hasDualWielder,
+      });
       handNotice = handRes.notice;
 
       const nextInv = handRes.nextInventory.map((i) => {
@@ -1696,8 +1784,14 @@ export const useVttStore = create<VttStore>((set, get) => ({
           }
           if (kind === 'action') {
             prev.actions = Math.max(0, Math.min(5, prev.actions + delta));
+            if (delta < 0 && c.slowedActive) {
+              prev.bonusActions = 0;
+            }
           } else if (kind === 'bonus') {
             prev.bonusActions = Math.max(0, Math.min(5, prev.bonusActions + delta));
+            if (delta < 0 && c.slowedActive) {
+              prev.actions = 0;
+            }
           } else if (kind === 'reaction') {
             prev.reactions = Math.max(0, Math.min(3, prev.reactions + delta));
           } else if (kind === 'movement') {
@@ -1731,6 +1825,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       if (cost !== 'reaction') return false;
       if (!myId) return true;
       const me = state.combat.combatants.find((c) => c.id === myId);
+      if (me?.surprised || me?.conditions?.includes('受惊') || me?.slowedActive) return false;
       const eco = me?.turnEconomy || createDefaultTurnEconomy(state.character.speed || 30);
       return eco.reactions > 0;
     }
@@ -1741,7 +1836,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     if (cost === 'free') return true;
     if (cost === 'bonus') return eco.bonusActions > 0;
-    if (cost === 'reaction') return eco.reactions > 0;
+    if (cost === 'reaction') {
+      if (me?.surprised || me?.conditions?.includes('受惊') || me?.slowedActive) return false;
+      return eco.reactions > 0;
+    }
     if (opts?.isWeaponAttack && state.extraAttacksRemaining > 0) return true;
     return eco.actions > 0;
   },
@@ -1794,6 +1892,14 @@ export const useVttStore = create<VttStore>((set, get) => ({
       return true;
     }
     if (cost === 'reaction') {
+      if (me?.surprised || me?.conditions?.includes('受惊')) {
+        state.pushToast('⚡ 你处于【受惊】状态，首轮结束前无法使用反应！', 'error');
+        return false;
+      }
+      if (me?.slowedActive) {
+        state.pushToast('🐢 你处于【缓慢术】影响下，无法使用反应！', 'error');
+        return false;
+      }
       if (eco.reactions <= 0) {
         state.pushToast('🚫 本轮反应已用尽，无法执行此行动！', 'error');
         return false;
@@ -2996,6 +3102,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
       speed: character.speed,
       initBonus,
       passivePerception: 10 + getCharacterSkillBonus5e(character, 'perception').bonus,
+      passiveInvestigation: 10 + getCharacterSkillBonus5e(character, 'investigation').bonus,
+      passiveInsight: 10 + getCharacterSkillBonus5e(character, 'insight').bonus,
       exhaustion: character.exhaustion || 0,
       relentlessEnduranceUsed: Boolean(character.relentlessEnduranceUsed),
       concentrating: condSet.has('专注'),
@@ -3073,6 +3181,9 @@ function applyRoomSnapshot(
     logs: state.logs,
     publishedHandouts: state.publishedHandouts,
     houseRules: state.houseRules || { ...DEFAULT_ROOM_HOUSE_RULES },
+    gameClock: state.gameClock || { totalMinutes: 480 },
+    ambientAudio: state.ambientAudio || { presetId: 'none', playing: false, volume: 0.35 },
+    activeGroupCheck: state.activeGroupCheck ?? null,
     ...(state.module !== undefined ? { module: state.module } : {}),
     ...(state.activeSceneId !== undefined ? { activeSceneId: state.activeSceneId } : {}),
   });

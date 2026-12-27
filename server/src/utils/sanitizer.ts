@@ -21,16 +21,32 @@ export function sanitizeMapForRole(map: BattleMapState, role: MemberRole): Battl
   if (role === 'DM') {
     return map;
   }
+  const fogOn = Boolean(map.fog?.enabled);
+  const revealedSet = fogOn ? new Set(map.fog?.revealedCells || []) : null;
+  const g = Math.max(16, map.gridSize || 64);
+
   return {
     ...map,
     tokens: map.tokens
-      .filter((t) => !t.isHidden)
+      .filter((t) => {
+        if (t.isHidden) return false;
+        // V26 Tier-3: Fog of War hides Monster/NPC tokens inside unrevealed grid cells from PLs!
+        if (fogOn && revealedSet && (t.kind === 'Monster' || t.kind === 'NPC')) {
+          const gx = Math.floor(t.x / g);
+          const gy = Math.floor(t.y / g);
+          if (!revealedSet.has(`${gx},${gy}`)) return false;
+        }
+        return true;
+      })
       .map((t) => ({ ...t, monsterPresetId: undefined })),
   };
 }
 
 export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole): Combatant {
-  const healthTier = computeHealthTier(combatant.hp, combatant.maxHp);
+  const healthTier =
+    (combatant.hp ?? 0) <= 0 && combatant.knockedOut
+      ? 'critical'
+      : computeHealthTier(combatant.hp, combatant.maxHp);
   if (role === 'DM') {
     return { ...combatant, healthTier };
   }
@@ -49,6 +65,7 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       ac: undefined,
       statBlock: undefined,
       healthTier,
+      knockedOut: combatant.knockedOut,
       conditions: combatant.conditions,
       turnEconomy: combatant.turnEconomy,
       grappledBy: combatant.grappledBy,
@@ -57,6 +74,7 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       cover: combatant.cover,
       exhaustion: combatant.exhaustion,
       customBuffs: combatant.customBuffs,
+      swallowedBy: combatant.swallowedBy,
       isHidden: false,
     };
   }
@@ -85,6 +103,9 @@ export function sanitizeCombatForRole(combat: CombatState, role: MemberRole): Co
     round: combat.round,
     activeTurnIndex: adjustedTurnIndex,
     combatants: visibleCombatants,
+    lairAction: combat.lairAction?.enabled
+      ? { enabled: true, name: combat.lairAction.name, lastTriggeredRound: combat.lairAction.lastTriggeredRound }
+      : undefined,
   };
 }
 
@@ -98,6 +119,9 @@ export function sanitizeRoomForRole(room: ServerRoomState, role: MemberRole): Cl
     logs: role === 'DM' ? room.logs : room.logs.filter((l) => l.visibility === 'public'),
     publishedHandouts: room.publishedHandouts,
     houseRules: room.houseRules,
+    gameClock: room.gameClock,
+    ambientAudio: room.ambientAudio,
+    activeGroupCheck: room.activeGroupCheck ?? null,
   };
 
   if (role === 'DM') {

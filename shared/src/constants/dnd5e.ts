@@ -49,7 +49,10 @@ export const CONDITION_TAGS: ConditionTag[] = [
   '魅惑',
   '恐慌',
   '失明',
+  '耳聋',
   '麻痹',
+  '石化',
+  '失能',
   '昏迷',
   '力竭',
   '回避',
@@ -59,9 +62,11 @@ export const CONDITION_TAGS: ConditionTag[] = [
   '祝福',
   '灾祸',
   '曳光',
+  '受惊',
+  '沉默',
 ];
 
-export const INCAPACITATING_CONDITIONS: ConditionTag[] = ['昏迷', '麻痹', '眩晕'];
+export const INCAPACITATING_CONDITIONS: ConditionTag[] = ['昏迷', '麻痹', '眩晕', '石化', '失能'];
 
 /** DMG p.200 Spell Scroll fixed Save DC & Spell Attack Bonus table by spell level (0..9) */
 export const DMG_SPELL_SCROLL_STATS: Record<number, { saveDc: number; attackBonus: number; rarity: string }> = {
@@ -208,10 +213,24 @@ export const CONDITION_RULES: Record<ConditionTag, ConditionRuleInfo> = {
     summary: '依赖视觉的检定自动失败；你的攻击检定劣势，对你攻击优势。',
     recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免恢复视力', defaultDc: 12 },
   },
+  耳聋: {
+    summary: '无法听见任何声音，所有依赖听觉的属性检定自动失败。',
+    recoveryCheck: { kind: 'save', ability: 'con', label: '体质豁免恢复听力', defaultDc: 12 },
+  },
   麻痹: {
     summary: '失能无法移动或说话；力/敏豁免自动失败；对你攻击优势，5尺内命中必为重击！',
     breaksConcentration: true,
     recoveryCheck: { kind: 'save', ability: 'wis', label: '感知豁免摆脱麻痹', defaultDc: 13 },
+  },
+  石化: {
+    summary: '化为无生命石像：失能且移速归 0、断专注；力/敏豁免自动失败；对你攻击优势；获得全类型伤害抗性并免疫毒素与疾病！',
+    breaksConcentration: true,
+    recoveryCheck: { kind: 'save', ability: 'con', label: '高等复原术或解除石化', defaultDc: 15 },
+  },
+  失能: {
+    summary: '无法执行任何动作、附赠动作或反应，并自动中断法术专注。',
+    breaksConcentration: true,
+    recoveryCheck: { kind: 'instant', label: '恢复行动能力' },
   },
   昏迷: {
     summary: '失能且倒地、松开手持物；力/敏豁免自动失败；5尺内命中必为重击；自动中断专注。',
@@ -250,6 +269,14 @@ export const CONDITION_RULES: Record<ConditionTag, ConditionRuleInfo> = {
   曳光: {
     summary: '曳光弹辉光标记：下一名盟友对你的攻击检定自动具有优势（攻击后自动消耗）。',
     recoveryCheck: { kind: 'instant', label: '被攻击后自动消耗' },
+  },
+  受惊: {
+    summary: '突袭受惊（PHB p.189）：首轮第一回合无法移动或执行任何动作，且在首回合结束前无法使用反应。',
+    recoveryCheck: { kind: 'instant', label: '首回合结束后自动解除' },
+  },
+  沉默: {
+    summary: '身处魔法静默领域：无法发出声音（无法施放含言语成分 V 的法术），免疫雷鸣伤害并处于耳聋状态。',
+    recoveryCheck: { kind: 'instant', label: '离开沉默区域自动解除' },
   },
 };
 
@@ -295,7 +322,7 @@ export const SRD_ATTACK_PRESETS: Array<Omit<CharacterAttack, 'id'>> = [
   { name: '戟 / 长柄刀 (触及)', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d10', weaponProperties: ['two-handed', 'heavy', 'reach'], addAbilityToDamage: true, damageType: '挥砍', rangeFt: 10 },
   { name: '细剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', weaponProperties: ['finesse'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
   { name: '短剑 (灵巧)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', weaponProperties: ['finesse', 'light'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5 },
-  { name: '匕首 (灵巧/投掷)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d4', weaponProperties: ['finesse', 'light', 'thrown'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 5, longRangeFt: 60 },
+  { name: '匕首 (灵巧/投掷)', attackType: 'melee', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d4', weaponProperties: ['finesse', 'light', 'thrown'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 20, longRangeFt: 60 },
   { name: '硬头锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d6', weaponProperties: [], addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
   { name: '战锤', attackType: 'melee', ability: 'str', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', versatileDamageExpr: '1d10', weaponProperties: ['versatile'], addAbilityToDamage: true, damageType: '钝击', rangeFt: 5 },
   { name: '长弓', attackType: 'ranged', ability: 'dex', proficient: true, extraAtkBonus: 0, damageExpr: '1d8', weaponProperties: ['two-handed', 'heavy', 'ammunition'], addAbilityToDamage: true, damageType: '穿刺', rangeFt: 150, longRangeFt: 600 },
@@ -450,6 +477,139 @@ export const SRD_RACES: SrdRacePreset[] = [
     traits: '黑暗视觉 60 尺、凶恶威吓、坚韧不屈（HP归0时改为1，每日1次）、野蛮重击',
     languages: '通用语、兽人语',
   },
+];
+
+export interface SrdSubracePreset {
+  id: string;
+  raceId: string;
+  name: string;
+  abilityBonuses: Partial<Record<AbilityKey, number>>;
+  speedOverride?: number;
+  hpPerLevelAdd?: number;
+  chooseTwoAbilities?: boolean;
+  bonusSkillCount?: number;
+  bonusLv1Feat?: boolean;
+  bonusWizardCantrip?: boolean;
+  bonusSpellIds?: string[];
+  armorProficiencies?: string;
+  resistances?: string[];
+  summary: string;
+}
+
+export const SRD_SUBRACES: Record<string, SrdSubracePreset[]> = {
+  human: [
+    {
+      id: 'human-standard',
+      raceId: 'human',
+      name: '标准人类',
+      abilityBonuses: { str: 1, dex: 1, con: 1, int: 1, wis: 1, cha: 1 },
+      summary: '全六维属性 +1，全面均衡。',
+    },
+    {
+      id: 'human-variant',
+      raceId: 'human',
+      name: '变体人类',
+      abilityBonuses: {},
+      chooseTwoAbilities: true,
+      bonusSkillCount: 1,
+      bonusLv1Feat: true,
+      summary: '任选两项不同属性 +1、任选 1 项技能熟练，并在 1 级直接获得 1 项专长！',
+    },
+  ],
+  elf: [
+    {
+      id: 'elf-high',
+      raceId: 'elf',
+      name: '高精灵',
+      abilityBonuses: { dex: 2, int: 1 },
+      bonusWizardCantrip: true,
+      summary: '敏捷 +2、智力 +1；精灵武器训练；1 级额外习得 1 道法师戏法。',
+    },
+    {
+      id: 'elf-wood',
+      raceId: 'elf',
+      name: '木精灵',
+      abilityBonuses: { dex: 2, wis: 1 },
+      speedOverride: 35,
+      summary: '敏捷 +2、感知 +1；健步如飞（基础移速 35 尺）；野外轻度遮蔽即可躲藏。',
+    },
+    {
+      id: 'elf-drow',
+      raceId: 'elf',
+      name: '卓尔精灵',
+      abilityBonuses: { dex: 2, cha: 1 },
+      bonusSpellIds: ['sp-faerie-fire', 'sp-darkness'],
+      summary: '敏捷 +2、魅力 +1；高等黑暗视觉 120 尺；卓尔天生施法（妖火/黑暗术）。',
+    },
+  ],
+  dwarf: [
+    {
+      id: 'dwarf-mountain',
+      raceId: 'dwarf',
+      name: '山地矮人',
+      abilityBonuses: { con: 2, str: 2 },
+      armorProficiencies: '轻甲、中甲',
+      summary: '体质 +2、力量 +2；自动获得轻甲与中甲熟练。',
+    },
+    {
+      id: 'dwarf-hill',
+      raceId: 'dwarf',
+      name: '丘陵矮人',
+      abilityBonuses: { con: 2, wis: 1 },
+      hpPerLevelAdd: 1,
+      summary: '体质 +2、感知 +1；矮人坚韧（每级最大 HP 额外 +1）。',
+    },
+  ],
+  halfling: [
+    {
+      id: 'halfling-lightfoot',
+      raceId: 'halfling',
+      name: '轻足半身人',
+      abilityBonuses: { dex: 2, cha: 1 },
+      summary: '敏捷 +2、魅力 +1；天生隐秘（可躲在比自己大的生物身后躲藏）。',
+    },
+    {
+      id: 'halfling-stout',
+      raceId: 'halfling',
+      name: '敦实半身人',
+      abilityBonuses: { dex: 2, con: 1 },
+      resistances: ['毒素'],
+      summary: '敏捷 +2、体质 +1；敦实体魄（毒素伤害抗性与对抗毒素豁免优势）。',
+    },
+  ],
+  gnome: [
+    {
+      id: 'gnome-rock',
+      raceId: 'gnome',
+      name: '岩侏儒',
+      abilityBonuses: { int: 2, con: 1 },
+      summary: '智力 +2、体质 +1；工匠学识与发条巧手。',
+    },
+    {
+      id: 'gnome-forest',
+      raceId: 'gnome',
+      name: '森林侏儒',
+      abilityBonuses: { int: 2, dex: 1 },
+      bonusSpellIds: ['sp-minor-illusion'],
+      summary: '智力 +2、敏捷 +1；天生习得【次级幻象】戏法，可与小型野兽交流。',
+    },
+  ],
+};
+
+export interface DragonbornAncestryPreset {
+  id: string;
+  label: string;
+  damageType: string;
+  saveAbility: 'dex' | 'con';
+  shape: string;
+}
+
+export const DRAGONBORN_ANCESTRIES: DragonbornAncestryPreset[] = [
+  { id: 'fire', label: '红龙 / 金龙 / 黄铜龙（火焰 · 敏豁）', damageType: '火焰', saveAbility: 'dex', shape: '15 尺锥状' },
+  { id: 'cold', label: '白龙 / 银龙（寒冷 · 体豁）', damageType: '寒冷', saveAbility: 'con', shape: '15 尺锥状' },
+  { id: 'lightning', label: '蓝龙 / 青铜龙（闪电 · 敏豁）', damageType: '闪电', saveAbility: 'dex', shape: '30×5 尺线状' },
+  { id: 'acid', label: '黑龙 / 赤铜龙（强酸 · 敏豁）', damageType: '强酸', saveAbility: 'dex', shape: '30×5 尺线状' },
+  { id: 'poison', label: '绿龙（毒素 · 体豁）', damageType: '毒素', saveAbility: 'con', shape: '15 尺锥状' },
 ];
 
 export interface SrdClassPreset {

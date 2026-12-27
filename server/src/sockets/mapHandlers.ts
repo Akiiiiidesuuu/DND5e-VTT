@@ -1,11 +1,16 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  calcTokenDistanceFt,
   calcTokenMoveCostFt,
+  canCreatureSeeTarget5e,
   createDefaultTurnEconomy,
   evaluateTokenPathOccupancy5e,
   findCombatantForToken,
   findOpportunityAttackThreateners,
+  findTokenForCombatant,
+  isTokenInsideHazardZone5e,
   type BattleMapState,
+  type MapHazardZone,
   type MapToken,
 } from '@dnd-vtt/shared';
 import {
@@ -13,11 +18,15 @@ import {
   appendLog,
   broadcastCombat,
   broadcastMap,
+  clearConcentrationLinks,
   dmChannel,
   getAuthorizedRoom,
   plChannel,
+  releaseOutOfReachGrapples,
   requireDm,
+  resyncSilenceZones,
 } from './helpers.js';
+import { triggerHazardZonesForCombatant } from '../utils/combatResolution.js';
 
 export function registerMapHandlers(io: Server, socket: Socket): void {
   socket.on(
@@ -56,29 +65,46 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
 
       const isDm = session.role === 'DM';
 
-      // V20 Rule: Each PL may place at most 1 PC token on the battle map!
+      // V20+V26 Rule: Each PL may place at most 1 PC token, plus up to 4 Companion/Summon/Familiar/Mount tokens!
+      const isPlCompanion = !isDm && payload.token.kind === 'Companion';
       if (!isDm) {
-        const existing = room.battleMap.tokens.find(
-          (t) => t.kind === 'PC' && t.ownerClientId === session.clientId
-        );
-        if (existing) {
-          const msg = `你在当前地图上已拥有角色棋子【${existing.name}】（每名玩家最多放置 1 枚角色棋子）`;
-          socket.emit('error:toast', { message: msg });
-          ack?.({ ok: false, existingTokenId: existing.id, error: msg });
-          return;
+        if (isPlCompanion) {
+          const companionCount = room.battleMap.tokens.filter(
+            (t) => t.kind === 'Companion' && t.ownerClientId === session.clientId
+          ).length;
+          if (companionCount >= 4) {
+            const msg = '每名玩家最多同时在地图上操控 4 枚从属/召唤棋子（魔宠/坐骑/召唤兽/灵体武器）';
+            socket.emit('error:toast', { message: msg });
+            ack?.({ ok: false, error: msg });
+            return;
+          }
+        } else {
+          const existing = room.battleMap.tokens.find(
+            (t) => t.kind === 'PC' && t.ownerClientId === session.clientId
+          );
+          if (existing) {
+            const msg = `你在当前地图上已拥有角色棋子【${existing.name}】（每名玩家最多放置 1 枚角色棋子；如需魔宠/召唤兽请使用「召唤从属棋子」）`;
+            socket.emit('error:toast', { message: msg });
+            ack?.({ ok: false, existingTokenId: existing.id, error: msg });
+            return;
+          }
         }
       }
 
       const token: MapToken = {
         id: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: payload.token.name || session.nickname,
-        kind: isDm ? payload.token.kind : 'PC',
+        kind: isDm ? payload.token.kind : isPlCompanion ? 'Companion' : 'PC',
         ownerClientId: isDm ? payload.token.ownerClientId : session.clientId,
         entityId: isDm ? payload.token.entityId : undefined,
         x: Number.isFinite(payload.token.x) ? payload.token.x : 192,
         y: Number.isFinite(payload.token.y) ? payload.token.y : 192,
+        elevationFt: Number.isFinite(payload.token.elevationFt)
+          ? Math.max(0, Math.round(payload.token.elevationFt!))
+          : 0,
+        companionKind: payload.token.companionKind,
         sizeInCells: Math.max(1, Math.min(4, payload.token.sizeInCells || 1)),
-        color: payload.token.color || (isDm ? '#b91c1c' : '#d97706'),
+        color: payload.token.color || (isDm ? '#b91c1c' : isPlCompanion ? '#a855f7' : '#d97706'),
         avatarUrl: payload.token.avatarUrl || undefined,
         isHidden: isDm ? Boolean(payload.token.isHidden) : false,
         label: payload.token.label || undefined,
@@ -116,13 +142,41 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
     const prevX = token.x;
     const prevY = token.y;
 
-    // PL may only move their own PC tokens, and during active combat ONLY on their own turn within movementRemaining!
+    // PL may only move their own PC or Companion tokens, and during active combat ONLY on their own turn!
     if (session.role !== 'DM') {
-      if (token.kind !== 'PC' || (token.ownerClientId && token.ownerClientId !== session.clientId)) {
+      if (
+        (token.kind !== 'PC' && token.kind !== 'Companion') ||
+        (token.ownerClientId && token.ownerClientId !== session.clientId)
+      ) {
         socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
         return;
       }
       if (token.isHidden) return;
+
+      // V26 Tier-3: PL's own Companion/Familiar/Mount/Spiritual Weapon moves freely on PL's turn without consuming PC's own movement pool!
+      if (token.kind === 'Companion') {
+        const combatActive =
+          room.combat.combatants.length > 0 && room.combat.activeTurnIndex >= 0;
+        if (combatActive) {
+          const active = room.combat.combatants[room.combat.activeTurnIndex];
+          const isMyTurn = Boolean(active) && active.ownerClientId === session.clientId;
+          if (!isMyTurn) {
+            socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+            socket.emit('error:toast', {
+              message: `当前是【${active?.name || '他人'}】的回合，仅可在自己的回合移动从属棋子`,
+            });
+            return;
+          }
+        }
+        token.x = targetX;
+        token.y = targetY;
+        io.to(allChannel(room.roomCode)).emit('token:moved', {
+          tokenId: token.id,
+          x: token.x,
+          y: token.y,
+        });
+        return;
+      }
 
       const movedCmbForOcc = findCombatantForToken(token, room.combat.combatants);
       const combatActive =
@@ -158,14 +212,80 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
           return;
         }
 
+        // V25: Frightened condition (PHB p.290): cannot willingly move closer to visible fear source!
+        if (active.conditions.includes('恐慌') && active.frightenedBy?.combatantId) {
+          const fearSrc = room.combat.combatants.find((c) => c.id === active.frightenedBy?.combatantId);
+          const fearTok = fearSrc ? findTokenForCombatant(fearSrc, room.battleMap.tokens) : undefined;
+          if (fearSrc && fearTok && !fearTok.isHidden) {
+            const startFearDist = calcTokenDistanceFt({ ...token, x: prevX, y: prevY }, fearTok, room.battleMap.gridSize);
+            const endFearDist = calcTokenDistanceFt({ ...token, x: targetX, y: targetY }, fearTok, room.battleMap.gridSize);
+            const canSeeSrc = canCreatureSeeTarget5e({
+              observerId: active.id,
+              observerConditions: active.conditions,
+              observerSensesText: active.ownerClientId ? room.members[active.ownerClientId]?.characterSheet?.featuresAndNotes : undefined,
+              targetId: fearSrc.id,
+              targetConditions: fearSrc.conditions,
+              distanceFt: startFearDist,
+            }).canSee;
+            if (canSeeSrc && endFearDist < startFearDist) {
+              socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+              socket.emit('error:toast', {
+                message: `😱 处于【恐慌】状态，无法主动靠近视野内的恐惧源【${fearSrc.name}】！`,
+              });
+              return;
+            }
+          }
+        }
+
         if (!active.turnEconomy) {
           active.turnEconomy = createDefaultTurnEconomy(30);
         }
 
-        if (moveEval.costFt > active.turnEconomy.movementRemaining) {
+        // V25: Grapple Dragging (PHB p.195): dragging a grappled creature costs 2x movement (unless >=2 sizes smaller)!
+        const draggedVictims = room.combat.combatants.filter(
+          (v) => v.grappledBy?.combatantId === active.id && (v.hp ?? 1) > 0
+        );
+        const dragMultiplier = draggedVictims.some((v) => {
+          const vTok = findTokenForCombatant(v, room.battleMap.tokens);
+          return (token.sizeInCells || 1) - (vTok?.sizeInCells || 1) < 2;
+        })
+          ? 2
+          : 1;
+
+        // V25: Persistent Difficult Terrain Hazard Zones (Web / Grease / Spirit Guardians) add extra move cost!
+        const endTokPreview: MapToken = { ...token, x: targetX, y: targetY };
+        const inDifficultHazard = (room.battleMap.hazardZones || []).some(
+          (z) =>
+            z.difficultTerrain &&
+            !(z.kind === 'spirit_guardians' && z.casterSide === 'party') &&
+            isTokenInsideHazardZone5e(endTokPreview, z, room.battleMap, room.combat.combatants)
+        );
+        // V26 Tier-3: Painted Difficult Terrain cells along path add +5ft per difficult cell entered!
+        let paintedDiffExtraFt = 0;
+        const diffCells = room.battleMap.difficultTerrainCells;
+        if (diffCells && diffCells.length > 0 && moveEval.baseFt > 0 && (token.elevationFt || 0) === 0) {
+          const diffSet = new Set(diffCells);
+          const gSize = Math.max(16, room.battleMap.gridSize || 64);
+          const steps = Math.max(1, Math.round(moveEval.baseFt / 5));
+          const visited = new Set<string>();
+          for (let s = 1; s <= steps; s++) {
+            const sx = prevX + ((targetX - prevX) * s) / steps;
+            const sy = prevY + ((targetY - prevY) * s) / steps;
+            const key = `${Math.floor(sx / gSize)},${Math.floor(sy / gSize)}`;
+            if (!visited.has(key) && diffSet.has(key)) {
+              visited.add(key);
+              paintedDiffExtraFt += 5;
+            }
+          }
+        }
+        const hazardDiffExtraFt = (inDifficultHazard ? moveEval.baseFt : 0) + paintedDiffExtraFt;
+        const basePlusDragAndHazardFt = moveEval.costFt * dragMultiplier + hazardDiffExtraFt;
+        if (basePlusDragAndHazardFt > active.turnEconomy.movementRemaining) {
           socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
           socket.emit('error:toast', {
-            message: `移动消耗 ${moveEval.costFt} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}，超出剩余移动力（${active.turnEconomy.movementRemaining} 尺）`,
+            message: `移动消耗 ${basePlusDragAndHazardFt} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}${
+              dragMultiplier > 1 ? '（擒抱拖行半速×2）' : ''
+            }${hazardDiffExtraFt > 0 ? `（困难地形领域 +${hazardDiffExtraFt} 尺）` : ''}，超出剩余移动力（${active.turnEconomy.movementRemaining} 尺）`,
           });
           return;
         }
@@ -186,11 +306,14 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
           return;
         }
 
-        const totalMoveCostFt = moveEval.costFt + occupancy.extraDifficultFt;
+        const totalMoveCostFt =
+          moveEval.costFt * dragMultiplier + occupancy.extraDifficultFt + hazardDiffExtraFt;
         if (totalMoveCostFt > active.turnEconomy.movementRemaining) {
           socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
           socket.emit('error:toast', {
             message: `移动消耗 ${totalMoveCostFt} 尺${moveEval.isCrawling ? '（倒地爬行×2）' : ''}${
+              dragMultiplier > 1 ? '（擒抱拖行半速×2）' : ''
+            }${hazardDiffExtraFt > 0 ? `（困难地形领域 +${hazardDiffExtraFt} 尺）` : ''}${
               occupancy.extraDifficultFt > 0
                 ? `（穿越友军格困难地形 +${occupancy.extraDifficultFt} 尺）`
                 : ''
@@ -395,6 +518,8 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       }
     }
 
+    const deltaX = targetX - prevX;
+    const deltaY = targetY - prevY;
     token.x = targetX;
     token.y = targetY;
 
@@ -410,6 +535,24 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         x: token.x,
         y: token.y,
       });
+    }
+
+    // V25: Drag any creature currently grappled by this mover + trigger entered MapHazardZones!
+    const movedCmbPost = findCombatantForToken(token, room.combat.combatants);
+    if (movedCmbPost && (deltaX !== 0 || deltaY !== 0)) {
+      for (const victim of room.combat.combatants) {
+        if (victim.grappledBy?.combatantId !== movedCmbPost.id) continue;
+        if ((victim.hp ?? 1) <= 0) continue;
+        const vTok = findTokenForCombatant(victim, room.battleMap.tokens);
+        if (!vTok) continue;
+        vTok.x = Math.max(0, Math.min(1600, vTok.x + deltaX));
+        vTok.y = Math.max(0, Math.min(1040, vTok.y + deltaY));
+        const vChan = vTok.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
+        io.to(vChan).emit('token:moved', { tokenId: vTok.id, x: vTok.x, y: vTok.y });
+      }
+      if ((room.battleMap.hazardZones || []).length > 0) {
+        triggerHazardZonesForCombatant(io, room, movedCmbPost, 'enter');
+      }
     }
   });
 
@@ -560,6 +703,14 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         y: token.y,
       });
 
+      const tpCmb = findCombatantForToken(token, room.combat.combatants);
+      if (tpCmb) {
+        releaseOutOfReachGrapples(io, room, tpCmb.id);
+        if ((room.battleMap.hazardZones || []).length > 0) {
+          triggerHazardZonesForCombatant(io, room, tpCmb, 'enter');
+        }
+      }
+
       appendLog(io, room, {
         id: `tp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         timestamp: Date.now(),
@@ -605,4 +756,86 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       timestamp: Date.now(),
     });
   });
+
+  // V25: Persistent Map Hazard Zones (Web, Grease, Spirit Guardians, Darkness, Silence, Wall of Fire)
+  socket.on(
+    'map:add-hazard-zone',
+    (
+      payload: { zone: Omit<MapHazardZone, 'id'> & { id?: string }; linkConcentration?: boolean },
+      ack?: (res: { ok: boolean; zoneId?: string }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.zone) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const zone: MapHazardZone = {
+        ...payload.zone,
+        id: payload.zone.id || `hz-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      };
+      if (!room.battleMap.hazardZones) room.battleMap.hazardZones = [];
+      room.battleMap.hazardZones.push(zone);
+      if (payload.linkConcentration && zone.casterCombatantId) {
+        const caster = room.combat.combatants.find((c) => c.id === zone.casterCombatantId);
+        if (caster) {
+          clearConcentrationLinks(io, room, caster, `改施新专注领域【${zone.name}】`);
+          if (!caster.conditions.includes('专注')) {
+            caster.conditions = [...caster.conditions, '专注'];
+          }
+          caster.concentrationLinks = [
+            { targetCombatantId: caster.id, condition: '场地', hazardZoneId: zone.id },
+          ];
+          broadcastCombat(io, room);
+        }
+      }
+      if (zone.silences) {
+        resyncSilenceZones(io, room);
+      }
+      broadcastMap(io, room);
+      appendLog(io, room, {
+        id: `hz-add-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: zone.casterName || session.nickname,
+        senderRole: session.role,
+        content: `🌀 战场上生成了持续领域【${zone.name}】（${zone.sizeFt} 尺${
+          zone.difficultTerrain ? ' · 困难地形' : ''
+        }${zone.silences ? ' · 魔法沉默' : ''}${zone.blocksSight ? ' · 重度遮蔽' : ''}）！`,
+      });
+      ack?.({ ok: true, zoneId: zone.id });
+    }
+  );
+
+  socket.on(
+    'map:remove-hazard-zone',
+    (payload: { zoneId: string }, ack?: (res: { ok: boolean }) => void) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.zoneId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const zones = room.battleMap.hazardZones || [];
+      const found = zones.find((z) => z.id === payload.zoneId);
+      if (!found) {
+        ack?.({ ok: false });
+        return;
+      }
+      const caster = found.casterCombatantId
+        ? room.combat.combatants.find((c) => c.id === found.casterCombatantId)
+        : undefined;
+      if (session.role !== 'DM' && caster?.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
+      room.battleMap.hazardZones = zones.filter((z) => z.id !== payload.zoneId);
+      if (found.silences) {
+        resyncSilenceZones(io, room);
+      }
+      broadcastMap(io, room);
+      ack?.({ ok: true });
+    }
+  );
 }

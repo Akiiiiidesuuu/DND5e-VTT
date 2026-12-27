@@ -31,6 +31,11 @@ class RoomManager {
         showGrid: true,
         gridOpacity: 0.35,
         tokens: [],
+        hazardZones: [],
+        fog: { enabled: false, revealedCells: [] },
+        difficultTerrainCells: [],
+        drawings: [],
+        lighting: { ambient: 'bright', sources: [] },
       },
       combat: {
         round: 1,
@@ -50,6 +55,9 @@ class RoomManager {
       ],
       publishedHandouts: [],
       houseRules: { ...DEFAULT_ROOM_HOUSE_RULES },
+      gameClock: { totalMinutes: 480 },
+      ambientAudio: { presetId: 'none', playing: false, volume: 0.35 },
+      activeGroupCheck: null,
       module: null,
       activeSceneId: null,
     };

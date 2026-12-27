@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Crosshair,
@@ -30,6 +30,7 @@ import {
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
+import { FloatingPortalMenu } from '../common/FloatingPortalMenu';
 
 export const InitiativeTracker: React.FC = () => {
   const {
@@ -47,22 +48,23 @@ export const InitiativeTracker: React.FC = () => {
     pushToast,
   } = useVttStore();
   const [conditionMenuId, setConditionMenuId] = useState<string | null>(null);
-  const [actionMenuId, setActionMenuId] = useState<string | null>(null);
+  const [actionMenuState, setActionMenuState] = useState<{
+    combatantId: string;
+    anchorEl: HTMLElement;
+  } | null>(null);
+  const [surpriseMenuOpen, setSurpriseMenuOpen] = useState(false);
+  const surpriseBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (!actionMenuId && !conditionMenuId) return;
+    if (!conditionMenuId) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (actionMenuId && !target?.closest('[data-init-action-menu]')) {
-        setActionMenuId(null);
-      }
-      if (conditionMenuId && !target?.closest('[data-init-cond-menu]')) {
+      if (!target?.closest('[data-init-cond-menu]')) {
         setConditionMenuId(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setActionMenuId(null);
         setConditionMenuId(null);
       }
     };
@@ -72,7 +74,7 @@ export const InitiativeTracker: React.FC = () => {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [actionMenuId, conditionMenuId]);
+  }, [conditionMenuId]);
 
   const socket = getSocket();
 
@@ -100,7 +102,17 @@ export const InitiativeTracker: React.FC = () => {
     const next = exists ? c.conditions.filter((t) => t !== tag) : [...c.conditions, tag];
     socket.emit('combat:update-combatant', {
       combatantId: c.id,
-      patch: { conditions: next },
+      patch: tag === '受惊' ? { conditions: next, surprised: !exists } : { conditions: next },
+    });
+  };
+
+  const handleSetSurprised = (c: Combatant, value: boolean) => {
+    const nextConds = value
+      ? Array.from(new Set([...c.conditions, '受惊' as ConditionTag]))
+      : c.conditions.filter((t) => t !== '受惊');
+    socket.emit('combat:update-combatant', {
+      combatantId: c.id,
+      patch: { surprised: value, conditions: nextConds },
     });
   };
 
@@ -138,7 +150,7 @@ export const InitiativeTracker: React.FC = () => {
           >
             <Dices className="h-3.5 w-3.5" />
           </button>
-          {role === 'DM' && (
+            {role === 'DM' && (
             <>
               <button
                 type="button"
@@ -197,6 +209,91 @@ export const InitiativeTracker: React.FC = () => {
             <UserPlus className="h-3.5 w-3.5" />
             一键拉全体 PL 入战
           </button>
+        )}
+
+        {role === 'DM' && combat.combatants.length > 0 && (combat.activeTurnIndex < 0 || combat.round <= 1) && (
+          <>
+            <button
+              ref={surpriseBtnRef}
+              type="button"
+              onClick={() => setSurpriseMenuOpen((v) => !v)}
+              title="突袭受惊配置：勾选首轮受惊的怪物或玩家（受惊单位首轮无法行动且无法反应，警觉专长自动免疫）"
+              className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
+                combat.combatants.some((c) => c.surprised || c.conditions.includes('受惊'))
+                  ? 'border-amber-400 bg-amber-500/25 text-amber-200'
+                  : 'border-obsidian-700 bg-obsidian-900 text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+              }`}
+            >
+              ⚡ 受惊 ▾
+            </button>
+            <FloatingPortalMenu
+              open={surpriseMenuOpen}
+              anchorEl={surpriseBtnRef.current}
+              onClose={() => setSurpriseMenuOpen(false)}
+              width={230}
+              align="left"
+              className="p-2 space-y-1.5"
+            >
+              <div className="flex items-center justify-between border-b border-obsidian-800 pb-1 text-[11px] font-bold text-amber-300">
+                <span>⚡ 首轮突袭受惊名单</span>
+                <button
+                  type="button"
+                  onClick={() => combat.combatants.forEach((c) => handleSetSurprised(c, false))}
+                  className="text-[10px] font-normal text-slate-400 hover:text-rose-300"
+                >
+                  全部清除
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    combat.combatants
+                      .filter((c) => c.type === 'monster')
+                      .forEach((c) => handleSetSurprised(c, true))
+                  }
+                  className="rounded bg-crimson-900/50 px-2 py-1 text-[10px] font-bold text-rose-200 hover:bg-crimson-800/60"
+                >
+                  全敌受惊
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    combat.combatants
+                      .filter((c) => c.type === 'pc')
+                      .forEach((c) => handleSetSurprised(c, true))
+                  }
+                  className="rounded bg-amber-900/50 px-2 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-800/60"
+                >
+                  全 PL 受惊
+                </button>
+              </div>
+              <div className="max-h-48 space-y-1 overflow-y-auto pt-0.5">
+                {combat.combatants.map((c) => {
+                  const isSurp = Boolean(c.surprised || c.conditions.includes('受惊'));
+                  return (
+                    <label
+                      key={c.id}
+                      className="flex cursor-pointer items-center justify-between rounded-lg px-2 py-1 hover:bg-obsidian-800"
+                    >
+                      <span className="flex items-center gap-1.5 truncate text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={isSurp}
+                          onChange={(e) => handleSetSurprised(c, e.target.checked)}
+                          className="accent-amber-400"
+                        />
+                        <span className="truncate">{c.name}</span>
+                      </span>
+                      <span className="text-[9px] text-slate-400">
+                        {c.type === 'pc' ? 'PL' : '敌'}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </FloatingPortalMenu>
+          </>
         )}
 
         {role === 'DM' && (
@@ -308,10 +405,46 @@ export const InitiativeTracker: React.FC = () => {
                       </span>
                       {c.type === 'monster' &&
                         (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0)) && (
-                          <span className="rounded bg-obsidian-950 px-1 py-0.5 text-[9px] font-bold text-rose-400">
-                            阵亡
+                          <span
+                            className={`rounded bg-obsidian-950 px-1 py-0.5 text-[9px] font-bold ${
+                              c.knockedOut ? 'text-amber-300' : 'text-rose-400'
+                            }`}
+                          >
+                            {c.knockedOut ? '💫 击昏' : '阵亡'}
                           </span>
                         )}
+                      {(c.surprised || c.conditions.includes('受惊')) && (
+                        <span
+                          title="受惊：首轮无法移动/行动且首轮结束前无法使用反应"
+                          className="rounded border border-amber-400/50 bg-amber-950/75 px-1 py-0.5 text-[9px] font-bold text-amber-200"
+                        >
+                          ⚡受惊
+                        </span>
+                      )}
+                      {c.slowedActive && (
+                        <span
+                          title="缓慢术：AC-2、敏豁-2、移速减半、动作与附赠二选一且禁用反应"
+                          className="rounded border border-sky-400/50 bg-sky-950/75 px-1 py-0.5 text-[9px] font-bold text-sky-200"
+                        >
+                          🐢缓慢
+                        </span>
+                      )}
+                      {c.banished && (
+                        <span
+                          title="放逐术：位于异位面且失能"
+                          className="rounded border border-purple-400/50 bg-purple-950/75 px-1 py-0.5 text-[9px] font-bold text-purple-200"
+                        >
+                          🌀放逐
+                        </span>
+                      )}
+                      {c.swallowedBy && (
+                        <span
+                          title={`被【${c.swallowedBy.name}】吞咽中`}
+                          className="rounded border border-rose-400/50 bg-crimson-950/80 px-1 py-0.5 text-[9px] font-bold text-rose-200"
+                        >
+                          🐊被吞咽
+                        </span>
+                      )}
                       {role === 'DM' && c.isHidden && (
                         <span
                           title="当前对玩家隐藏（先攻表与地图均不可见），点击右侧眼睛按钮可一键显形"
@@ -322,10 +455,16 @@ export const InitiativeTracker: React.FC = () => {
                       )}
                       {c.cover && c.cover !== 'none' && (
                         <span
-                          title={c.cover === 'three_quarters' ? '四分之三掩体 (+5 AC/敏豁)' : '半掩体 (+2 AC/敏豁)'}
+                          title={
+                            c.cover === 'total'
+                              ? '全身掩体（无法被攻击或法术直接指定为目标）'
+                              : c.cover === 'three_quarters'
+                                ? '四分之三掩体 (+5 AC/敏豁)'
+                                : '半掩体 (+2 AC/敏豁)'
+                          }
                           className="rounded bg-sky-950/70 px-1 py-0.5 text-[9px] font-bold text-sky-300"
                         >
-                          {c.cover === 'three_quarters' ? '🏰+5' : '🧱+2'}
+                          {c.cover === 'total' ? '🛡️全掩' : c.cover === 'three_quarters' ? '🏰+5' : '🧱+2'}
                         </span>
                       )}
                       {(c.exhaustion || 0) > 0 && (
@@ -397,95 +536,122 @@ export const InitiativeTracker: React.FC = () => {
                       <Tag className="h-3 w-3" />
                     </button>
                   )}
-                  {role === 'DM' && (
+                            {role === 'DM' && (
                     <div className="relative" data-init-action-menu>
                       <button
                         type="button"
-                        onClick={() => setActionMenuId(actionMenuId === c.id ? null : c.id)}
-                        title="更多 DM 场控操作（隐身/Buff/裁决/怪物卡/移除）"
+                        onClick={(e) =>
+                          setActionMenuState((prev) =>
+                            prev?.combatantId === c.id
+                              ? null
+                              : { combatantId: c.id, anchorEl: e.currentTarget }
+                          )
+                        }
+                        title="更多 DM 场控操作（隐身/受惊/Buff/裁决/怪物卡/移除）"
                         className={`rounded p-1 transition ${
-                          actionMenuId === c.id
+                          actionMenuState?.combatantId === c.id
                             ? 'bg-gold-500/25 text-gold-200'
                             : 'text-slate-400 hover:bg-obsidian-700 hover:text-gold-300'
                         }`}
                       >
                         <MoreHorizontal className="h-3.5 w-3.5" />
                       </button>
-                      {actionMenuId === c.id && (
-                        <div className="absolute right-0 top-7 z-30 w-40 rounded-xl border border-gold-500/40 bg-obsidian-950 p-1 text-[11px] shadow-2xl">
-                          {(c.type === 'monster' || c.type === 'npc') && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  socket.emit('combat:update-combatant', {
-                                    combatantId: c.id,
-                                    patch: { isHidden: !c.isHidden },
-                                  });
-                                  setActionMenuId(null);
-                                }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
-                              >
-                                {c.isHidden ? (
-                                  <Eye className="h-3.5 w-3.5 text-sky-300" />
-                                ) : (
-                                  <EyeOff className="h-3.5 w-3.5 text-purple-300" />
-                                )}
-                                {c.isHidden ? '对玩家显形' : '对玩家隐藏'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id);
-                                  setActionMenuId(null);
-                                }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-200 hover:bg-obsidian-800"
-                              >
-                                <BookOpen className="h-3.5 w-3.5 text-rose-300" />
-                                怪物数据卡
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDmBuffTarget({
-                                combatantId: c.id,
-                                targetClientId: c.ownerClientId,
-                                name: c.name,
-                              });
-                              setActionMenuId(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
-                          >
-                            <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
-                            施加预设 / DIY Buff
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDmOverrideTargetId(c.id);
-                              setActionMenuId(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-gold-200 hover:bg-obsidian-800"
-                          >
-                            <Sliders className="h-3.5 w-3.5 text-gold-300" />
-                            DM 自由裁决 / 改数
-                          </button>
-                          <div className="my-1 border-t border-obsidian-800" />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              socket.emit('combat:remove-combatant', { combatantId: c.id });
-                              setActionMenuId(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            移出先攻表
-                          </button>
-                        </div>
-                      )}
+                      <FloatingPortalMenu
+                        open={actionMenuState?.combatantId === c.id}
+                        anchorEl={actionMenuState?.combatantId === c.id ? actionMenuState.anchorEl : null}
+                        onClose={() => setActionMenuState(null)}
+                        width={172}
+                      >
+                        {(c.type === 'monster' || c.type === 'npc') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                socket.emit('combat:update-combatant', {
+                                  combatantId: c.id,
+                                  patch: { isHidden: !c.isHidden },
+                                });
+                                setActionMenuState(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
+                            >
+                              {c.isHidden ? (
+                                <Eye className="h-3.5 w-3.5 text-sky-300" />
+                              ) : (
+                                <EyeOff className="h-3.5 w-3.5 text-purple-300" />
+                              )}
+                              {c.isHidden ? '对玩家显形' : '对玩家隐藏'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id);
+                                setActionMenuState(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-200 hover:bg-obsidian-800"
+                            >
+                              <BookOpen className="h-3.5 w-3.5 text-rose-300" />
+                              怪物数据卡
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const hasSurp = c.conditions.includes('受惊' as ConditionTag);
+                            const nextConds = hasSurp
+                              ? c.conditions.filter((t) => t !== ('受惊' as ConditionTag))
+                              : ([...c.conditions, '受惊' as ConditionTag] as ConditionTag[]);
+                            socket.emit('combat:update-combatant', {
+                              combatantId: c.id,
+                              patch: { conditions: nextConds, surprised: !hasSurp },
+                            });
+                            setActionMenuState(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-amber-200 hover:bg-obsidian-800"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                          {c.conditions.includes('受惊' as ConditionTag) ? '解除【受惊】' : '标记首轮【受惊】'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDmBuffTarget({
+                              combatantId: c.id,
+                              targetClientId: c.ownerClientId,
+                              name: c.name,
+                            });
+                            setActionMenuState(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                          施加预设 / DIY Buff
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDmOverrideTargetId(c.id);
+                            setActionMenuState(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-gold-200 hover:bg-obsidian-800"
+                        >
+                          <Sliders className="h-3.5 w-3.5 text-gold-300" />
+                          DM 自由裁决 / 改数
+                        </button>
+                        <div className="my-1 border-t border-obsidian-800" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            socket.emit('combat:remove-combatant', { combatantId: c.id });
+                            setActionMenuState(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          移出先攻表
+                        </button>
+                      </FloatingPortalMenu>
                     </div>
                   )}
                 </div>
@@ -537,7 +703,7 @@ export const InitiativeTracker: React.FC = () => {
                         </span>
                       )}
                       {/* V23 Security: Strictly ONLY DM can adjust HP directly on InitiativeTracker! */}
-                      {role === 'DM' && (
+                                    {role === 'DM' && (
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -606,6 +772,7 @@ export const InitiativeTracker: React.FC = () => {
                       b.checkBonusExpr ? `检${b.checkBonusExpr}` : '',
                       b.acBonus ? `AC${b.acBonus > 0 ? `+${b.acBonus}` : b.acBonus}` : '',
                       b.resistances?.length ? `抗性:${b.resistances.join('/')}` : '',
+                      b.vulnerabilities?.length ? `易伤:${b.vulnerabilities.join('/')}` : '',
                       b.note || '',
                     ]
                       .filter(Boolean)

@@ -2,7 +2,7 @@ import type { AbilityKey, DeathSavesState, WildShapeFormState } from './characte
 import type { MonsterStatBlock, TurnEconomy } from './monster.js';
 
 export type HealthTier = 'healthy' | 'injured' | 'bloodied' | 'critical' | 'dead';
-export type CoverLevel = 'none' | 'half' | 'three_quarters';
+export type CoverLevel = 'none' | 'half' | 'three_quarters' | 'total';
 
 export type ConditionTag =
   | '专注'
@@ -14,7 +14,10 @@ export type ConditionTag =
   | '魅惑'
   | '恐慌'
   | '失明'
+  | '耳聋'
   | '麻痹'
+  | '石化'
+  | '失能'
   | '昏迷'
   | '力竭'
   | '回避'
@@ -23,7 +26,9 @@ export type ConditionTag =
   | '妖火'
   | '祝福'
   | '灾祸'
-  | '曳光';
+  | '曳光'
+  | '受惊'
+  | '沉默';
 
 export interface CustomBuff {
   id: string;
@@ -39,6 +44,8 @@ export interface CustomBuff {
   acBonus?: number;
   /** Granted damage resistances (e.g. ['火焰', '钝击']) */
   resistances?: string[];
+  /** V26.1: DM DIY damage vulnerabilities (e.g. ['雷鸣', '闪电']; automatically resolved per PHB p.197 against innate resistances/immunities) */
+  vulnerabilities?: string[];
   /** Optional attack roll advantage/disadvantage override */
   attackAdvantage?: 'advantage' | 'disadvantage';
   /** Optional saving throw advantage/disadvantage override */
@@ -71,6 +78,8 @@ export interface Combatant {
   multiattackRemaining?: number;
   /** PHB p.202: true if combatant cast a Bonus Action spell this turn (limits Action spells to Cantrips) */
   bonusLeveledSpellCast?: boolean;
+  /** PHB p.202: true if combatant cast a 1st+ level Action spell this turn (forbids Bonus Action spells) */
+  actionLeveledSpellCast?: boolean;
   /** True if combatant took the Disengage action this turn (immune to Opportunity Attacks) */
   disengaged?: boolean;
   /** True for Lv.7+ Rogue/Monk (Evasion: DEX save half-damage -> 0 on pass, half on fail) */
@@ -113,6 +122,49 @@ export interface Combatant {
   hiddenStealth?: number;
   /** True when combatant took the Ready action this round (unlocks off-turn Reaction trigger) */
   readiedAction?: boolean;
+  /** V25: Custom trigger text for Ready action (PHB p.193) */
+  readiedTrigger?: string;
+  /** V25: Leveled spell readied (slot already spent & holding concentration) */
+  readiedSpellId?: string;
+  readiedSpellLevel?: number;
+  /** V25: Surprise flag (PHB p.189: cannot move/act/react until end of first turn) */
+  surprised?: boolean;
+  /** V25: Knocked out non-lethally (0 HP unconscious & stable instead of dead) */
+  knockedOut?: boolean;
+  /** V25: Banished to another plane (temporarily skipped & untargetable until concentration ends) */
+  banished?: boolean;
+  /** V25: Active Help action aiding an ally's next ability/skill check with Advantage */
+  helpedCheckBy?: { combatantId: string; byName: string };
+  /** V25: Fear source (cannot willingly move closer to visible source) */
+  frightenedBy?: { combatantId: string; name: string };
+  /** V25: Charm source (cannot target charmer with attacks/harmful spells) */
+  charmedBy?: { combatantId: string; name: string };
+  /** V25: Absorb Elements elemental resistance lasting until start of caster's next turn */
+  absorbElementsResistance?: string;
+  /** V25: Active Spiritual Weapon state (subsequent turns attack with Bonus Action without spending another slot!) */
+  spiritualWeaponActive?: {
+    castLevel: number;
+    damageExpr: string;
+    remainingRounds: number;
+  };
+  /** V25: Slow spell active (-2 AC, -2 DEX save, half speed, no reactions, action OR bonus action only) */
+  slowedActive?: boolean;
+  /** V25: Paladin Aura of Protection / Courage broadcast metadata for allies within 10ft/30ft */
+  paladinAura?: {
+    saveBonus: number;
+    radiusFt: number;
+    courageImmuneFear?: boolean;
+  };
+  /** V25: Barbarian Lv.11 Relentless Rage progressive DC (starts at 10, +5 each save until rest) */
+  relentlessRageDc?: number;
+  /** V25: Base maxHp before Exhaustion Lv.4 halving so clearing exhaustion restores original maxHp */
+  baseMaxHpBeforeExhaustion?: number;
+  /** V25: True if PC has Protection fighting style + shield or Sentinel feat (for server reaction triggers) */
+  hasProtectionStyle?: boolean;
+  hasSentinelFeat?: boolean;
+  hasPamFeat?: boolean;
+  hasHeavyArmorMaster?: boolean;
+  isBarbarian11Plus?: boolean;
   /** True when Barbarian/Berserker used Reckless Attack (attacks against them have Advantage until next turn) */
   recklessUntilNextTurn?: boolean;
   /** Server-authoritative PC death save progress (visible to DM in InitiativeTracker) */
@@ -120,7 +172,11 @@ export interface Combatant {
   /** Active Druid Wild Shape form synced to server for overflow damage, AC, speed & token sizing */
   wildShapeForm?: WildShapeFormState | null;
   /** Active concentration-linked debuffs/buffs cast by this combatant (auto-cleared when concentration breaks!) */
-  concentrationLinks?: Array<{ targetCombatantId: string; condition: ConditionTag | '加速' }>;
+  concentrationLinks?: Array<{
+    targetCombatantId: string;
+    condition: ConditionTag | '加速' | '信仰护盾' | '缓慢' | '放逐' | '变形' | '场地';
+    hazardZoneId?: string;
+  }>;
   /** DM-granted or spell-granted custom buffs/debuffs with automated modifiers & round countdown */
   customBuffs?: CustomBuff[];
   /** V24: Distinguishes regular Invisibility (breaks on attack/spellcast) vs Greater Invisibility */
@@ -146,6 +202,16 @@ export interface Combatant {
     saveDc: number;
     sourceName: string;
   }>;
+  /** V26 Tier-3: Swallowed by a huge creature (Blinded, Restrained, Total Cover from outside, start-of-turn acid) */
+  swallowedBy?: {
+    combatantId: string;
+    name: string;
+    acidDamageExpr: string;
+    acidDamageType: string;
+    escapeDamageThreshold: number;
+    conSaveDc: number;
+    damageDealtThisTurn: number;
+  };
 }
 
 export type ReactionSpellKind =
@@ -156,11 +222,21 @@ export type ReactionSpellKind =
   | 'uncanny_dodge'
   | 'deflect_missiles'
   | 'bm_parry'
-  | 'bm_riposte';
+  | 'bm_riposte'
+  | 'protection'
+  | 'sentinel_strike'
+  | 'feather_fall';
 
 export interface ReactionSpellWindow {
   id: string;
-  triggerKind: 'attack_hit' | 'attack_miss' | 'elemental_damage' | 'damage_taken' | 'enemy_spell' | 'magic_missile';
+  triggerKind:
+    | 'attack_hit'
+    | 'attack_miss'
+    | 'elemental_damage'
+    | 'damage_taken'
+    | 'enemy_spell'
+    | 'magic_missile'
+    | 'ally_attacked';
   /** Who should see this reaction window: 'PL' (default) or 'DM' (for spellcasting monsters with Shield) */
   targetRole?: 'PL' | 'DM';
   targetClientId?: string;
@@ -189,8 +265,18 @@ export interface OpportunityAttackWindow {
   createdAt: number;
 }
 
+export interface LairActionConfig {
+  enabled: boolean;
+  name: string;
+  description?: string;
+  /** Triggered every round at Initiative 20 (losing ties) */
+  lastTriggeredRound?: number;
+}
+
 export interface CombatState {
   round: number;
   activeTurnIndex: number;
   combatants: Combatant[];
+  /** V26 Tier-3: Boss Lair Action triggered at Initiative 20 each round */
+  lairAction?: LairActionConfig;
 }

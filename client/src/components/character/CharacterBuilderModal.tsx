@@ -14,9 +14,12 @@ import {
   computeEquipmentDerivedStats5e,
   createEmptySkills,
   createEmptySpellSlots,
+  DRAGONBORN_ANCESTRIES,
   FIGHTING_STYLES,
   formatSigned,
   getSpellLearningQuota,
+  LUCKY_FEAT_ACTION,
+  LUCKY_FEAT_RESOURCE,
   POINT_BUY_BUDGET,
   POINT_BUY_COSTS,
   roll4d6DropLowestSet,
@@ -24,8 +27,10 @@ import {
   SRD_ALIGNMENTS,
   SRD_BACKGROUNDS,
   SRD_CLASSES,
+  SRD_FEATS,
   SRD_RACES,
   SRD_SPELLS,
+  SRD_SUBRACES,
   STANDARD_ARRAY,
   type AbilityKey,
   type CharacterSheet,
@@ -46,9 +51,16 @@ const ABILITY_KEYS: AbilityKey[] = ['str', 'dex', 'con', 'int', 'wis', 'cha'];
 export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComplete }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
-  // Step 1: Identity, Race, Class, Background, Alignment
+  // Step 1: Identity, Race, Subrace, Dragonborn Ancestry, Class, Background, Alignment
   const [name, setName] = useState('艾尔文·晨星');
   const [raceId, setRaceId] = useState(SRD_RACES[0].id);
+  const [subraceId, setSubraceId] = useState('human-standard');
+  const [dragonAncestryId, setDragonAncestryId] = useState(DRAGONBORN_ANCESTRIES[0].id);
+  const [freeAbilityPick1, setFreeAbilityPick1] = useState<AbilityKey>('str');
+  const [freeAbilityPick2, setFreeAbilityPick2] = useState<AbilityKey>('con');
+  const [variantHumanFeatId, setVariantHumanFeatId] = useState(SRD_FEATS[0].id);
+  const [variantHumanSkill, setVariantHumanSkill] = useState<SkillKey>('perception');
+  const [highElfCantripId, setHighElfCantripId] = useState('sp-fire-bolt');
   const [classId, setClassId] = useState(SRD_CLASSES[4].id); // Fighter default
   const [backgroundId, setBackgroundId] = useState(SRD_BACKGROUNDS[0].id);
   const [alignment, setAlignment] = useState(SRD_ALIGNMENTS[1]);
@@ -90,13 +102,19 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
   const [draggedAbility, setDraggedAbility] = useState<AbilityKey | null>(null);
   const [selectedSwapAbility, setSelectedSwapAbility] = useState<AbilityKey | null>(null);
 
-  // Step 3: BG3-style Class Skill Picks & Starting Spells
+  // Step 3: BG3-style Class Skill Picks, Half-Elf Skill Versatility (+2 any) & Starting Spells
   const [classSkillPicks, setClassSkillPicks] = useState<SkillKey[]>(['perception', 'survival']);
+  const [halfElfSkillPicks, setHalfElfSkillPicks] = useState<SkillKey[]>([]);
   const [selectedSpellIds, setSelectedSpellIds] = useState<string[]>([]);
 
   if (!open) return null;
 
   const selectedRace = SRD_RACES.find((r) => r.id === raceId) || SRD_RACES[0];
+  const subraceOptions = SRD_SUBRACES[selectedRace.id] || [];
+  const selectedSubrace =
+    subraceOptions.find((sr) => sr.id === subraceId) || subraceOptions[0] || null;
+  const selectedDragonAncestry =
+    DRAGONBORN_ANCESTRIES.find((d) => d.id === dragonAncestryId) || DRAGONBORN_ANCESTRIES[0];
   const selectedClass = SRD_CLASSES.find((c) => c.id === classId) || SRD_CLASSES[0];
   const selectedBackground =
     SRD_BACKGROUNDS.find((b) => b.id === backgroundId) || SRD_BACKGROUNDS[0];
@@ -148,6 +166,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     if (bg) {
       // Drop any class pick that now overlaps with background skill
       setClassSkillPicks((prev) => prev.filter((k) => !bg.skills.includes(k)));
+      setHalfElfSkillPicks((prev) => prev.filter((k) => !bg.skills.includes(k)));
     }
   };
 
@@ -157,20 +176,50 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     return rolledPool[rolledAssign[key]]?.total ?? 10;
   };
 
+  const activeAbilityBonuses: Partial<Record<AbilityKey, number>> = (() => {
+    if (selectedSubrace) {
+      if (selectedSubrace.chooseTwoAbilities) {
+        const res: Partial<Record<AbilityKey, number>> = {};
+        res[freeAbilityPick1] = (res[freeAbilityPick1] || 0) + 1;
+        if (freeAbilityPick2 !== freeAbilityPick1) {
+          res[freeAbilityPick2] = (res[freeAbilityPick2] || 0) + 1;
+        }
+        return res;
+      }
+      return selectedSubrace.abilityBonuses;
+    }
+    if (selectedRace.id === 'half-elf') {
+      const res: Partial<Record<AbilityKey, number>> = { cha: 2 };
+      const p1 = freeAbilityPick1 === 'cha' ? 'dex' : freeAbilityPick1;
+      const p2 = freeAbilityPick2 === 'cha' || freeAbilityPick2 === p1 ? (p1 === 'con' ? 'dex' : 'con') : freeAbilityPick2;
+      res[p1] = (res[p1] || 0) + 1;
+      res[p2] = (res[p2] || 0) + 1;
+      return res;
+    }
+    return selectedRace.abilityBonuses;
+  })();
+
   const finalAbilities: Record<AbilityKey, number> = {
-    str: getBaseScore('str') + (selectedRace.abilityBonuses.str || 0),
-    dex: getBaseScore('dex') + (selectedRace.abilityBonuses.dex || 0),
-    con: getBaseScore('con') + (selectedRace.abilityBonuses.con || 0),
-    int: getBaseScore('int') + (selectedRace.abilityBonuses.int || 0),
-    wis: getBaseScore('wis') + (selectedRace.abilityBonuses.wis || 0),
-    cha: getBaseScore('cha') + (selectedRace.abilityBonuses.cha || 0),
+    str: getBaseScore('str') + (activeAbilityBonuses.str || 0),
+    dex: getBaseScore('dex') + (activeAbilityBonuses.dex || 0),
+    con: getBaseScore('con') + (activeAbilityBonuses.con || 0),
+    int: getBaseScore('int') + (activeAbilityBonuses.int || 0),
+    wis: getBaseScore('wis') + (activeAbilityBonuses.wis || 0),
+    cha: getBaseScore('cha') + (activeAbilityBonuses.cha || 0),
   };
 
   const conMod = calcAbilityMod(finalAbilities.con);
   const dexMod = calcAbilityMod(finalAbilities.dex);
   const wisMod = calcAbilityMod(finalAbilities.wis);
   const draconicLv1Hp = selectedClass.id === 'sorcerer' && subclassName === '龙族血脉' ? 1 : 0;
-  const level1Hp = Math.max(1, selectedClass.hitDie + conMod + draconicLv1Hp);
+  const subraceLv1Hp = selectedSubrace?.hpPerLevelAdd || 0;
+  const vHumanFeat = selectedSubrace?.bonusLv1Feat
+    ? SRD_FEATS.find((f) => f.id === variantHumanFeatId)
+    : undefined;
+  const vHumanToughHp = vHumanFeat?.hpPerLevelAdd || 0;
+  const level1Hp = Math.max(1, selectedClass.hitDie + conMod + draconicLv1Hp + subraceLv1Hp + vHumanToughHp);
+  const effectiveRaceSpeed =
+    (selectedSubrace?.speedOverride ?? selectedRace.speed) + (vHumanFeat?.speedBonusAdd || 0);
   const computedStartingAc =
     selectedClass.id === 'monk'
       ? Math.max(selectedClass.startingAc, 10 + dexMod + wisMod)
@@ -204,11 +253,21 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
   const toggleClassSkill = (sk: SkillKey) => {
     if (selectedBackground.skills.includes(sk)) return;
     if (!skillRule.allowedSkills.includes(sk)) return;
+    setHalfElfSkillPicks((prev) => prev.filter((k) => k !== sk));
     setClassSkillPicks((prev) => {
       if (prev.includes(sk)) return prev.filter((k) => k !== sk);
       if (prev.length >= skillRule.chooseCount) {
         return [...prev.slice(1), sk];
       }
+      return [...prev, sk];
+    });
+  };
+
+  const toggleHalfElfSkill = (sk: SkillKey) => {
+    if (selectedBackground.skills.includes(sk) || classSkillPicks.includes(sk)) return;
+    setHalfElfSkillPicks((prev) => {
+      if (prev.includes(sk)) return prev.filter((k) => k !== sk);
+      if (prev.length >= 2) return [...prev.slice(1), sk];
       return [...prev, sk];
     });
   };
@@ -243,6 +302,24 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     if (selectedRace.id === 'half-orc') {
       skills.intimidation = Math.max(1, skills.intimidation) as 0 | 1 | 2;
     }
+    if (selectedRace.id === 'half-elf') {
+      // 5e PHB p.39 Skill Versatility: 2 extra skills of player's choice (auto-fill if user skipped Step 3)
+      const effectiveHalfElf =
+        halfElfSkillPicks.length >= 2
+          ? halfElfSkillPicks
+          : [
+              ...halfElfSkillPicks,
+              ...SKILL_LIST.map((s) => s.key).filter(
+                (k) => skills[k] === 0 && !halfElfSkillPicks.includes(k)
+              ),
+            ].slice(0, 2);
+      for (const sk of effectiveHalfElf) {
+        skills[sk] = Math.max(1, skills[sk]) as 0 | 1 | 2;
+      }
+    }
+    if (selectedSubrace?.bonusSkillCount && variantHumanSkill) {
+      skills[variantHumanSkill] = Math.max(1, skills[variantHumanSkill]) as 0 | 1 | 2;
+    }
     if (selectedClass.id === 'rogue') {
       for (const sk of rogueExpertise) {
         if (skills[sk] >= 1) skills[sk] = 2;
@@ -262,9 +339,16 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
         ? FIGHTING_STYLES.find((f) => f.id === fightingStyleId)
         : undefined;
 
-    const chosenSpells = SRD_SPELLS.filter((s) => selectedSpellIds.includes(s.id)).map(
-      ({ classes: _classes, ...spell }) => spell
-    );
+    const bonusRacialSpellIds = new Set<string>(selectedSubrace?.bonusSpellIds || []);
+    if (selectedSubrace?.bonusWizardCantrip && highElfCantripId) {
+      bonusRacialSpellIds.add(highElfCantripId);
+    }
+    if (selectedRace.id === 'tiefling') {
+      bonusRacialSpellIds.add('sp-thaumaturgy');
+    }
+    const chosenSpells = SRD_SPELLS.filter(
+      (s) => selectedSpellIds.includes(s.id) || bonusRacialSpellIds.has(s.id)
+    ).map(({ classes: _classes, ...spell }) => spell);
 
     const kit = buildClassFeatureKit(
       selectedClass.name,
@@ -276,11 +360,22 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
 
     // Auto-populate and pre-equip authentic 5e PHB starting Armor, Shield, Weapons + Backpack supplies!
     const starterInventory = buildStarterInventoryForClass(selectedClass.name);
+    const profText = `护甲与武器：${selectedClass.armorAndWeaponProficiencies}${
+      selectedSubrace?.armorProficiencies ? `、${selectedSubrace.armorProficiencies}` : ''
+    }\n语言：${selectedRace.languages}`;
+    const featNoteLine = vHumanFeat ? `\n• 专长：${vHumanFeat.name} — ${vHumanFeat.summary}` : '';
+    const dragonNoteLine =
+      selectedRace.id === 'dragonborn'
+        ? `\n龙族血统：${selectedDragonAncestry.label}`
+        : '';
     const draftForDerived = {
       className: selectedClass.name,
+      subclass: subclassName || undefined,
       race: selectedRace.name,
+      subrace: selectedSubrace?.name,
       abilities: finalAbilities,
-      proficienciesText: `护甲与武器：${selectedClass.armorAndWeaponProficiencies}\n语言：${selectedRace.languages}`,
+      featuresAndNotes: `${stylePreset ? `战斗风格：${stylePreset.name}（${stylePreset.summary}）` : ''}${featNoteLine}${dragonNoteLine}`,
+      proficienciesText: profText,
       inventory: starterInventory,
     } as CharacterSheet;
     const eqDerived = computeEquipmentDerivedStats5e(draftForDerived);
@@ -304,6 +399,8 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       id: `char-${Date.now()}`,
       name: name.trim() || '无名冒险者',
       race: selectedRace.name,
+      subrace: selectedSubrace?.name,
+      dragonAncestry: selectedRace.id === 'dragonborn' ? selectedDragonAncestry.damageType : undefined,
       className: selectedClass.name,
       subclass: subclassName || undefined,
       level: 1,
@@ -313,7 +410,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       hitDice: { current: 1, max: 1 },
       hp: { current: level1Hp, max: level1Hp, temp: 0 },
       ac: finalStartingAc,
-      speed: selectedRace.speed + eqDerived.speedBonus,
+      speed: effectiveRaceSpeed + eqDerived.speedBonus,
       initBonusOverride: null,
       proficiencyBonusOverride: null,
       spellcastingAbility: selectedClass.spellcastingAbility,
@@ -325,10 +422,15 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       resources: [
         ...kit.resources.map((r, i) => ({ ...r, id: `res-${Date.now()}-${i}` })),
         ...racialKit.resources.map((r, i) => ({ ...r, id: `rres-${Date.now()}-${i}` })),
+        ...(vHumanFeat?.id === 'lucky' ? [{ ...LUCKY_FEAT_RESOURCE, id: `res-lucky-${Date.now()}` }] : []),
       ],
       attacks: [...equippedAtks, ...extraDefaults],
       knownSpells: chosenSpells,
-      featureActions: [...kit.featureActions, ...racialKit.featureActions],
+      featureActions: [
+        ...kit.featureActions,
+        ...racialKit.featureActions,
+        ...(vHumanFeat?.id === 'lucky' ? [LUCKY_FEAT_ACTION] : []),
+      ],
       currency: { cp: 0, sp: 0, ep: 0, gp: 15, pp: 0 },
       deathSaves: { successes: 0, failures: 0, stable: false },
       inspiration: false,
@@ -338,10 +440,10 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       exhaustion: 0,
       relentlessEnduranceUsed: false,
       inventory: starterInventory,
-      proficienciesText: `护甲与武器：${selectedClass.armorAndWeaponProficiencies}\n语言：${selectedRace.languages}`,
+      proficienciesText: profText,
       equipment: '探索者套组、口粮 x5、水袋、火把 x5（护甲与武器已自动穿戴至上方装备栏）',
       createdLocked: true,
-      featuresAndNotes: `【种族特质 · ${selectedRace.name}】\n${selectedRace.traits}\n\n【背景特性 · ${selectedBackground.name}】\n${selectedBackground.summary}\n\n【职业特性 · ${selectedClass.name}${subclassName ? ` (${subclassName})` : ''}】\n生命骰：d${selectedClass.hitDie}，初始熟练加值 +2${stylePreset ? `\n战斗风格：${stylePreset.name} — ${stylePreset.summary}` : ''}`,
+      featuresAndNotes: `【种族特质 · ${selectedRace.name}${selectedSubrace ? `（${selectedSubrace.name}）` : ''}】\n${selectedRace.traits}${selectedSubrace ? `\n亚种特性：${selectedSubrace.summary}` : ''}${dragonNoteLine}${featNoteLine}\n\n【背景特性 · ${selectedBackground.name}】\n${selectedBackground.summary}\n\n【职业特性 · ${selectedClass.name}${subclassName ? ` (${subclassName})` : ''}】\n生命骰：d${selectedClass.hitDie}，初始熟练加值 +2${stylePreset ? `\n战斗风格：${stylePreset.name} — ${stylePreset.summary}` : ''}`,
       updatedAt: Date.now(),
     };
 
@@ -437,7 +539,12 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                   <label className="block font-bold text-gold-300">选择种族</label>
                   <select
                     value={raceId}
-                    onChange={(e) => setRaceId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setRaceId(nextId);
+                      const subs = SRD_SUBRACES[nextId];
+                      setSubraceId(subs?.[0]?.id || '');
+                    }}
                     className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-3 py-2 text-sm text-slate-100"
                   >
                     {SRD_RACES.map((r) => (
@@ -446,14 +553,110 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                       </option>
                     ))}
                   </select>
+                  {subraceOptions.length > 0 && (
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-bold text-sky-300">选择亚种</label>
+                      <select
+                        value={selectedSubrace?.id || ''}
+                        onChange={(e) => setSubraceId(e.target.value)}
+                        className="w-full rounded-lg border border-sky-500/40 bg-obsidian-900 px-2.5 py-1.5 text-xs text-sky-100"
+                      >
+                        {subraceOptions.map((sr) => (
+                          <option key={sr.id} value={sr.id}>
+                            {sr.name}
+                          </option>
+                        ))}
+                      </select>
+                      {selectedSubrace && (
+                        <div className="text-[11px] text-sky-200/85">{selectedSubrace.summary}</div>
+                      )}
+                    </div>
+                  )}
+                  {(selectedSubrace?.chooseTwoAbilities || selectedRace.id === 'half-elf') && (
+                    <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-950/20 p-2">
+                      <div>
+                        <div className="text-[10px] text-emerald-300">自由属性 +1 (一)</div>
+                        <select
+                          value={freeAbilityPick1}
+                          onChange={(e) => setFreeAbilityPick1(e.target.value as AbilityKey)}
+                          className="mt-0.5 w-full rounded bg-obsidian-900 px-1.5 py-1 text-[11px] text-slate-100"
+                        >
+                          {ABILITY_LIST.filter((a) => selectedRace.id !== 'half-elf' || a.key !== 'cha').map((a) => (
+                            <option key={a.key} value={a.key}>{a.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-emerald-300">自由属性 +1 (二)</div>
+                        <select
+                          value={freeAbilityPick2}
+                          onChange={(e) => setFreeAbilityPick2(e.target.value as AbilityKey)}
+                          className="mt-0.5 w-full rounded bg-obsidian-900 px-1.5 py-1 text-[11px] text-slate-100"
+                        >
+                          {ABILITY_LIST.filter(
+                            (a) => a.key !== freeAbilityPick1 && (selectedRace.id !== 'half-elf' || a.key !== 'cha')
+                          ).map((a) => (
+                            <option key={a.key} value={a.key}>{a.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                  {selectedSubrace?.bonusLv1Feat && (
+                    <div className="space-y-1.5 rounded-lg border border-gold-500/40 bg-gold-500/10 p-2">
+                      <div className="text-[11px] font-bold text-gold-300">变体人类 1 级专长 & 额外技能</div>
+                      <select
+                        value={variantHumanFeatId}
+                        onChange={(e) => setVariantHumanFeatId(e.target.value)}
+                        className="w-full rounded bg-obsidian-900 px-2 py-1 text-[11px] text-gold-200"
+                      >
+                        {SRD_FEATS.map((f) => (
+                          <option key={f.id} value={f.id}>{f.name}</option>
+                        ))}
+                      </select>
+                      <select
+                        value={variantHumanSkill}
+                        onChange={(e) => setVariantHumanSkill(e.target.value as SkillKey)}
+                        className="w-full rounded bg-obsidian-900 px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        {SKILL_LIST.map((sk) => (
+                          <option key={sk.key} value={sk.key}>额外技能：{sk.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {selectedSubrace?.bonusWizardCantrip && (
+                    <div className="rounded-lg border border-purple-500/35 bg-purple-950/20 p-2">
+                      <div className="text-[10px] font-bold text-purple-200">高精灵 1 级额外法师戏法</div>
+                      <select
+                        value={highElfCantripId}
+                        onChange={(e) => setHighElfCantripId(e.target.value)}
+                        className="mt-1 w-full rounded bg-obsidian-900 px-2 py-1 text-[11px] text-purple-100"
+                      >
+                        {SRD_SPELLS.filter((s) => s.level === 0 && s.classes.includes('wizard')).map((s) => (
+                          <option key={s.id} value={s.id}>{s.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {selectedRace.id === 'dragonborn' && (
+                    <div className="rounded-lg border border-amber-500/40 bg-amber-950/20 p-2">
+                      <div className="text-[10px] font-bold text-amber-200">龙裔龙族血统（决定吐息与元素抗性）</div>
+                      <select
+                        value={dragonAncestryId}
+                        onChange={(e) => setDragonAncestryId(e.target.value)}
+                        className="mt-1 w-full rounded bg-obsidian-900 px-2 py-1 text-[11px] text-amber-100"
+                      >
+                        {DRAGONBORN_ANCESTRIES.map((d) => (
+                          <option key={d.id} value={d.id}>{d.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <div className="space-y-1 text-slate-300">
                     <div>
-                      <span className="text-slate-500">属性加值：</span>
-                      <span className="font-semibold text-emerald-300">{selectedRace.bonusSummary}</span>
-                    </div>
-                    <div>
                       <span className="text-slate-500">基础移速：</span>
-                      <span className="font-mono text-gold-300">{selectedRace.speed} 尺</span>
+                      <span className="font-mono text-gold-300">{effectiveRaceSpeed} 尺</span>
                     </div>
                     <div className="rounded-lg bg-obsidian-900 p-2 text-[11px] leading-relaxed text-slate-400">
                       {selectedRace.traits}
@@ -833,6 +1036,43 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                 </div>
               </div>
 
+              {/* Half-Elf Skill Versatility (+2 any skills per PHB p.39) */}
+              {selectedRace.id === 'half-elf' && (
+                <div className="rounded-xl border border-sky-500/40 bg-sky-950/25 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-sky-200">
+                      半精灵种族特性 · 多才多艺（额外任选 2 项任意技能熟练）
+                    </span>
+                    <span className="font-mono text-sky-300">{halfElfSkillPicks.length} / 2</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {SKILL_LIST.map((sk) => {
+                      const taken =
+                        selectedBackground.skills.includes(sk.key) || classSkillPicks.includes(sk.key);
+                      const picked = halfElfSkillPicks.includes(sk.key);
+                      return (
+                        <button
+                          key={`he-${sk.key}`}
+                          type="button"
+                          disabled={taken}
+                          onClick={() => toggleHalfElfSkill(sk.key)}
+                          className={`flex items-center justify-between rounded-lg border px-2.5 py-1 text-left text-[11px] transition ${
+                            taken
+                              ? 'border-obsidian-800 bg-obsidian-950/50 text-slate-600 opacity-50 cursor-not-allowed'
+                              : picked
+                                ? 'border-sky-400 bg-sky-500/20 text-sky-100 font-bold'
+                                : 'border-obsidian-700 bg-obsidian-900 text-slate-300 hover:border-sky-400/50'
+                          }`}
+                        >
+                          <span>{sk.label}</span>
+                          {taken ? <span className="text-[9px]">已熟练</span> : picked ? <Check className="h-3 w-3 text-sky-300" /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Level-1 Rogue Expertise (Pick 2 proficient skills -> Expertise) */}
               {selectedClass.id === 'rogue' && (
                 <div className="rounded-xl border border-gold-500/40 bg-gold-500/10 p-3 space-y-2">
@@ -843,7 +1083,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                     <span className="font-mono text-gold-300">{rogueExpertise.length} / 2</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {Array.from(new Set([...selectedBackground.skills, ...classSkillPicks])).map((sk) => {
+                    {Array.from(new Set([...selectedBackground.skills, ...classSkillPicks, ...halfElfSkillPicks])).map((sk) => {
                       const active = rogueExpertise.includes(sk);
                       return (
                         <button

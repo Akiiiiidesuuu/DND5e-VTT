@@ -525,7 +525,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       weaponProperties: ['finesse', 'light', 'thrown'],
       addAbilityToDamage: true,
       damageType: '穿刺',
-      rangeFt: 5,
+      rangeFt: 20,
       longRangeFt: 60,
     },
   },
@@ -663,7 +663,7 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
       weaponProperties: ['light', 'thrown'],
       addAbilityToDamage: true,
       damageType: '挥砍',
-      rangeFt: 5,
+      rangeFt: 20,
       longRangeFt: 60,
     },
   },
@@ -713,7 +713,80 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     slot: 'cloak',
     requiresAttunement: true,
     quantity: 1,
+    weightLb: 1,
     summary: '需同调：拉上兜帽后隐匿检定获得优势，敌人察觉你的检定劣势。',
+  },
+  // ===================== 弹药、施法材料与充能魔杖 (Ammo, Materials & Charged Wands) =====================
+  {
+    name: '箭矢',
+    kind: 'gear',
+    quantity: 20,
+    weightLb: 0.05,
+    summary: '长弓与短弓使用的标准箭矢（每支 0.05 磅，战后可回收一半）。',
+  },
+  {
+    name: '弩矢',
+    kind: 'gear',
+    quantity: 20,
+    weightLb: 0.075,
+    summary: '轻弩/重弩/手弩使用的标准弩矢（每支 0.075 磅）。',
+  },
+  {
+    name: '复活钻石 (300gp)',
+    kind: 'gear',
+    quantity: 1,
+    weightLb: 0.1,
+    summary: '价值 300 金币的纯净钻石，施放 3 环【回生术】时消耗。',
+  },
+  {
+    name: '魔法飞弹魔杖',
+    kind: 'wondrous',
+    slot: 'other',
+    quantity: 1,
+    weightLb: 1,
+    charges: {
+      current: 7,
+      max: 7,
+      rechargeExpr: '1d6+1',
+      spellId: 'sp-magic-missile',
+      spellName: '魔法飞弹',
+      castLevel: 1,
+    },
+    summary: '7 充能（黎明/长休回复 1d6+1）：消耗 1 充能施放 1 环【魔法飞弹】（不耗法术位，多耗充能可升环）。',
+  },
+  {
+    name: '火球魔杖',
+    kind: 'wondrous',
+    slot: 'other',
+    requiresAttunement: true,
+    quantity: 1,
+    weightLb: 1,
+    charges: {
+      current: 7,
+      max: 7,
+      rechargeExpr: '1d6+1',
+      spellId: 'sp-fireball',
+      spellName: '火球术',
+      castLevel: 3,
+    },
+    summary: '需同调 · 7 充能（黎明/长休回复 1d6+1）：消耗 1 充能施放 3 环【火球术】(DC 15)。',
+  },
+  {
+    name: '治愈法杖',
+    kind: 'wondrous',
+    slot: 'other',
+    requiresAttunement: true,
+    quantity: 1,
+    weightLb: 4,
+    charges: {
+      current: 10,
+      max: 10,
+      rechargeExpr: '1d6+4',
+      spellId: 'sp-cure-wounds',
+      spellName: '疗伤术',
+      castLevel: 1,
+    },
+    summary: '需同调 · 10 充能（黎明/长休回复 1d6+4）：消耗 1 充能施放【疗伤术】恢复盟友生命。',
   },
 ];
 
@@ -752,7 +825,7 @@ export function buildStarterInventoryForClass(className: string): InventoryItem[
   const gearNames: Array<[string, number?, boolean?]> = [];
 
   if (cls.includes('战士')) {
-    gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true], ['轻弩', 1, false]);
+    gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true], ['轻弩', 1, false], ['弩矢', 20, false]);
   } else if (cls.includes('圣武士')) {
     gearNames.push(['链甲', 1, true], ['盾牌', 1, true], ['长剑', 1, true]);
   } else if (cls.includes('野蛮人')) {
@@ -760,9 +833,9 @@ export function buildStarterInventoryForClass(className: string): InventoryItem[
   } else if (cls.includes('牧师')) {
     gearNames.push(['鳞甲', 1, true], ['盾牌', 1, true], ['硬头锤', 1, true]);
   } else if (cls.includes('游侠')) {
-    gearNames.push(['鳞甲', 1, true], ['长弓', 1, true], ['短剑', 1, false]);
+    gearNames.push(['鳞甲', 1, true], ['长弓', 1, true], ['箭矢', 20, false], ['短剑', 1, false]);
   } else if (cls.includes('游荡者')) {
-    gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['短弓', 1, false], ['匕首', 2, false]);
+    gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['短弓', 1, false], ['箭矢', 20, false], ['匕首', 2, false]);
   } else if (cls.includes('吟游诗人')) {
     gearNames.push(['皮甲', 1, true], ['刺剑', 1, true], ['匕首', 1, false]);
   } else if (cls.includes('德鲁伊')) {
@@ -770,7 +843,7 @@ export function buildStarterInventoryForClass(className: string): InventoryItem[
   } else if (cls.includes('武僧')) {
     gearNames.push(['短剑', 1, true], ['匕首', 2, false]);
   } else if (cls.includes('邪术师')) {
-    gearNames.push(['皮甲', 1, true], ['轻弩', 1, true], ['匕首', 1, false]);
+    gearNames.push(['皮甲', 1, true], ['轻弩', 1, true], ['弩矢', 20, false], ['匕首', 1, false]);
   } else if (cls.includes('法师') || cls.includes('术士')) {
     gearNames.push(['长棍', 1, true], ['匕首', 1, false]);
   } else {

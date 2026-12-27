@@ -23,6 +23,7 @@ import {
   isCombatantDead,
   isTargetAllyOf,
   isTokenInsideAoeTemplate,
+  isTokenInsideHazardZone5e,
   resolveMonsterStatBlock,
   rollDiceExpression,
   type AbilityKey,
@@ -44,6 +45,8 @@ import {
   broadcastMap,
   clearConcentrationLinks,
   dmChannel,
+  getNearbyPaladinAura,
+  releaseOutOfReachGrapples,
   syncMemberFromCombatant,
 } from '../sockets/helpers.js';
 
@@ -138,8 +141,9 @@ export function getEffectiveAc(c: Combatant, opts?: { ignoreCover?: boolean }): 
   const baseAc = c.wildShapeForm ? c.wildShapeForm.ac : (c.ac ?? 10);
   const buffAc = evaluateCustomBuffModifiers5e(c.customBuffs).acBonus;
   const hasteAc = c.hasteActive && !(c.customBuffs || []).some((b) => /加速术/.test(b.name)) ? 2 : 0;
+  const slowPenalty = c.slowedActive && !(c.customBuffs || []).some((b) => /缓慢术/.test(b.name)) ? -2 : 0;
   const coverBonus = opts?.ignoreCover ? 0 : computeCoverBonus5e(c.cover);
-  return baseAc + (c.tempAcBonus ?? 0) + buffAc + hasteAc + coverBonus;
+  return baseAc + (c.tempAcBonus ?? 0) + buffAc + hasteAc + slowPenalty + coverBonus;
 }
 
 /** Checks creature conditionImmunities before automatically applying a condition. */
@@ -197,8 +201,41 @@ export function applyConditionRespectingImmunity(
   room: ServerRoomState,
   target: Combatant,
   cond: ConditionTag,
-  effectName: string
+  effectName: string,
+  sourceCombatant?: Combatant
 ): boolean {
+  // V25: Paladin Lv.10 Aura of Courage (10ft/30ft immune to Frightened!)
+  if (cond === '恐慌') {
+    const aura = getNearbyPaladinAura(room, target);
+    if (aura.courageImmuneFear) {
+      appendLog(io, room, {
+        id: `courage-imm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: target.isHidden ? 'dm' : 'public',
+        senderName: '勇气灵光',
+        senderRole: 'DM',
+        content: `🛡️【${target.name}】沐浴在【${aura.sourceName || '圣武士'}】的【勇气灵光】中，免疫【恐慌】状态（抵消了【${effectName}】）！`,
+      });
+      return false;
+    }
+  }
+  // V25: Monk Lv.10 Purity of Body (immune to Poisoned!)
+  if (cond === '中毒' && target.type === 'pc' && target.ownerClientId) {
+    const sheet = room.members[target.ownerClientId]?.characterSheet;
+    if (sheet && /武僧|monk/i.test(sheet.className || '') && sheet.level >= 10) {
+      appendLog(io, room, {
+        id: `monk-pure-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '纯洁之躯',
+        senderRole: 'DM',
+        content: `🥋【${target.name}】触发武僧 10 级【纯洁之躯】，免疫【中毒】状态！`,
+      });
+      return false;
+    }
+  }
   if (isCombatantImmuneToCondition(target, cond)) {
     appendLog(io, room, {
       id: `cond-imm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -216,6 +253,13 @@ export function applyConditionRespectingImmunity(
   condSet.add(cond);
   if (cond === '妖火') {
     condSet.delete('隐形');
+    target.invisibilityKind = undefined;
+  }
+  if (cond === '恐慌' && sourceCombatant) {
+    target.frightenedBy = { combatantId: sourceCombatant.id, name: sourceCombatant.name };
+  }
+  if (cond === '魅惑' && sourceCombatant) {
+    target.charmedBy = { combatantId: sourceCombatant.id, name: sourceCombatant.name };
   }
   const brokeConc = INCAPACITATING_CONDITIONS.includes(cond) && condSet.delete('专注');
   target.conditions = Array.from(condSet);
@@ -323,6 +367,7 @@ export function pushCombatantTokenAway(
       ? `🪝【${target.name}】受【${effectName}】牵引被拉近 ${effectiveDistFt} 尺（不消耗自身移动力，不触发借机攻击）！`
       : `💨【${target.name}】受【${effectName}】冲击被击退 ${effectiveDistFt} 尺（不消耗自身移动力，不触发借机攻击）！`,
   });
+  releaseOutOfReachGrapples(io, room, target.id);
   return true;
 }
 
@@ -339,11 +384,13 @@ export function applyHpDeltaToCombatant(
     lifestealActorId?: string;
     reduceMaxHp?: boolean;
     isMagicalOrSilvered?: boolean;
+    isWeaponDamage?: boolean;
     attackIsRanged?: boolean;
     attackIsMelee?: boolean;
     attackerCombatantId?: string;
     attackerName?: string;
     isRevive?: boolean;
+    nonLethal?: boolean;
   }
 ): { appliedDelta: number; undoToken?: string } {
   if (delta === 0) return { appliedDelta: 0 };
@@ -365,23 +412,33 @@ export function applyHpDeltaToCombatant(
   if (delta < 0 && !opts?.ignoreModifiers) {
     const isMagOrSilv =
       opts?.isMagicalOrSilvered ?? isAttackMagicalOrSilvered5e(reasonLabel, opts?.damageType);
-    // V23+V24: Automatically merge PC racial resistances (Dwarf Poison, Tiefling Fire, Dragonborn Ancestry) & Bear Totem Rage!
+    // V23+V24+V26.1: Merge PC racial resistances & Bear Totem Rage ONLY when NOT transformed in Wild Shape / Polymorph (PHB p.266)!
+    const isTransformed = Boolean(target.wildShapeForm);
     const ownerMember =
       target.type === 'pc' && target.ownerClientId ? room.members[target.ownerClientId] : undefined;
-    const racialRes = ownerMember
-      ? getRacialResistances5e(
-          ownerMember.characterSheet?.race || ownerMember.characterSummary?.race,
-          ownerMember.characterSheet?.featuresAndNotes
-        )
-      : [];
+    const racialRes =
+      !isTransformed && ownerMember
+        ? getRacialResistances5e(
+            ownerMember.characterSheet?.race || ownerMember.characterSummary?.race,
+            ownerMember.characterSheet?.featuresAndNotes
+          )
+        : [];
     const bearTotemRage =
       Boolean(target.bearTotemRage) ||
       Boolean(
         ownerMember?.characterSheet &&
           getCharacterFeatsAndInvocations5e(ownerMember.characterSheet).bearTotem
       );
-    const effectiveTarget =
-      racialRes.length > 0 || bearTotemRage
+    const effectiveTarget = isTransformed
+      ? {
+          ...target,
+          hasHeavyArmorMaster: false,
+          resistances: [],
+          immunities: [],
+          vulnerabilities: [],
+          bearTotemRage,
+        }
+      : racialRes.length > 0 || bearTotemRage
         ? {
             ...target,
             bearTotemRage,
@@ -390,6 +447,7 @@ export function applyHpDeltaToCombatant(
         : target;
     const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, effectiveTarget, {
       isMagicalOrSilvered: isMagOrSilv,
+      isWeaponDamage: opts?.isWeaponDamage,
     });
     if (mod.absorbedHeal && mod.absorbedHeal > 0) {
       effectiveDelta = mod.absorbedHeal;
@@ -591,16 +649,6 @@ export function applyHpDeltaToCombatant(
       effectiveDelta = -overflow;
     }
 
-    if (oldHp === 0 && target.type === 'pc' && dmgAmt > 0) {
-      zeroHpDeathSaveFails = opts?.isCrit ? 2 : 1;
-      const prevDs = target.deathSaves || { successes: 0, failures: 0, stable: false };
-      target.deathSaves = {
-        ...prevDs,
-        failures: Math.min(3, prevDs.failures + zeroHpDeathSaveFails),
-        stable: false,
-      };
-    }
-
     const regen = target.statBlock?.regeneration;
     if (regen && dmgAmt > 0 && opts?.damageType) {
       const matchedSup = regen.suppressedBy.find(
@@ -618,9 +666,17 @@ export function applyHpDeltaToCombatant(
       nextTemp -= absorbed;
       remaining -= absorbed;
     }
-    if (target.type === 'pc' && oldHp > 0 && remaining - oldHp >= maxHp && maxHp > 0) {
+    if (target.type === 'pc' && maxHp > 0 && remaining - oldHp >= maxHp && (target.deathSaves?.failures ?? 0) < 3) {
       massiveDamageKill = true;
       target.deathSaves = { successes: 0, failures: 3, stable: false };
+    } else if (oldHp === 0 && target.type === 'pc' && remaining > 0) {
+      zeroHpDeathSaveFails = opts?.isCrit ? 2 : 1;
+      const prevDs = target.deathSaves || { successes: 0, failures: 0, stable: false };
+      target.deathSaves = {
+        ...prevDs,
+        failures: Math.min(3, prevDs.failures + zeroHpDeathSaveFails),
+        stable: false,
+      };
     }
     nextHp = Math.max(0, oldHp - remaining);
 
@@ -639,6 +695,51 @@ export function applyHpDeltaToCombatant(
           pcMember.characterSheet.relentlessEnduranceUsed = true;
         }
         relentlessEnduranceTriggered = true;
+      }
+    }
+
+    // V25: Barbarian Lv.11 Relentless Rage (PHB p.49: while Raging, DC 10 CON save to stay at 1 HP; DC +5 each time)
+    if (
+      target.type === 'pc' &&
+      oldHp > 0 &&
+      nextHp === 0 &&
+      !massiveDamageKill &&
+      target.isBarbarian11Plus &&
+      target.conditions.includes('狂暴')
+    ) {
+      const rrDc = target.relentlessRageDc || 10;
+      const pcSheet = target.ownerClientId ? room.members[target.ownerClientId]?.characterSheet : undefined;
+      const conMod = pcSheet ? calcAbilityMod(pcSheet.abilities.con) : 3;
+      const pb = pcSheet ? Math.ceil(pcSheet.level / 4) + 1 : 4;
+      const conProf = pcSheet?.savingThrows?.con ? pb : 0;
+      const rrBonus = conMod + conProf;
+      const rrRoll = rollDiceExpression(`1d20${rrBonus >= 0 ? `+${rrBonus}` : rrBonus}`);
+      if (rrRoll.total >= rrDc) {
+        nextHp = 1;
+        target.relentlessRageDc = rrDc + 5;
+        appendLog(io, room, {
+          id: `rrage-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: target.name,
+          senderRole: 'PL',
+          title: `无情狂暴 · 体质豁免（DC ${rrDc} → 通过留 1 HP，下次 DC ${rrDc + 5}）`,
+          roll: rrRoll,
+          meta: { dcTarget: rrDc, dcSuccess: true },
+        });
+      } else {
+        appendLog(io, room, {
+          id: `rrage-f-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: target.name,
+          senderRole: 'PL',
+          title: `无情狂暴 · 体质豁免（DC ${rrDc} → 失败倒下）`,
+          roll: rrRoll,
+          meta: { dcTarget: rrDc, dcSuccess: false },
+        });
       }
     }
 
@@ -672,6 +773,40 @@ export function applyHpDeltaToCombatant(
       condSet.add('昏迷');
       condSet.add('倒地');
       if (condSet.delete('专注')) hpBrokeConcentration = true;
+      // V26 Tier-3: If a swallower drops to 0 HP, automatically regurgitate all swallowed victims!
+      for (const victim of room.combat.combatants) {
+        if (victim.swallowedBy?.combatantId === target.id) {
+          victim.swallowedBy = undefined;
+          victim.conditions = victim.conditions.filter((c) => c !== '失明' && c !== '束缚');
+          if (!victim.conditions.includes('倒地')) victim.conditions.push('倒地');
+          victim.cover = 'none';
+          syncMemberFromCombatant(io, room, victim, { broadcast: false });
+          appendLog(io, room, {
+            id: `sw-die-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: 'public',
+            senderName: '吐出脱离',
+            senderRole: 'DM',
+            content: `🤮【${target.name}】倒下身亡，腹中的【${victim.name}】得以脱困跌落【倒地】！`,
+          });
+        }
+      }
+      if (opts?.nonLethal && !massiveDamageKill) {
+        target.knockedOut = true;
+        if (target.type === 'pc') {
+          target.deathSaves = { successes: 3, failures: 0, stable: true };
+        }
+        appendLog(io, room, {
+          id: `ko-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '非致命打击',
+          senderRole: 'DM',
+          content: `💫【${target.name}】遭受非致命近战打击，陷入【昏迷】且伤势稳定（击晕留活口）！`,
+        });
+      }
     }
   } else if (effectiveDelta > 0) {
     // 5e PHB p.197: A PC with 3 Death Save failures is DEAD; ordinary healing/potions cannot heal a corpse (requires Revivify)!
@@ -708,6 +843,7 @@ export function applyHpDeltaToCombatant(
     nextHp = Math.min(maxHp, oldHp + effectiveDelta);
     if (oldHp === 0 && nextHp > 0) {
       condSet.delete('昏迷');
+      target.knockedOut = false;
       target.deathSaves = { successes: 0, failures: 0, stable: false };
       // 5e Waking Up Turn Economy: if woken on own active turn while movement was 0 due to 昏迷, restore speed!
       const activeCmb =
@@ -733,7 +869,8 @@ export function applyHpDeltaToCombatant(
   target.maxHp = nextMaxHp;
   target.tempHp = nextTemp;
   target.conditions = Array.from(condSet);
-  target.healthTier = computeHealthTier(nextHp, nextMaxHp);
+  target.healthTier =
+    nextHp <= 0 && target.knockedOut ? 'critical' : computeHealthTier(nextHp, nextMaxHp);
 
   broadcastCombat(io, room);
 
@@ -928,6 +1065,9 @@ export function applyHpDeltaToCombatant(
       target.ownerClientId &&
       nextHp > 0 &&
       dmgDisplay > 0 &&
+      !target.surprised &&
+      !target.conditions.includes('受惊') &&
+      !target.slowedActive &&
       !target.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) &&
       (target.turnEconomy?.reactions ?? 1) > 0
     ) {
@@ -1234,13 +1374,15 @@ function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
   const conds = new Set(target.conditions);
   if (
     (saveAbility === 'str' || saveAbility === 'dex') &&
-    (conds.has('麻痹') || conds.has('昏迷') || conds.has('眩晕'))
+    (conds.has('麻痹') || conds.has('昏迷') || conds.has('眩晕') || conds.has('石化'))
   ) {
     const culprit = conds.has('麻痹')
       ? '麻痹'
       : conds.has('昏迷')
         ? '昏迷'
-        : '眩晕';
+        : conds.has('石化')
+          ? '石化'
+          : '眩晕';
     return { autoFail: `陷入【${culprit}】，力/敏豁免自动失败`, adv: 'normal' };
   }
   const hasMagicRes = Boolean(target.magicResistance || target.statBlock?.magicResistance);
@@ -1494,7 +1636,10 @@ export function initiateSaveBatch(
         const coverDex = opts.saveAbility === 'dex' ? computeCoverBonus5e(target.cover) : 0;
         const saveBonus =
           (sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility])) +
-          coverDex;
+          coverDex +
+          (opts.saveAbility === 'dex' && target.slowedActive ? -2 : 0) +
+          getNearbyPaladinAura(room, target).saveBonus;
+        const palAura = getNearbyPaladinAura(room, target);
         const bbMod = computeBlessBaneRollModifier5e(target.conditions);
         const roll = rollDiceExpression(
           `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}${bbMod.exprSuffix}`,
@@ -1509,7 +1654,7 @@ export function initiateSaveBatch(
           visibility: target.isHidden ? 'dm' : 'public',
           senderName: target.name,
           senderRole: 'DM',
-          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}${bbMod.label ? ` · ${bbMod.label}` : ''}）`,
+          title: `${abLabel}豁免（对抗${opts.effectName}${saveCheck.magicResistanceAdv ? ' · 魔法抗性优势' : ''}${coverDex > 0 ? ` · 掩体+${coverDex}` : ''}${palAura.saveBonus > 0 ? ` · 守护灵光+${palAura.saveBonus}` : ''}${bbMod.label ? ` · ${bbMod.label}` : ''}）`,
           roll,
           meta: { dcTarget: opts.saveDc, dcSuccess: success },
         });
@@ -1535,22 +1680,128 @@ export function initiateSaveBatch(
           escapeDc: opts.saveDc,
         };
       }
+      if (/缓慢术/.test(opts.effectName) && !target.slowedActive) {
+        const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
+        target.slowedActive = true;
+        target.customBuffs = [
+          ...(target.customBuffs || []).filter((b) => !/缓慢术/.test(b.name)),
+          {
+            id: `slow-${Date.now()}-${Math.random().toString(36).slice(2, 4)}`,
+            name: '缓慢术',
+            polarity: 'debuff',
+            acBonus: -2,
+            durationMode: 'concentration',
+            note: 'AC -2、敏豁 -2、移速减半、禁反应、每回合动作/附赠二选一',
+          },
+        ];
+        if (target.turnEconomy) {
+          target.turnEconomy.reactions = 0;
+          target.turnEconomy.maxReactions = 0;
+          target.turnEconomy.movementRemaining = Math.floor(target.turnEconomy.movementRemaining / 2);
+        }
+        if (srcCmb) {
+          if (!srcCmb.conditions.includes('专注')) srcCmb.conditions = [...srcCmb.conditions, '专注'];
+          srcCmb.concentrationLinks = [
+            ...(srcCmb.concentrationLinks || []),
+            { targetCombatantId: target.id, condition: '缓慢' },
+          ];
+        }
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `monslow-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '缓慢术',
+          senderRole: 'DM',
+          content: `🐌【${target.name}】感知豁免失败，陷入【缓慢术】（AC -2、敏豁 -2、移速减半、禁反应、动作/附赠二选一）！`,
+        });
+      }
+      if (/放逐术/.test(opts.effectName) && !target.banished) {
+        const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
+        target.banished = true;
+        if (!target.conditions.includes('失能')) target.conditions = [...target.conditions, '失能'];
+        if (target.conditions.includes('专注')) {
+          target.conditions = target.conditions.filter((c) => c !== '专注');
+          clearConcentrationLinks(io, room, target, '被放逐至异位面失能');
+        }
+        if (srcCmb) {
+          if (!srcCmb.conditions.includes('专注')) srcCmb.conditions = [...srcCmb.conditions, '专注'];
+          srcCmb.concentrationLinks = [
+            ...(srcCmb.concentrationLinks || []),
+            { targetCombatantId: target.id, condition: '放逐' },
+          ];
+        }
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `monban-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '放逐术',
+          senderRole: 'DM',
+          content: `🌀【${target.name}】魅力豁免失败，被放逐至异位面（暂离战场并失能，专注中断时回归）！`,
+        });
+      }
+      if (/变形术/.test(opts.effectName)) {
+        const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
+        target.wildShapeForm = {
+          beastId: 'poly-sheep',
+          name: '绵羊（变形术）',
+          cr: '0',
+          hp: 3,
+          maxHp: 3,
+          ac: 10,
+          speed: 30,
+          sizeInCells: 1,
+          abilities: { str: 6, dex: 10, con: 10 },
+          actions: [],
+          traits: [],
+        };
+        if (srcCmb) {
+          if (!srcCmb.conditions.includes('专注')) srcCmb.conditions = [...srcCmb.conditions, '专注'];
+          srcCmb.concentrationLinks = [
+            ...(srcCmb.concentrationLinks || []),
+            { targetCombatantId: target.id, condition: '变形' },
+          ];
+        }
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `monpoly-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '变形术',
+          senderRole: 'DM',
+          content: `🐑【${target.name}】感知豁免失败，被【变形术】化为一只温顺的绵羊（HP 3/3 · AC 10，专注中断或野兽 HP 归 0 复原）！`,
+        });
+      }
       if (opts.applyConditionOnFail) {
+        const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
         const applied = applyConditionRespectingImmunity(
           io,
           room,
           target,
           opts.applyConditionOnFail,
-          opts.effectName
+          opts.effectName,
+          srcCmb
         );
         if (applied) {
-          // Link concentration debuffs (妖火, 灾祸, 麻痹, 魅惑, 束缚) to caster so breaking concentration auto-clears them!
+          if (/催眠图纹/.test(opts.effectName)) {
+            applyConditionRespectingImmunity(io, room, target, '失能', opts.effectName, srcCmb);
+            target.wakeOnDamage = true;
+            if (srcCmb) {
+              srcCmb.concentrationLinks = [
+                ...(srcCmb.concentrationLinks || []),
+                { targetCombatantId: target.id, condition: '失能' },
+              ];
+            }
+          }
           if (
             opts.applyConditionOnFail === '妖火' ||
             opts.applyConditionOnFail === '灾祸' ||
-            /妖火|灾祸|定身|催眠/.test(opts.effectName)
+            /妖火|灾祸|定身|催眠|困惑/.test(opts.effectName)
           ) {
-            const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
             if (srcCmb) {
               srcCmb.concentrationLinks = [
                 ...(srcCmb.concentrationLinks || []),
@@ -1558,11 +1809,13 @@ export function initiateSaveBatch(
               ];
             }
           }
-          // V24: Auto-register End-of-Turn repeat saves (Hold Person / Hold Monster) & Wake-on-Damage (Hypnotic Pattern)
-          if (opts.applyConditionOnFail === '麻痹' && /定身/.test(opts.effectName)) {
+          if (
+            (opts.applyConditionOnFail === '麻痹' && /定身/.test(opts.effectName)) ||
+            /困惑术/.test(opts.effectName)
+          ) {
             target.endOfTurnSaves = [
-              ...(target.endOfTurnSaves || []).filter((e) => e.condition !== '麻痹'),
-              { condition: '麻痹', saveAbility: 'wis', saveDc: opts.saveDc, sourceName: opts.effectName },
+              ...(target.endOfTurnSaves || []).filter((e) => e.condition !== opts.applyConditionOnFail!),
+              { condition: opts.applyConditionOnFail, saveAbility: 'wis', saveDc: opts.saveDc, sourceName: opts.effectName },
             ];
             broadcastCombat(io, room);
           }
@@ -1677,10 +1930,13 @@ export function recordPcSaveResultInBatch(
             ];
           }
         }
-        if (batch.applyConditionOnFail === '麻痹' && /定身/.test(batch.effectName)) {
+        if (
+          (batch.applyConditionOnFail === '麻痹' && /定身/.test(batch.effectName)) ||
+          /困惑术/.test(batch.effectName)
+        ) {
           pcTarget.endOfTurnSaves = [
-            ...(pcTarget.endOfTurnSaves || []).filter((e) => e.condition !== '麻痹'),
-            { condition: '麻痹', saveAbility: 'wis', saveDc: batch.saveDc, sourceName: batch.effectName },
+            ...(pcTarget.endOfTurnSaves || []).filter((e) => e.condition !== batch.applyConditionOnFail!),
+            { condition: batch.applyConditionOnFail, saveAbility: 'wis', saveDc: batch.saveDc, sourceName: batch.effectName },
           ];
           broadcastCombat(io, room);
         }
@@ -1688,6 +1944,41 @@ export function recordPcSaveResultInBatch(
           pcTarget.wakeOnDamage = true;
           broadcastCombat(io, room);
         }
+      }
+      if (/缓慢术/.test(batch.effectName) && !pcTarget.slowedActive) {
+        pcTarget.slowedActive = true;
+        pcTarget.customBuffs = [
+          ...(pcTarget.customBuffs || []).filter((b) => !/缓慢术/.test(b.name)),
+          {
+            id: `slow-${Date.now()}`,
+            name: '缓慢术',
+            polarity: 'debuff',
+            acBonus: -2,
+            durationMode: 'concentration',
+            note: 'AC -2、敏豁 -2、移速减半、禁反应、每回合动作/附赠二选一',
+          },
+        ];
+        if (pcTarget.turnEconomy) {
+          pcTarget.turnEconomy.reactions = 0;
+          pcTarget.turnEconomy.maxReactions = 0;
+          pcTarget.turnEconomy.movementRemaining = Math.floor(pcTarget.turnEconomy.movementRemaining / 2);
+        }
+        syncMemberFromCombatant(io, room, pcTarget);
+        if (pcTarget.ownerClientId) {
+          const m = room.members[pcTarget.ownerClientId];
+          if (m?.socketId) io.to(m.socketId).emit('character:buffs-synced', { customBuffs: pcTarget.customBuffs });
+        }
+        broadcastCombat(io, room);
+      }
+      if (/放逐术/.test(batch.effectName) && !pcTarget.banished) {
+        pcTarget.banished = true;
+        if (!pcTarget.conditions.includes('失能')) pcTarget.conditions = [...pcTarget.conditions, '失能'];
+        if (pcTarget.conditions.includes('专注')) {
+          pcTarget.conditions = pcTarget.conditions.filter((c) => c !== '专注');
+          clearConcentrationLinks(io, room, pcTarget, '被放逐至异位面失能');
+        }
+        syncMemberFromCombatant(io, room, pcTarget);
+        broadcastCombat(io, room);
       }
       if (batch.reduceMaxHpAmount && batch.reduceMaxHpAmount > 0) {
         const oldMax = pcTarget.maxHp ?? pcTarget.hp ?? 10;
@@ -1938,11 +2229,13 @@ export function resolveTargetSavingThrow(
     });
   } else {
     const coverDex = opts.saveAbility === 'dex' ? computeCoverBonus5e(target.cover) : 0;
+    const slowDex = opts.saveAbility === 'dex' && target.slowedActive ? -2 : 0;
     const bb = computeBlessBaneRollModifier5e(target.conditions);
     const buffMod = evaluateCustomBuffModifiers5e(target.customBuffs);
     const saveBonus =
       (sb.savingThrows?.[opts.saveAbility] ?? calcAbilityMod(sb.abilities[opts.saveAbility])) +
-      coverDex;
+      coverDex +
+      slowDex;
     const expr = `1d20${saveBonus >= 0 ? `+${saveBonus}` : saveBonus}${bb.exprSuffix}${buffMod.saveExprSuffix}`;
     const effectiveAdv: AdvantageMode =
       saveCheck.adv !== 'normal' ? saveCheck.adv : (buffMod.saveAdvantage || 'normal');
@@ -2028,6 +2321,110 @@ export function resolveTargetSavingThrow(
         senderRole: 'DM',
         content: `⚡【${target.name}】豁免失败，自动陷入【${opts.applyConditionOnFail}】状态！`,
       });
+    }
+  }
+}
+
+/**
+ * V25: Counterspell true negation — cancels any pending SaveBatch initiated by `casterName`
+ * in the last 20 seconds so targets' save popups/damage resolution immediately stop!
+ */
+export function cancelRecentSaveBatchesByCaster(
+  io: Server,
+  room: ServerRoomState,
+  casterName?: string
+): number {
+  const now = Date.now();
+  let cancelled = 0;
+  for (const batch of saveBatchStore.values()) {
+    if (batch.roomCode !== room.roomCode || batch.resolved) continue;
+    if (now - batch.createdAt > 20_000) continue;
+    if (casterName && batch.sourceName !== casterName) continue;
+    batch.resolved = true;
+    emitSaveBatchUpdate(io, room, batch);
+    cancelled += 1;
+  }
+  return cancelled;
+}
+
+/**
+ * V25: Evaluates all persistent MapHazardZones for `target` on movement entry or turn start:
+ * - Syncs Silence zone (`沉默` condition) automatically
+ * - Triggers Spirit Guardians, Web, Grease, Wall of Fire, Hunger of Hadar saving throws & damage!
+ */
+export function triggerHazardZonesForCombatant(
+  io: Server,
+  room: ServerRoomState,
+  target: Combatant,
+  phase: 'enter' | 'turn_start'
+): void {
+  const zones = room.battleMap.hazardZones || [];
+  if (zones.length === 0) return;
+  if ((target.hp ?? 0) <= 0 || target.banished) return;
+
+  const targetTok = findTokenForCombatant(target, room.battleMap.tokens);
+  if (!targetTok) return;
+
+  let insideSilence = false;
+  for (const z of zones) {
+    const inside = isTokenInsideHazardZone5e(targetTok, z, room.battleMap, room.combat.combatants);
+    if (!inside) continue;
+
+    if (z.silences) {
+      insideSilence = true;
+    }
+
+    const targetSide: 'party' | 'monster' = target.type === 'monster' ? 'monster' : 'party';
+    if (z.kind === 'spirit_guardians' && z.casterSide && z.casterSide === targetSide) {
+      continue;
+    }
+    if (z.casterCombatantId === target.id && z.kind === 'spirit_guardians') {
+      continue;
+    }
+
+    if (z.saveAbility && z.saveDc) {
+      const dmgRoll = z.damageExpr ? rollDiceExpression(z.damageExpr) : undefined;
+      if (dmgRoll) {
+        appendLog(io, room, {
+          id: `hz-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: z.casterName || z.name,
+          senderRole: 'DM',
+          title: `持续领域【${z.name}】· ${phase === 'enter' ? '进入触发' : '回合开始触发'}`,
+          roll: dmgRoll,
+        });
+      }
+      resolveTargetSavingThrow(io, room, target, {
+        sourceName: z.casterName || z.name,
+        effectName: `${z.name}（${phase === 'enter' ? '进入领域' : '回合开始'}）`,
+        saveAbility: z.saveAbility,
+        saveDc: z.saveDc,
+        pendingDamage: dmgRoll?.total,
+        damageType: z.damageType,
+        saveHalfOnSuccess: z.saveHalfOnSuccess,
+        applyConditionOnFail: z.applyConditionOnFail as ConditionTag | undefined,
+      });
+    }
+  }
+
+  const hadSilence = target.conditions.includes('沉默');
+  if (insideSilence && !hadSilence) {
+    applyConditionRespectingImmunity(io, room, target, '沉默', '沉默术领域');
+  } else if (!insideSilence && hadSilence && zones.some((z) => z.silences)) {
+    target.conditions = target.conditions.filter((t) => t !== '沉默');
+    syncMemberFromCombatant(io, room, target);
+    broadcastCombat(io, room);
+    if (target.type === 'pc' && target.ownerClientId) {
+      const m = room.members[target.ownerClientId];
+      if (m?.socketId) {
+        io.to(m.socketId).emit('character:condition-delta', {
+          add: [],
+          remove: ['沉默'],
+          conditions: target.conditions,
+        });
+      }
     }
   }
 }

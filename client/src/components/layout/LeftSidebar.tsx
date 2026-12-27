@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowUpCircle,
   Check,
@@ -21,6 +21,7 @@ import { evaluateCustomBuffModifiers5e } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 import { InitiativeTracker } from '../combat/InitiativeTracker';
+import { FloatingPortalMenu } from '../common/FloatingPortalMenu';
 
 export const LeftSidebar: React.FC = () => {
   const {
@@ -38,28 +39,12 @@ export const LeftSidebar: React.FC = () => {
   } = useVttStore();
   const [copiedKey, setCopiedKey] = useState<'code' | 'url' | null>(null);
   const [membersCollapsed, setMembersCollapsed] = useState(false);
-  const [memberMenuId, setMemberMenuId] = useState<string | null>(null);
+  const [memberMenuState, setMemberMenuState] = useState<{
+    clientId: string;
+    anchorEl: HTMLElement;
+  } | null>(null);
   const [kickConfirmClientId, setKickConfirmClientId] = useState<string | null>(null);
   const [kickRemoveAssets, setKickRemoveAssets] = useState(true);
-
-  useEffect(() => {
-    if (!memberMenuId) return;
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest('[data-member-menu-root]')) {
-        setMemberMenuId(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMemberMenuId(null);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [memberMenuId]);
 
   const copyText = async (text: string, key: 'code' | 'url') => {
     try {
@@ -244,101 +229,108 @@ export const LeftSidebar: React.FC = () => {
                           <div className="relative" data-member-menu-root>
                             <button
                               type="button"
-                              onClick={() =>
-                                setMemberMenuId(memberMenuId === m.clientId ? null : m.clientId)
+                              onClick={(e) =>
+                                setMemberMenuState((prev) =>
+                                  prev?.clientId === m.clientId
+                                    ? null
+                                    : { clientId: m.clientId, anchorEl: e.currentTarget }
+                                )
                               }
                               title="更多玩家操作（锁定/Buff/升级/踢出）"
                               className={`rounded p-1 transition ${
-                                memberMenuId === m.clientId
+                                memberMenuState?.clientId === m.clientId
                                   ? 'bg-gold-500/25 text-gold-200'
                                   : 'text-slate-400 hover:bg-obsidian-800 hover:text-gold-300'
                               }`}
                             >
                               <MoreHorizontal className="h-3.5 w-3.5" />
                             </button>
-                            {memberMenuId === m.clientId && (
-                              <div className="absolute right-0 top-7 z-30 w-40 rounded-xl border border-gold-500/40 bg-obsidian-950 p-1 text-[11px] shadow-2xl">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    if (pcCombatant) {
-                                      toggleSelectedTarget(pcCombatant.id, e.shiftKey);
-                                    } else {
-                                      getSocket().emit(
-                                        'combat:add-all-online-pcs',
-                                        { clientId: m.clientId },
-                                        (res: { ok: boolean; combatantId?: string }) => {
-                                          if (res?.ok && res.combatantId) {
-                                            toggleSelectedTarget(res.combatantId, e.shiftKey);
-                                            pushToast(
-                                              `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
-                                              'gold'
-                                            );
-                                          }
-                                        }
-                                      );
-                                    }
-                                    setMemberMenuId(null);
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
-                                >
-                                  <Crosshair className="h-3.5 w-3.5 text-rose-300" />
-                                  {isTargeted ? '取消锁定目标' : '锁定为目标'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDmBuffTarget({
-                                      combatantId: pcCombatant?.id,
-                                      targetClientId: m.clientId,
-                                      name: m.characterSummary?.name || m.nickname,
-                                    });
-                                    setMemberMenuId(null);
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
-                                >
-                                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
-                                  施加预设 / DIY Buff
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
+                            <FloatingPortalMenu
+                              open={memberMenuState?.clientId === m.clientId}
+                              anchorEl={memberMenuState?.clientId === m.clientId ? memberMenuState.anchorEl : null}
+                              onClose={() => setMemberMenuState(null)}
+                              width={168}
+                            >
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  if (pcCombatant) {
+                                    toggleSelectedTarget(pcCombatant.id, e.shiftKey);
+                                  } else {
                                     getSocket().emit(
-                                      'dm:grant-level-up',
-                                      { targetClientId: m.clientId, delta: 1 },
-                                      (res: { ok: boolean; error?: string }) => {
-                                        if (res?.ok) {
+                                      'combat:add-all-online-pcs',
+                                      { clientId: m.clientId },
+                                      (res: { ok: boolean; combatantId?: string }) => {
+                                        if (res?.ok && res.combatantId) {
+                                          toggleSelectedTarget(res.combatantId, e.shiftKey);
                                           pushToast(
-                                            `⬆️ 已向【${m.characterSummary?.name || m.nickname}】授予 +1 次升级！`,
+                                            `🎯 已拉入并锁定【${m.characterSummary?.name || m.nickname}】！`,
                                             'gold'
                                           );
-                                        } else {
-                                          pushToast(res?.error || '发放失败', 'error');
                                         }
                                       }
                                     );
-                                    setMemberMenuId(null);
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
-                                >
-                                  <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-300" />
-                                  授予 +1 升级
-                                  {(m.levelUpQuota || 0) > 0 ? ` (${m.levelUpQuota})` : ''}
-                                </button>
-                                <div className="my-1 border-t border-obsidian-800" />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setKickConfirmClientId(m.clientId);
-                                    setMemberMenuId(null);
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
-                                >
-                                  <UserX className="h-3.5 w-3.5" />
-                                  移出房间
-                                </button>
-                              </div>
-                            )}
+                                  }
+                                  setMemberMenuState(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800"
+                              >
+                                <Crosshair className="h-3.5 w-3.5 text-rose-300" />
+                                {isTargeted ? '取消锁定目标' : '锁定为目标'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDmBuffTarget({
+                                    combatantId: pcCombatant?.id,
+                                    targetClientId: m.clientId,
+                                    name: m.characterSummary?.name || m.nickname,
+                                  });
+                                  setMemberMenuState(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
+                              >
+                                <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                                施加预设 / DIY Buff
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  getSocket().emit(
+                                    'dm:grant-level-up',
+                                    { targetClientId: m.clientId, delta: 1 },
+                                    (res: { ok: boolean; error?: string }) => {
+                                      if (res?.ok) {
+                                        pushToast(
+                                          `⬆️ 已向【${m.characterSummary?.name || m.nickname}】授予 +1 次升级！`,
+                                          'gold'
+                                        );
+                                      } else {
+                                        pushToast(res?.error || '发放失败', 'error');
+                                      }
+                                    }
+                                  );
+                                  setMemberMenuState(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-emerald-200 hover:bg-obsidian-800"
+                              >
+                                <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-300" />
+                                授予 +1 升级
+                                {(m.levelUpQuota || 0) > 0 ? ` (${m.levelUpQuota})` : ''}
+                              </button>
+                              <div className="my-1 border-t border-obsidian-800" />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setKickConfirmClientId(m.clientId);
+                                  setMemberMenuState(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
+                              >
+                                <UserX className="h-3.5 w-3.5" />
+                                移出房间
+                              </button>
+                            </FloatingPortalMenu>
                           </div>
                         </>
                       )}

@@ -15,5 +15,6 @@ export * from './data/srdWildShape.js';
 export * from './utils/diceParser.js';
 export * from './utils/healthTier.js';
 export * from './utils/rules5e.js';
+export * from './utils/tier3Rules5e.js';
 export * from './utils/narrativeLog.js';
 export * from './sample/goblinAmbushModule.js';

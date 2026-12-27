@@ -7,10 +7,12 @@ import {
   computeHealthTier,
   createDefaultTurnEconomy,
   findTokenForCombatant,
+  getCharacterFeatsAndInvocations5e,
   getCombatantPassivePerception5e,
   getDestroyUndeadMaxCr5e,
   getExhaustionEffects5e,
   getRacialPassives5e,
+  getRacialResistances5e,
   INCAPACITATING_CONDITIONS,
   inferMonsterMeleeReachFt,
   inferMonsterSizeInCells,
@@ -42,6 +44,7 @@ import {
 import {
   allChannel,
   appendLog,
+  applyExhaustionLevelEffects,
   broadcastCombat,
   broadcastMap,
   broadcastMembers,
@@ -49,14 +52,18 @@ import {
   dmChannel,
   getAuthorizedRoom,
   requireDm,
+  resyncSilenceZones,
+  syncCombatantSheetTraits,
   syncMemberFromCombatant,
 } from './helpers.js';
 import {
   applyHpDeltaToCombatant,
+  cancelRecentSaveBatchesByCaster,
   collectAoeCombatantIds,
   getEffectiveAc,
   resolveTargetSavingThrow,
   rollbackRecentDamageForShield,
+  triggerHazardZonesForCombatant,
 } from '../utils/combatResolution.js';
 
 function sortCombatantsDesc(combatants: Combatant[], activeId?: string): number {
@@ -79,11 +86,33 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
     : exh.speedHalved
       ? Math.max(5, Math.floor(baseMaxMove / 2))
       : baseMaxMove;
-  const effectiveMove = c.hasteActive ? effectiveMoveBase * 2 : effectiveMoveBase;
+  const effectiveMoveRaw = c.hasteActive ? effectiveMoveBase * 2 : effectiveMoveBase;
+  const effectiveMove = c.slowedActive ? Math.max(5, Math.floor(effectiveMoveRaw / 2)) : effectiveMoveRaw;
   const immobilized = c.conditions.some((t) =>
-    (['束缚', '麻痹', '昏迷', '眩晕', '被擒抱'] as ConditionTag[]).includes(t)
+    (['束缚', '麻痹', '昏迷', '眩晕', '被擒抱', '石化'] as ConditionTag[]).includes(t)
   );
-  if (c.hasteLethargy) {
+  if (c.surprised || c.conditions.includes('受惊')) {
+    // 5e PHB p.189 Surprise: cannot move, take actions, or take reactions until after first turn ends!
+    c.turnEconomy = {
+      actions: 0,
+      maxActions: 0,
+      bonusActions: 0,
+      maxBonusActions: 0,
+      reactions: 0,
+      maxReactions: 0,
+      movementRemaining: 0,
+      maxMovement: baseMaxMove,
+    };
+    appendLog(io, room, {
+      id: `surp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: c.isHidden ? 'dm' : 'public',
+      senderName: '突袭受惊',
+      senderRole: 'DM',
+      content: `😲【${c.name}】首轮处于【受惊】状态，本回合无法移动或行动（本回合结束后将恢复反应能力）！`,
+    });
+  } else if (c.hasteLethargy) {
     // 5e PHB p.250 Haste Lethargy: cannot move or take actions until after next turn!
     c.turnEconomy = {
       actions: 0,
@@ -106,13 +135,14 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
     });
   } else {
     const turnActions = c.hasteActive ? 2 : 1;
+    const turnReactions = c.slowedActive ? 0 : 1;
     c.turnEconomy = {
       actions: turnActions,
       maxActions: turnActions,
       bonusActions: 1,
       maxBonusActions: 1,
-      reactions: 1,
-      maxReactions: 1,
+      reactions: turnReactions,
+      maxReactions: turnReactions,
       movementRemaining: immobilized ? 0 : effectiveMove,
       maxMovement: baseMaxMove,
     };
@@ -122,15 +152,29 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
   }
   c.multiattackRemaining = 0;
   c.bonusLeveledSpellCast = false;
+  c.actionLeveledSpellCast = false;
   c.disengaged = false;
   c.readiedAction = false;
+  c.readiedTrigger = undefined;
+  c.readiedSpellId = undefined;
+  c.readiedSpellLevel = undefined;
   c.recklessUntilNextTurn = false;
   c.noHealUntilNextTurn = false;
+  c.absorbElementsResistance = undefined;
+  if (c.spiritualWeaponActive) {
+    c.spiritualWeaponActive.remainingRounds -= 1;
+    if (c.spiritualWeaponActive.remainingRounds <= 0) {
+      c.spiritualWeaponActive = undefined;
+    }
+  }
 
   // 5e Help lasts until the start of the helper's next turn
   for (const other of room.combat.combatants) {
     if (other.helpedBy?.combatantId === c.id) {
       other.helpedBy = undefined;
+    }
+    if (other.helpedCheckBy?.combatantId === c.id) {
+      other.helpedCheckBy = undefined;
     }
   }
 
@@ -201,10 +245,13 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       type: 'pc' | 'npc' | 'monster';
       ownerClientId?: string;
       initBonus: number;
+      initiative?: number;
       hp?: number;
       maxHp?: number;
       ac?: number;
       speed?: number;
+      conditions?: ConditionTag[];
+      surprised?: boolean;
       entityId?: string;
       rollNow?: boolean;
       isHidden?: boolean;
@@ -233,7 +280,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           : Number.isFinite(payload.initBonus)
             ? payload.initBonus
             : ownerSummary?.initBonus ?? 0;
-      let initiative: number | null = null;
+      let initiative: number | null =
+        typeof payload.initiative === 'number' && Number.isFinite(payload.initiative)
+          ? payload.initiative
+          : null;
 
       if (payload.rollNow) {
         const expr = `1d20${initBonus >= 0 ? `+${initBonus}` : initBonus}`;
@@ -370,9 +420,21 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         cover: ownerSummary?.cover ?? 'none',
         exhaustion: ownerSummary?.exhaustion ?? 0,
         healthTier: computeHealthTier(hp, maxHp),
-        conditions: (ownerSummary?.conditions as ConditionTag[] | undefined) || [],
+        conditions:
+          isDm && Array.isArray(payload.conditions) && payload.conditions.length > 0
+            ? payload.conditions
+            : (ownerSummary?.conditions as ConditionTag[] | undefined) || [],
+        surprised:
+          isDm && (payload.surprised || payload.conditions?.includes('受惊')) ? true : undefined,
         isHidden: isDm ? Boolean(payload.isHidden) : false,
-        turnEconomy: createDefaultTurnEconomy(ownerWildShape ? ownerWildShape.speed : speed),
+        turnEconomy: (() => {
+          const eco = createDefaultTurnEconomy(ownerWildShape ? ownerWildShape.speed : speed);
+          if (isDm && (payload.surprised || payload.conditions?.includes('受惊'))) {
+            eco.reactions = 0;
+            eco.maxReactions = 0;
+          }
+          return eco;
+        })(),
         statBlock: resolvedStatBlock,
         rechargingActions: {},
         monsterSpellSlots: initMonsterSpellSlots(resolvedStatBlock),
@@ -380,6 +442,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         wildShapeForm: ownerWildShape,
         customBuffs: ownerBuffs,
       };
+      if (type === 'pc' && ownerMember?.characterSheet) {
+        syncCombatantSheetTraits(combatant, ownerMember.characterSheet);
+      }
 
       const activeId =
         room.combat.activeTurnIndex >= 0
@@ -458,6 +523,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         tempHp: number;
         ac: number;
         conditions: ConditionTag[];
+        surprised: boolean;
         isHidden: boolean;
       }>;
     }) => {
@@ -531,6 +597,40 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       if (payload.patch.tempHp !== undefined) combatant.tempHp = Math.max(0, payload.patch.tempHp);
       if (payload.patch.ac !== undefined) combatant.ac = payload.patch.ac;
       if (payload.patch.conditions !== undefined) combatant.conditions = payload.patch.conditions;
+      if (session.role === 'DM' && (payload.patch.surprised !== undefined || payload.patch.conditions !== undefined)) {
+        const wantsSurp =
+          payload.patch.surprised !== undefined
+            ? Boolean(payload.patch.surprised)
+            : combatant.conditions.includes('受惊');
+        const ownerSheet =
+          combatant.type === 'pc' && combatant.ownerClientId
+            ? room.members[combatant.ownerClientId]?.characterSheet
+            : undefined;
+        const hasAlertFeat = Boolean(ownerSheet && getCharacterFeatsAndInvocations5e(ownerSheet).alert);
+        if (wantsSurp && hasAlertFeat) {
+          combatant.surprised = false;
+          combatant.conditions = combatant.conditions.filter((t) => t !== '受惊');
+          socket.emit('error:toast', {
+            message: `⚡【${combatant.name}】拥有【警觉】专长，清醒时免疫【受惊】！`,
+          });
+        } else {
+          combatant.surprised = wantsSurp;
+          if (wantsSurp && !combatant.conditions.includes('受惊')) {
+            combatant.conditions = [...combatant.conditions, '受惊'];
+          } else if (!wantsSurp) {
+            combatant.conditions = combatant.conditions.filter((t) => t !== '受惊');
+          }
+          if (combatant.turnEconomy) {
+            if (wantsSurp) {
+              combatant.turnEconomy.reactions = 0;
+              combatant.turnEconomy.maxReactions = 0;
+            } else if (!combatant.slowedActive && combatant.turnEconomy.maxReactions === 0) {
+              combatant.turnEconomy.reactions = 1;
+              combatant.turnEconomy.maxReactions = 1;
+            }
+          }
+        }
+      }
       if (session.role === 'DM' && payload.patch.isHidden !== undefined) {
         combatant.isHidden = payload.patch.isHidden;
         // V21: Bidirectionally sync linked BattleMap token visibility!
@@ -709,12 +809,37 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     const count = room.combat.combatants.length;
     if (count === 0) return;
 
-    const isDeadMonster = (c: Combatant) => c.type === 'monster' && (c.hp ?? 0) <= 0;
+    const canReviveAtZero = (c: Combatant) =>
+      c.type === 'monster' &&
+      (c.hp ?? 0) <= 0 &&
+      Boolean(c.statBlock?.regeneration?.revivesAtZero) &&
+      !c.regenSuppressed;
+    const isDeadMonster = (c: Combatant) =>
+      (c.type === 'monster' && (c.hp ?? 0) <= 0 && !canReviveAtZero(c)) || Boolean(c.banished);
 
-    // V24: End-of-Turn Lifecycle for the combatant finishing their turn (Haste Lethargy expiry & End-of-Turn Repeat Saves!)
+    // V24+V25: End-of-Turn Lifecycle (Surprise expiry, Haste Lethargy expiry & End-of-Turn Repeat Saves!)
     if (room.combat.activeTurnIndex >= 0 && room.combat.activeTurnIndex < count) {
       const ending = room.combat.combatants[room.combat.activeTurnIndex];
       if (ending && !isDeadMonster(ending)) {
+        if (ending.surprised || ending.conditions.includes('受惊')) {
+          ending.surprised = false;
+          ending.conditions = ending.conditions.filter((t) => t !== '受惊');
+          if (ending.turnEconomy) {
+            ending.turnEconomy.reactions = ending.slowedActive ? 0 : 1;
+            ending.turnEconomy.maxReactions = ending.slowedActive ? 0 : 1;
+          }
+          syncMemberFromCombatant(io, room, ending, { broadcast: false });
+          if (ending.type === 'pc' && ending.ownerClientId) {
+            const m = room.members[ending.ownerClientId];
+            if (m?.socketId) {
+              io.to(m.socketId).emit('character:condition-delta', {
+                add: [],
+                remove: ['受惊'],
+                conditions: ending.conditions,
+              });
+            }
+          }
+        }
         if (ending.hasteLethargy) {
           ending.hasteLethargy = false;
         }
@@ -783,6 +908,12 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
     }
 
+    const prevActiveInit =
+      room.combat.activeTurnIndex >= 0
+        ? room.combat.combatants[room.combat.activeTurnIndex]?.initiative ?? 0
+        : 999;
+    const prevRound = room.combat.round;
+
     let idx = room.combat.activeTurnIndex;
     let steps = 0;
     do {
@@ -800,9 +931,60 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
 
     room.combat.activeTurnIndex = idx;
 
+    // V26 Tier-3: Boss Lair Action trigger at Initiative 20 (losing ties) once per round!
+    const lair = room.combat.lairAction;
+    if (lair?.enabled && lair.lastTriggeredRound !== room.combat.round) {
+      const nextInit = room.combat.combatants[idx]?.initiative ?? 0;
+      const crossed20SameRound =
+        room.combat.round === prevRound && prevActiveInit >= 20 && nextInit < 20;
+      const wrappedRoundBelow20 =
+        (room.combat.round > prevRound || prevActiveInit === 999) && nextInit < 20;
+      if (crossed20SameRound || wrappedRoundBelow20) {
+        lair.lastTriggeredRound = room.combat.round;
+        appendLog(io, room, {
+          id: `lair-trig-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '🌋 巢穴动作（先攻 20）',
+          senderRole: 'DM',
+          content: `⚡ 第 ${room.combat.round} 轮先攻 20 到达！触发首领巢穴动作：【${lair.name}】${
+            lair.description ? ` — ${lair.description}` : ''
+          }`,
+        });
+      }
+    }
+
     const active = room.combat.combatants[room.combat.activeTurnIndex];
     if (active && !isDeadMonster(active)) {
       resetCombatantTurnEconomy(io, room, active);
+
+      // V26 Tier-3: Swallowed victims take start-of-turn acid damage at swallower's turn start!
+      for (const victim of room.combat.combatants) {
+        if (victim.swallowedBy?.combatantId === active.id && (victim.hp ?? 1) > 0) {
+          victim.swallowedBy.damageDealtThisTurn = 0;
+          const acidRoll = rollDiceExpression(victim.swallowedBy.acidDamageExpr || '3d6');
+          appendLog(io, room, {
+            id: `sw-acid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'roll',
+            visibility: 'public',
+            senderName: active.name,
+            senderRole: 'DM',
+            title: `吞咽消化 · ${victim.name} 承受${victim.swallowedBy.acidDamageType}`,
+            roll: acidRoll,
+            meta: { damageType: victim.swallowedBy.acidDamageType },
+          });
+          applyHpDeltaToCombatant(
+            io,
+            room,
+            victim,
+            -acidRoll.total,
+            `${active.name} 胃酸消化`,
+            { damageType: victim.swallowedBy.acidDamageType }
+          );
+        }
+      }
 
       // V21: Auto-decrement timed DM/Custom Buffs at the start of bearer's turn and expire at 0 rounds!
       if (active.customBuffs && active.customBuffs.length > 0) {
@@ -872,8 +1054,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         }
       }
 
-      // 5e Start-of-Turn Automatic Regeneration (e.g. Troll +10 HP, Vampire Spawn +10 HP)
-      if (active.statBlock?.regeneration && (active.hp ?? 0) > 0) {
+      // 5e Start-of-Turn Automatic Regeneration (e.g. Troll +10 HP even from 0 HP per MM p.291, Vampire Spawn +10 HP when HP > 0)
+      if (
+        active.statBlock?.regeneration &&
+        ((active.hp ?? 0) > 0 || Boolean(active.statBlock.regeneration.revivesAtZero))
+      ) {
         const regen = active.statBlock.regeneration;
         if (active.regenSuppressed) {
           active.regenSuppressed = false;
@@ -890,6 +1075,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           const curHp = active.hp ?? 0;
           const maxHp = active.maxHp ?? curHp;
           if (curHp < maxHp) {
+            const wasZero = curHp <= 0;
             const healed = Math.min(regen.amount, maxHp - curHp);
             active.hp = curHp + healed;
             active.healthTier = computeHealthTier(active.hp, maxHp);
@@ -900,10 +1086,17 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
               visibility: active.isHidden ? 'dm' : 'public',
               senderName: '怪物特性自动结算',
               senderRole: 'DM',
-              content: `💚【${active.name}】伤口迅速愈合，触发【再生】恢复 ${healed} 点生命值！`,
+              content: wasZero
+                ? `💚【${active.name}】倒地后断肢蠕动重连，触发【再生】从 0 HP 恢复 ${healed} 点生命值并重新站起！`
+                : `💚【${active.name}】伤口迅速愈合，触发【再生】恢复 ${healed} 点生命值！`,
             });
           }
         }
+      }
+
+      // V25: Trigger persistent MapHazardZones at start of combatant's turn (Spirit Guardians, Web, Grease, Wall of Fire, Silence)!
+      if ((room.battleMap.hazardZones || []).length > 0) {
+        triggerHazardZonesForCombatant(io, room, active, 'turn_start');
       }
 
       if (!active.isHidden) {
@@ -980,8 +1173,15 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         resetCombatantTurnEconomy(io, room, c);
       } else if (payload.kind === 'action') {
         c.turnEconomy.actions = Math.max(0, Math.min(5, c.turnEconomy.actions + d));
+        // V26.1: Slow spell (PHB p.277): creature can use EITHER an Action OR a Bonus Action on its turn, not both!
+        if (d < 0 && c.slowedActive) {
+          c.turnEconomy.bonusActions = 0;
+        }
       } else if (payload.kind === 'bonus') {
         c.turnEconomy.bonusActions = Math.max(0, Math.min(5, c.turnEconomy.bonusActions + d));
+        if (d < 0 && c.slowedActive) {
+          c.turnEconomy.actions = 0;
+        }
       } else if (payload.kind === 'reaction') {
         c.turnEconomy.reactions = Math.max(0, Math.min(3, c.turnEconomy.reactions + d));
       } else if (payload.kind === 'movement') {
@@ -1080,6 +1280,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           wildShapeForm: wsForm,
           customBuffs: sum?.customBuffs ? sum.customBuffs.map((b) => ({ ...b })) : [],
         };
+        if (m.characterSheet) {
+          syncCombatantSheetTraits(c, m.characterSheet);
+        }
         lastId = c.id;
         room.combat.combatants.push(c);
         appendLog(io, room, {
@@ -1107,6 +1310,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       combatantId: string;
       multiattackRemaining?: number;
       bonusLeveledSpellCast?: boolean;
+      actionLeveledSpellCast?: boolean;
       tempAcBonus?: number;
       disengaged?: boolean;
       recklessUntilNextTurn?: boolean;
@@ -1123,6 +1327,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
       if (payload.bonusLeveledSpellCast !== undefined) {
         c.bonusLeveledSpellCast = payload.bonusLeveledSpellCast;
+      }
+      if (payload.actionLeveledSpellCast !== undefined) {
+        c.actionLeveledSpellCast = payload.actionLeveledSpellCast;
       }
       if (payload.tempAcBonus !== undefined) {
         c.tempAcBonus = payload.tempAcBonus;
@@ -1644,6 +1851,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         const casterTok = findTokenForCombatant(c, room.battleMap.tokens);
         for (const pc of room.combat.combatants) {
           if (pc.type !== 'pc' || !pc.ownerClientId || (pc.hp ?? 0) <= 0) continue;
+          if (pc.surprised || pc.conditions.includes('受惊') || pc.slowedActive || pc.banished) continue;
           if (pc.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t))) continue;
           if ((pc.turnEconomy?.reactions ?? 1) <= 0) continue;
           let distFt: number | undefined;
@@ -1830,7 +2038,19 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
 
       if (target) {
         if (isTargetAllyOf(actor, target)) {
-          ack?.({ ok: false, error: '干扰攻击协助请锁定 5 尺内的敌对目标（或取消目标进行常规技能协助）' });
+          // V25: Help an ally's next ability/skill check -> grants Advantage on next check!
+          target.helpedCheckBy = { combatantId: actor.id, byName: actor.name };
+          broadcastCombat(io, room);
+          appendLog(io, room, {
+            id: `help-ally-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: actor.isHidden ? 'dm' : 'public',
+            senderName: '协助 (Help)',
+            senderRole: session.role,
+            content: `🤝【${actor.name}】协助了盟友【${target.name}】，赋予其下一次属性或技能检定自动【优势】！`,
+          });
+          ack?.({ ok: true });
           return;
         }
         if (target.type === 'monster' && isCombatantDead(target)) {
@@ -2201,10 +2421,19 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     }
   );
 
-  // 5e Standard Combat Action: Ready (marks readiedAction -> unlocks off-turn Reaction trigger!)
+  // 5e Standard Combat Action: Ready (marks readiedAction + triggerNote + optional readied leveled spell!)
   socket.on(
     'combat:ready-action',
-    (payload: { combatantId: string; triggerNote?: string }, ack?: (res: { ok: boolean }) => void) => {
+    (
+      payload: {
+        combatantId: string;
+        triggerNote?: string;
+        readiedSpellId?: string;
+        readiedSpellName?: string;
+        readiedSpellLevel?: number;
+      },
+      ack?: (res: { ok: boolean }) => void
+    ) => {
       const ctx = getAuthorizedRoom(socket);
       if (!ctx || !payload?.combatantId) {
         ack?.({ ok: false });
@@ -2221,7 +2450,14 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       actor.readiedAction = true;
+      actor.readiedTrigger = payload.triggerNote?.trim() || undefined;
+      actor.readiedSpellId = payload.readiedSpellId;
+      actor.readiedSpellLevel = payload.readiedSpellLevel;
       broadcastCombat(io, room);
+      const triggerPart = actor.readiedTrigger ? `（触发条件：${actor.readiedTrigger}）` : '';
+      const spellPart = payload.readiedSpellName
+        ? `【预备法术：${payload.readiedSpellName}${payload.readiedSpellLevel ? ` ${payload.readiedSpellLevel}环` : ''} · 已消耗法术位并维持专注】`
+        : '';
       appendLog(io, room, {
         id: `ready-${Date.now()}`,
         timestamp: Date.now(),
@@ -2229,7 +2465,338 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         visibility: actor.isHidden ? 'dm' : 'public',
         senderName: '预备动作 (Ready)',
         senderRole: session.role,
-        content: `⏳【${actor.name}】进入【预备动作】状态：他人回合内可点击「⚡ 触发预备攻击 [反应]」消耗反应出招！`,
+        content: `⏳【${actor.name}】进入【预备动作】状态${triggerPart}${spellPart}：触发时可消耗反应出招！`,
+      });
+      ack?.({ ok: true });
+    }
+  );
+
+  // V25: 5e Standard Combat Action: Search (Perception / Investigation vs hidden enemy hiddenStealth!)
+  socket.on(
+    'combat:search-action',
+    (
+      payload: { combatantId: string; skill: 'perception' | 'investigation'; bonus: number },
+      ack?: (res: { ok: boolean; total?: number; revealed?: string[] }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.combatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const actor = room.combat.combatants.find((x) => x.id === payload.combatantId);
+      if (!actor) {
+        ack?.({ ok: false });
+        return;
+      }
+      if (session.role !== 'DM' && actor.ownerClientId !== session.clientId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const adv: AdvantageMode = actor.helpedCheckBy ? 'advantage' : 'normal';
+      if (actor.helpedCheckBy) actor.helpedCheckBy = undefined;
+      const b = payload.bonus || 0;
+      const roll = rollDiceExpression(`1d20${b >= 0 ? `+${b}` : b}`, adv);
+      if (session.role === 'PL') {
+        applyPcHalflingLucky(room, roll, session.clientId, actor.name, 'public');
+      }
+      const skillLbl = payload.skill === 'investigation' ? '调查' : '察觉';
+      appendLog(io, room, {
+        id: `search-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'roll',
+        visibility: 'public',
+        senderName: actor.name,
+        senderRole: session.role,
+        title: `搜索动作 · ${skillLbl}检定`,
+        roll,
+      });
+
+      const revealed: string[] = [];
+      for (const other of room.combat.combatants) {
+        if (other.id === actor.id || isTargetAllyOf(actor, other)) continue;
+        if (other.hiddenStealth !== undefined && roll.total >= other.hiddenStealth) {
+          other.hiddenStealth = undefined;
+          if (other.isHidden && !other.conditions.includes('隐形')) {
+            other.isHidden = false;
+            const tok = findTokenForCombatant(other, room.battleMap.tokens);
+            if (tok && tok.isHidden) {
+              tok.isHidden = false;
+              broadcastMap(io, room);
+            }
+          }
+          revealed.push(other.name);
+        }
+      }
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `search-res-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '搜索结果',
+        senderRole: session.role,
+        content:
+          revealed.length > 0
+            ? `🔍【${actor.name}】敏锐搜索（${skillLbl} ${roll.total}），成功识破并暴露了潜伏者：${revealed.join('、')}！`
+            : `🔍【${actor.name}】仔细搜寻四周（${skillLbl} ${roll.total}），未发现潜藏在暗处的敌人。`,
+      });
+      ack?.({ ok: true, total: roll.total, revealed });
+    }
+  );
+
+  // V25: Free action to release an active Grapple (PHB p.195)
+  socket.on(
+    'combat:release-grapple',
+    (payload: { grapplerCombatantId: string }, ack?: (res: { ok: boolean; released?: string[] }) => void) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.grapplerCombatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const grappler = room.combat.combatants.find((x) => x.id === payload.grapplerCombatantId);
+      if (!grappler || (session.role !== 'DM' && grappler.ownerClientId !== session.clientId)) {
+        ack?.({ ok: false });
+        return;
+      }
+      const released: string[] = [];
+      for (const c of room.combat.combatants) {
+        if (c.grappledBy?.combatantId === grappler.id) {
+          c.grappledBy = undefined;
+          c.conditions = c.conditions.filter((t) => t !== '被擒抱');
+          syncMemberFromCombatant(io, room, c, { broadcast: false });
+          released.push(c.name);
+        }
+      }
+      if (released.length > 0) {
+        broadcastCombat(io, room);
+        broadcastMembers(io, room);
+        appendLog(io, room, {
+          id: `rel-grp-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '松开擒抱',
+          senderRole: session.role,
+          content: `✋【${grappler.name}】主动松开了对【${released.join('、')}】的擒抱。`,
+        });
+      }
+      ack?.({ ok: true, released });
+    }
+  );
+
+  // V25: 3rd-level Dispel Magic (auto-clears <= castLevel magical buffs/debuffs on target!)
+  socket.on(
+    'combat:cast-dispel-magic',
+    (
+      payload: {
+        casterCombatantId?: string;
+        casterName: string;
+        targetCombatantId: string;
+        castLevel: number;
+        spellAbilityMod: number;
+      },
+      ack?: (res: { ok: boolean; dispelled?: string[] }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.targetCombatantId) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const target = room.combat.combatants.find((x) => x.id === payload.targetCombatantId);
+      if (!target) {
+        ack?.({ ok: false });
+        return;
+      }
+      const dispelled: string[] = [];
+      const failedDispel: string[] = [];
+      const castLvl = Math.max(3, payload.castLevel || 3);
+      const abMod = Math.floor(payload.spellAbilityMod || 0);
+      const passesSpellCheck = (effectSpellLevel: number, effectLabel: string): boolean => {
+        if (effectSpellLevel <= castLvl) return true;
+        const dc = 10 + effectSpellLevel;
+        const chk = rollDiceExpression(`1d20${abMod >= 0 ? `+${abMod}` : abMod}`);
+        const ok = chk.total >= dc;
+        appendLog(io, room, {
+          id: `dispel-chk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: payload.casterName,
+          senderRole: session.role,
+          title: `解除魔法检定 · 驱散 ${effectSpellLevel} 环【${effectLabel}】(DC ${dc})`,
+          roll: chk,
+          meta: { dcTarget: dc, dcSuccess: ok },
+        });
+        if (!ok) failedDispel.push(`${effectLabel}(${effectSpellLevel}环未过DC ${dc})`);
+        return ok;
+      };
+
+      const magicalConds: ConditionTag[] = ['妖火', '祝福', '灾祸', '曳光', '隐形', '麻痹', '魅惑', '失明', '束缚'];
+      const keptConds: ConditionTag[] = [];
+      for (const cond of target.conditions) {
+        if (magicalConds.includes(cond)) {
+          dispelled.push(`状态【${cond}】`);
+          if (cond === '隐形') target.invisibilityKind = undefined;
+        } else {
+          keptConds.push(cond);
+        }
+      }
+      target.conditions = keptConds;
+      if (target.hasteActive && passesSpellCheck(3, '加速术')) {
+        target.hasteActive = false;
+        target.hasteLethargy = true;
+        dispelled.push('加速术');
+      }
+      if (target.slowedActive && passesSpellCheck(3, '缓慢术')) {
+        target.slowedActive = false;
+        dispelled.push('缓慢术');
+      }
+      if (target.banished && passesSpellCheck(4, '放逐术')) {
+        target.banished = false;
+        target.conditions = target.conditions.filter((c) => c !== '失能');
+        dispelled.push('放逐术');
+      }
+      if (target.wildShapeForm && passesSpellCheck(4, '变形术')) {
+        const oldName = target.wildShapeForm.name;
+        target.wildShapeForm = null;
+        const tok = findTokenForCombatant(target, room.battleMap.tokens);
+        if (tok && tok.sizeInCells !== 1) {
+          tok.sizeInCells = 1;
+          broadcastMap(io, room);
+        }
+        if (target.type === 'pc' && target.ownerClientId) {
+          const m = room.members[target.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:wild-shape-updated', { form: null });
+          }
+        }
+        dispelled.push(`变形术(${oldName})`);
+      }
+      if (target.spiritualWeaponActive && passesSpellCheck(target.spiritualWeaponActive.castLevel || 2, '灵体武器')) {
+        target.spiritualWeaponActive = undefined;
+        dispelled.push('灵体武器');
+      }
+      if (target.armorOfAgathys) {
+        target.armorOfAgathys = undefined;
+        dispelled.push('艾嘉西斯之铠');
+      }
+      if (target.customBuffs && target.customBuffs.length > 0) {
+        for (const b of target.customBuffs) dispelled.push(`增益【${b.name}】`);
+        target.customBuffs = [];
+      }
+      // Also dispel any persistent Map Hazard Zone anchored to or cast by the target!
+      const zones = room.battleMap.hazardZones || [];
+      const matchingZones = zones.filter(
+        (z) => z.attachedToCombatantId === target.id || z.casterCombatantId === target.id
+      );
+      if (matchingZones.length > 0) {
+        const removedIds = new Set<string>();
+        let removedSilence = false;
+        for (const z of matchingZones) {
+          const zLvl = z.kind === 'wall_of_fire' ? 4 : z.kind === 'spirit_guardians' || z.kind === 'hunger_of_hadar' ? 3 : 2;
+          if (passesSpellCheck(zLvl, z.name)) {
+            removedIds.add(z.id);
+            if (z.silences) removedSilence = true;
+            dispelled.push(`持续领域【${z.name}】`);
+          }
+        }
+        if (removedIds.size > 0) {
+          room.battleMap.hazardZones = zones.filter((z) => !removedIds.has(z.id));
+          broadcastMap(io, room);
+          if (removedSilence) resyncSilenceZones(io, room);
+        }
+      }
+      syncMemberFromCombatant(io, room, target);
+      if (target.type === 'pc' && target.ownerClientId) {
+        const m = room.members[target.ownerClientId];
+        if (m?.socketId) {
+          io.to(m.socketId).emit('character:buffs-synced', { customBuffs: [] });
+          io.to(m.socketId).emit('character:condition-delta', {
+            add: [],
+            remove: [...magicalConds, '失能'],
+            conditions: target.conditions,
+          });
+        }
+      }
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `dispel-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '解除魔法',
+        senderRole: session.role,
+        content:
+          dispelled.length > 0
+            ? `✨【${payload.casterName}】以 ${castLvl} 环施放【解除魔法】，成功驱散了【${target.name}】身上的：${dispelled.join('、')}${
+                failedDispel.length ? `（未驱散：${failedDispel.join('、')}）` : ''
+              }！`
+            : failedDispel.length > 0
+              ? `✨【${payload.casterName}】以 ${castLvl} 环施放【解除魔法】，未能驱散高环法术：${failedDispel.join('、')}。`
+              : `✨【${payload.casterName}】对【${target.name}】施放了【解除魔法】，目标身上当前没有可驱散的法术效果。`,
+      });
+      ack?.({ ok: true, dispelled });
+    }
+  );
+
+  // V25: 4th-level Polymorph (transforms willing or failed-save target into Beast form linked to concentration!)
+  socket.on(
+    'combat:cast-polymorph',
+    (
+      payload: {
+        casterCombatantId?: string;
+        casterName: string;
+        targetCombatantId: string;
+        beastForm: WildShapeFormState;
+      },
+      ack?: (res: { ok: boolean }) => void
+    ) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx || !payload?.targetCombatantId || !payload?.beastForm) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const target = room.combat.combatants.find((x) => x.id === payload.targetCombatantId);
+      if (!target) {
+        ack?.({ ok: false });
+        return;
+      }
+      target.wildShapeForm = { ...payload.beastForm };
+      const tok = findTokenForCombatant(target, room.battleMap.tokens);
+      if (tok && payload.beastForm.sizeInCells) {
+        tok.sizeInCells = payload.beastForm.sizeInCells;
+        broadcastMap(io, room);
+      }
+      if (payload.casterCombatantId) {
+        const caster = room.combat.combatants.find((x) => x.id === payload.casterCombatantId);
+        if (caster) {
+          clearConcentrationLinks(io, room, caster, '改施新专注法术【变形术】');
+          if (!caster.conditions.includes('专注')) {
+            caster.conditions = [...caster.conditions, '专注'];
+          }
+          caster.concentrationLinks = [{ targetCombatantId: target.id, condition: '变形' }];
+        }
+      }
+      syncMemberFromCombatant(io, room, target);
+      if (target.type === 'pc' && target.ownerClientId) {
+        const m = room.members[target.ownerClientId];
+        if (m?.socketId) {
+          io.to(m.socketId).emit('character:wild-shape-updated', { form: target.wildShapeForm });
+        }
+      }
+      broadcastCombat(io, room);
+      appendLog(io, room, {
+        id: `poly-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '变形术',
+        senderRole: session.role,
+        content: `🦖【${payload.casterName}】施放【变形术】，将【${target.name}】化身为【${payload.beastForm.name}】（独立野兽 HP ${payload.beastForm.hp}/${payload.beastForm.maxHp} · AC ${payload.beastForm.ac}）！`,
       });
       ack?.({ ok: true });
     }
@@ -2859,6 +3426,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           immunities?: string[];
           vulnerabilities?: string[];
           conditions?: ConditionTag[];
+          hiddenStealth?: number | null;
+          grappledBy?: { combatantId?: string; name: string; escapeDc: number } | null;
+          frightenedBy?: { combatantId: string; name: string } | null;
+          knockedOut?: boolean;
           customBuffs?: CustomBuff[];
           legendaryResistances?: { current: number; max: number };
           legendaryActions?: { current: number; max: number };
@@ -2897,17 +3468,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       if (p.tempAcBonus !== undefined) c.tempAcBonus = Math.floor(p.tempAcBonus);
       if (p.cover !== undefined) c.cover = p.cover;
       if (p.exhaustion !== undefined) {
-        c.exhaustion = Math.max(0, Math.min(6, Math.floor(p.exhaustion)));
-        if (c.exhaustion > 0 && !c.conditions.includes('力竭')) {
-          c.conditions = [...c.conditions, '力竭'];
-        } else if (c.exhaustion === 0) {
-          c.conditions = c.conditions.filter((t) => t !== '力竭');
-        }
+        applyExhaustionLevelEffects(io, room, c, p.exhaustion);
       }
       if (p.resistances !== undefined) c.resistances = p.resistances;
       if (p.immunities !== undefined) c.immunities = p.immunities;
       if (p.vulnerabilities !== undefined) c.vulnerabilities = p.vulnerabilities;
-      if (p.conditions !== undefined) c.conditions = p.conditions;
+      const wasConcentrating = c.conditions.includes('专注');
+      if (p.conditions !== undefined) {
+        c.conditions = p.conditions;
+        if (wasConcentrating && !c.conditions.includes('专注')) {
+          clearConcentrationLinks(io, room, c, 'DM 移除专注状态');
+        }
+      }
+      if (p.hiddenStealth !== undefined) c.hiddenStealth = p.hiddenStealth ?? undefined;
+      if (p.grappledBy !== undefined) c.grappledBy = p.grappledBy ?? undefined;
+      if (p.frightenedBy !== undefined) c.frightenedBy = p.frightenedBy ?? undefined;
+      if (p.knockedOut !== undefined) c.knockedOut = p.knockedOut;
       if (p.customBuffs !== undefined) c.customBuffs = p.customBuffs;
       if (p.legendaryResistances !== undefined) c.legendaryResistances = p.legendaryResistances;
       if (p.legendaryActions !== undefined) c.legendaryActions = p.legendaryActions;
@@ -3171,17 +3747,42 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
 
       if (payload.spellKind === 'absorb_elements') {
-        const refund = Math.floor((payload.damageAmount || 0) / 2);
-        if (caster && refund > 0) {
-          applyHpDeltaToCombatant(
-            io,
-            room,
-            caster,
-            refund,
-            `吸收元素减半抵消（${payload.damageType || '元素'}）`
-          );
-        } else if (caster) {
-          broadcastCombat(io, room);
+        let alreadyResistant = false;
+        if (caster && payload.damageType) {
+          const dtype = payload.damageType.trim();
+          const ownerM =
+            caster.type === 'pc' && caster.ownerClientId ? room.members[caster.ownerClientId] : undefined;
+          const racialRes = ownerM
+            ? getRacialResistances5e(
+                ownerM.characterSheet?.race || ownerM.characterSummary?.race,
+                ownerM.characterSheet?.featuresAndNotes
+              )
+            : [];
+          const existingRes = [
+            ...(caster.resistances || []),
+            ...racialRes,
+            ...((caster.customBuffs || []).flatMap((b) => b.resistances || [])),
+            ...(caster.absorbElementsResistance ? [caster.absorbElementsResistance] : []),
+          ];
+          alreadyResistant = existingRes.some((r) => dtype.includes(r) || r.includes(dtype));
+        }
+        // V26.1: PHB p.197 Resistance does NOT stack! Only refund half if caster did NOT already have resistance to this element.
+        const refund = alreadyResistant ? 0 : Math.floor((payload.damageAmount || 0) / 2);
+        if (caster) {
+          if (payload.damageType) {
+            caster.absorbElementsResistance = payload.damageType;
+          }
+          if (refund > 0) {
+            applyHpDeltaToCombatant(
+              io,
+              room,
+              caster,
+              refund,
+              `吸收元素减半抵消（${payload.damageType || '元素'}）`
+            );
+          } else {
+            broadcastCombat(io, room);
+          }
         }
         const extraDice = `${Math.max(1, payload.castLevel || 1)}d6`;
         appendLog(io, room, {
@@ -3191,7 +3792,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           visibility: 'public',
           senderName: '反应法术 · 吸收元素',
           senderRole: session.role,
-          content: `🌊【${payload.casterName}】以反应施放【吸收元素】，抵消一半${payload.damageType || '元素'}伤害（回复 +${refund} HP），下回合首次近战命中将额外附带 +${extraDice} ${payload.damageType || '元素'}伤害！`,
+          content: `🌊【${payload.casterName}】以反应施放【吸收元素】，获得持续至下回合开始的【${payload.damageType || '元素'}伤害抗性】${
+            alreadyResistant
+              ? '（已有同类抗性不叠加，仅蓄能元素伤害）'
+              : `（立即退血 +${refund} HP）`
+          }，下回合首次近战命中将额外造成独立 +${extraDice} ${payload.damageType || '元素'}伤害！`,
         });
         ack?.({ ok: true, refundedHp: refund });
         return;
@@ -3270,6 +3875,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             meta: { dcTarget: dc, dcSuccess: countered },
           });
         }
+        let cancelledBatches = 0;
+        if (countered) {
+          // V25: Actually cancel any pending SaveBatch initiated by the countered enemy caster!
+          cancelledBatches = cancelRecentSaveBatchesByCaster(io, room, payload.attackerName);
+        }
         appendLog(io, room, {
           id: `rx-cs-res-${Date.now()}`,
           timestamp: Date.now(),
@@ -3278,7 +3888,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           senderName: '反应法术 · 法术反制',
           senderRole: session.role,
           content: countered
-            ? `🚫【${payload.casterName}】以 ${castLvl} 环施放【法术反制】，成功彻底打断了【${payload.attackerName || '敌人'}】的 ${enemyLvl} 环法术！`
+            ? `🚫【${payload.casterName}】以 ${castLvl} 环施放【法术反制】，成功彻底打断了【${payload.attackerName || '敌人'}】的 ${enemyLvl} 环法术${cancelledBatches > 0 ? '（并自动中止其待结算豁免批次）' : ''}！`
             : `❌【${payload.casterName}】的【法术反制】未能压制【${payload.attackerName || '敌人'}】的 ${enemyLvl} 环法术，敌方法术照常生效！`,
         });
         ack?.({ ok: true, countered });
@@ -3377,6 +3987,94 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           content: `⚔️【${payload.casterName}】抓住【${payload.attackerName || '敌人'}】近战落空的破绽，消耗 1 反应与 1 枚卓越骰发动【反击 (Riposte)】！`,
         });
         ack?.({ ok: true });
+        return;
+      }
+
+      if (payload.spellKind === 'protection') {
+        if (caster) broadcastCombat(io, room);
+        const reroll = rollDiceExpression('1d20', 'normal');
+        const origTotal = payload.attackRollTotal ?? 15;
+        const targetAc = payload.targetAcBefore ?? 15;
+        // Estimate bonus from original roll (or treat reroll vs AC directly if lower)
+        const deflected = reroll.total < targetAc && origTotal >= targetAc;
+        appendLog(io, room, {
+          id: `rx-prot-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: payload.casterName,
+          senderRole: session.role,
+          title: `战斗风格 · 护卫（举盾施加劣势重骰 → 对抗 AC ${targetAc}）`,
+          roll: reroll,
+        });
+        appendLog(io, room, {
+          id: `rx-prot-res-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '战斗风格 · 护卫',
+          senderRole: session.role,
+          content: deflected
+            ? `🛡️【${payload.casterName}】以反应举盾掩护 5 尺内盟友，迫使【${payload.attackerName || '敌人'}】劣势重掷出 ${reroll.total}，成功偏折了这次攻击！`
+            : `🛡️【${payload.casterName}】举盾施展【护卫】迫使敌人劣势重掷（${reroll.total}），请 DM 按较低结果裁定命中！`,
+        });
+        ack?.({ ok: true, deflected });
+        return;
+      }
+
+      if (payload.spellKind === 'sentinel_strike') {
+        if (caster) broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `rx-sent-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '专长反应 · 哨兵',
+          senderRole: session.role,
+          content: `⚔️【${payload.casterName}】触发【哨兵】专长，抓住【${payload.attackerName || '敌人'}】攻击盟友的瞬间，消耗 1 反应发动近战反击！`,
+        });
+        ack?.({ ok: true });
+        return;
+      }
+
+      if (payload.spellKind === 'feather_fall') {
+        // V26.1: Actually refund fall damage & clear Prone on the falling ally!
+        const fallenTarget = payload.attackerCombatantId
+          ? room.combat.combatants.find((x) => x.id === payload.attackerCombatantId)
+          : caster;
+        const refunded = Math.max(0, Math.floor(payload.damageAmount || 0));
+        if (fallenTarget) {
+          if (refunded > 0) {
+            applyHpDeltaToCombatant(io, room, fallenTarget, refunded, '羽落术免除坠落伤害');
+          }
+          if (fallenTarget.conditions.includes('倒地')) {
+            fallenTarget.conditions = fallenTarget.conditions.filter((c) => c !== '倒地');
+            syncMemberFromCombatant(io, room, fallenTarget);
+            if (fallenTarget.type === 'pc' && fallenTarget.ownerClientId) {
+              const m = room.members[fallenTarget.ownerClientId];
+              if (m?.socketId) {
+                io.to(m.socketId).emit('character:condition-delta', {
+                  add: [],
+                  remove: ['倒地'],
+                  conditions: fallenTarget.conditions,
+                });
+              }
+            }
+          }
+        }
+        if (caster || fallenTarget) broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `rx-ff-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '反应法术 · 羽落术',
+          senderRole: session.role,
+          content: `🪶【${payload.casterName}】以反应施放【羽落术】，接住【${fallenTarget?.name || payload.attackerName || '坠落盟友'}】安全缓降${
+            refunded > 0 ? `（退回 ${refunded} 点坠落伤害并免除倒地）` : '（免受全部坠落伤害）'
+          }！`,
+        });
+        ack?.({ ok: true, refundedHp: refunded });
         return;
       }
 
@@ -3593,7 +4291,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       payload: {
         casterCombatantId?: string;
         spellName: string;
-        links: Array<{ targetCombatantId: string; condition: ConditionTag | '加速' }>;
+        links: Array<{ targetCombatantId: string; condition: ConditionTag | '加速' | '信仰护盾' }>;
         applyConditionsNow?: boolean;
         invisibilityKind?: 'normal' | 'greater';
       },
@@ -3629,7 +4327,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         for (const link of payload.links || []) {
           const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
           if (!tgt) continue;
-          if (link.condition === '加速') continue;
+          if (link.condition === '加速' || link.condition === '信仰护盾') continue;
           if (!tgt.conditions.includes(link.condition)) {
             tgt.conditions = [...tgt.conditions, link.condition];
           }
@@ -3717,6 +4415,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             payload.buff.resistances && payload.buff.resistances.length > 0
               ? payload.buff.resistances.filter(Boolean)
               : undefined,
+          vulnerabilities:
+            payload.buff.vulnerabilities && payload.buff.vulnerabilities.length > 0
+              ? payload.buff.vulnerabilities.filter(Boolean)
+              : undefined,
           attackAdvantage: payload.buff.attackAdvantage || undefined,
           saveAdvantage: payload.buff.saveAdvantage || undefined,
           durationMode: payload.buff.durationMode || 'permanent',
@@ -3734,6 +4436,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         if (cleanBuff.checkBonusExpr) parts.push(`检定${cleanBuff.checkBonusExpr}`);
         if (cleanBuff.acBonus) parts.push(`AC ${cleanBuff.acBonus > 0 ? `+${cleanBuff.acBonus}` : cleanBuff.acBonus}`);
         if (cleanBuff.resistances?.length) parts.push(`抗性:${cleanBuff.resistances.join('/')}`);
+        if (cleanBuff.vulnerabilities?.length) parts.push(`易伤:${cleanBuff.vulnerabilities.join('/')}`);
         if (cleanBuff.attackAdvantage) parts.push(cleanBuff.attackAdvantage === 'advantage' ? '攻击优势' : '攻击劣势');
         if (cleanBuff.saveAdvantage) parts.push(cleanBuff.saveAdvantage === 'advantage' ? '豁免优势' : '豁免劣势');
         const durText =
@@ -3795,6 +4498,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       if (!target) return;
       if (
         (target.hp ?? 0) <= 0 ||
+        target.surprised ||
+        target.conditions.includes('受惊') ||
+        target.slowedActive ||
         target.conditions.some((t) => INCAPACITATING_CONDITIONS.includes(t)) ||
         (target.turnEconomy?.reactions ?? 1) <= 0 ||
         (target.tempAcBonus || 0) >= 5

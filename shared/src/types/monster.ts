@@ -74,6 +74,8 @@ export interface MonsterRegenerationRule {
   amount: number;
   /** Damage types that suppress regeneration until end of monster's next turn (e.g. ['火焰', '强酸']) */
   suppressedBy: string[];
+  /** True for creatures like Troll (MM p.291) that die ONLY if they start their turn at 0 HP without regenerating */
+  revivesAtZero?: boolean;
 }
 
 export interface MonsterStatBlock {
