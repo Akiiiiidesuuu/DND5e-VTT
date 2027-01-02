@@ -23,17 +23,22 @@ import {
   calcTokenDistanceFt,
   calcTokenMoveCostFt,
   createDefaultTurnEconomy,
+  FACTION_META,
   findCombatantForToken,
   findSrdMonsterById,
   findTokenForCombatant,
+  getEffectiveFaction,
   HEALTH_TIER_META,
   isCombatantDead,
+  isCombatantHostileToParty,
   isTargetAllyOf,
   isTokenInsideAoeTemplate,
   resolveMonsterStatBlock,
   type AmbientLightLevel,
   type AoeTemplateGeometry,
+  type FactionType,
   type MapToken,
+  type MapWallKind,
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -49,7 +54,9 @@ type MapTool =
   | 'fog-reveal'
   | 'fog-hide'
   | 'terrain-add'
-  | 'terrain-erase';
+  | 'terrain-erase'
+  | 'wall-draw'
+  | 'trap-place';
 
 type RulerShape = 'distance' | 'sphere' | 'cone' | 'cube' | 'line';
 
@@ -93,6 +100,22 @@ export const BattleMapCanvas: React.FC = () => {
   const [drawColor, setDrawColor] = useState('#f59e0b');
   const [brushRadius, setBrushRadius] = useState(1);
   const [activeStroke, setActiveStroke] = useState<Array<{ x: number; y: number }> | null>(null);
+  const [wallDraftKind, setWallDraftKind] = useState<MapWallKind>('wall');
+  const [wallDrawingLine, setWallDrawingLine] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  const [trapDraft, setTrapDraft] = useState({
+    name: '隐蔽落石陷阱',
+    detectDc: 14,
+    disarmDc: 14,
+    saveAbility: 'dex' as 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha',
+    saveDc: 13,
+    damageExpr: '2d6',
+    damageType: '穿刺',
+  });
   const paintActiveRef = useRef(false);
   const paintedCellsRef = useRef<Set<string>>(new Set());
   const [companionMenuOpen, setCompanionMenuOpen] = useState(false);
@@ -476,6 +499,48 @@ export const BattleMapCanvas: React.FC = () => {
       return;
     }
 
+    if (role === 'DM' && tool === 'wall-draw' && e.button === 0) {
+      e.preventDefault();
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const sx = snapToGrid ? Math.round(pt.x / gridSize) * gridSize : Math.round(pt.x);
+      const sy = snapToGrid ? Math.round(pt.y / gridSize) * gridSize : Math.round(pt.y);
+      setWallDrawingLine({ x1: sx, y1: sy, x2: sx, y2: sy });
+      return;
+    }
+
+    if (role === 'DM' && tool === 'trap-place' && e.button === 0) {
+      e.preventDefault();
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const tx = snapToGrid ? Math.floor(pt.x / gridSize) * gridSize + gridSize / 2 : Math.round(pt.x);
+      const ty = snapToGrid ? Math.floor(pt.y / gridSize) * gridSize + gridSize / 2 : Math.round(pt.y);
+      socket.emit(
+        'map:upsert-trap',
+        {
+          trap: {
+            name: trapDraft.name || '隐藏陷阱',
+            x: Math.round(tx),
+            y: Math.round(ty),
+            radiusCells: 0.7,
+            detectDc: trapDraft.detectDc,
+            disarmDc: trapDraft.disarmDc,
+            saveAbility: trapDraft.saveAbility,
+            saveDc: trapDraft.saveDc,
+            damageExpr: trapDraft.damageExpr,
+            damageType: trapDraft.damageType,
+            saveHalfOnSuccess: true,
+            revealed: false,
+            oneShot: true,
+          },
+        },
+        (res: { ok: boolean }) => {
+          if (res?.ok) {
+            pushToast(`💣 已埋设隐藏陷阱【${trapDraft.name}】（仅 DM 可见，PL 踩中自动提醒）！`, 'gold');
+          }
+        }
+      );
+      return;
+    }
+
     if (
       role === 'DM' &&
       e.button === 0 &&
@@ -602,6 +667,14 @@ export const BattleMapCanvas: React.FC = () => {
           });
         }
       }
+      return;
+    }
+
+    if (wallDrawingLine) {
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const sx = snapToGrid ? Math.round(pt.x / gridSize) * gridSize : Math.round(pt.x);
+      const sy = snapToGrid ? Math.round(pt.y / gridSize) * gridSize : Math.round(pt.y);
+      setWallDrawingLine((prev) => (prev ? { ...prev, x2: sx, y2: sy } : null));
       return;
     }
 
@@ -732,6 +805,18 @@ export const BattleMapCanvas: React.FC = () => {
       }
       setDraggingToken(null);
     }
+    if (wallDrawingLine) {
+      if (Math.hypot(wallDrawingLine.x2 - wallDrawingLine.x1, wallDrawingLine.y2 - wallDrawingLine.y1) >= 12) {
+        socket.emit('map:add-wall', {
+          x1: wallDrawingLine.x1,
+          y1: wallDrawingLine.y1,
+          x2: wallDrawingLine.x2,
+          y2: wallDrawingLine.y2,
+          kind: wallDraftKind,
+        });
+      }
+      setWallDrawingLine(null);
+    }
     if (activeStroke) {
       if (activeStroke.length >= 2) {
         socket.emit('map:add-drawing', { color: drawColor, width: 3, points: activeStroke });
@@ -772,13 +857,15 @@ export const BattleMapCanvas: React.FC = () => {
       return;
     }
 
-    // Pass through to canvas when using drawing, fog, terrain, ping, or pan tools
+    // Pass through to canvas when using drawing, fog, terrain, wall, trap, ping, or pan tools
     if (
       tool === 'draw' ||
       tool === 'fog-reveal' ||
       tool === 'fog-hide' ||
       tool === 'terrain-add' ||
       tool === 'terrain-erase' ||
+      tool === 'wall-draw' ||
+      tool === 'trap-place' ||
       tool === 'ping' ||
       tool === 'pan'
     ) {
@@ -1152,7 +1239,9 @@ export const BattleMapCanvas: React.FC = () => {
             (tool === 'fog-reveal' ||
               tool === 'fog-hide' ||
               tool === 'terrain-add' ||
-              tool === 'terrain-erase') && (
+              tool === 'terrain-erase' ||
+              tool === 'wall-draw' ||
+              tool === 'trap-place') && (
               <div className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-950/35 px-2 py-0.5 text-[11px] text-purple-200">
                 <span className="font-bold">
                   {tool === 'fog-reveal'
@@ -1161,23 +1250,42 @@ export const BattleMapCanvas: React.FC = () => {
                       ? '🌫️ 涂抹迷雾'
                       : tool === 'terrain-add'
                         ? '⛰️ 绘制困难地形'
-                        : '⛰️ 擦除困难地形'}
+                        : tool === 'terrain-erase'
+                          ? '⛰️ 擦除困难地形'
+                          : tool === 'wall-draw'
+                            ? `🧱 绘制${
+                                wallDraftKind === 'wall'
+                                  ? '实心墙体'
+                                  : wallDraftKind === 'door'
+                                    ? '普通门'
+                                    : wallDraftKind === 'locked_door'
+                                      ? '上锁门'
+                                      : '暗门'
+                              }（拖拽画线）`
+                            : `💣 埋设陷阱：${trapDraft.name}（左键点击落点）`}
                 </span>
-                <span>笔刷</span>
-                {[1, 2, 3].map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setBrushRadius(r)}
-                    className={`rounded px-1.5 py-0.5 font-mono ${
-                      brushRadius === r
-                        ? 'bg-gold-500 text-obsidian-950 font-bold'
-                        : 'bg-obsidian-900 text-slate-300'
-                    }`}
-                  >
-                    {r}
-                  </button>
-                ))}
+                {(tool === 'fog-reveal' ||
+                  tool === 'fog-hide' ||
+                  tool === 'terrain-add' ||
+                  tool === 'terrain-erase') && (
+                  <>
+                    <span>笔刷</span>
+                    {[1, 2, 3].map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setBrushRadius(r)}
+                        className={`rounded px-1.5 py-0.5 font-mono ${
+                          brushRadius === r
+                            ? 'bg-gold-500 text-obsidian-950 font-bold'
+                            : 'bg-obsidian-900 text-slate-300'
+                        }`}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setTool('select')}
@@ -1422,6 +1530,151 @@ export const BattleMapCanvas: React.FC = () => {
                         全图遮蔽
                       </button>
                     </div>
+                    <label className="flex cursor-pointer items-center justify-between rounded bg-obsidian-900/90 px-2 py-1 text-[10px] text-sky-200">
+                      <span>👁️ 玩家移动自动揭雾（受墙门遮挡）</span>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(battleMap?.autoFogVision)}
+                        onChange={(e) =>
+                          socket.emit('map:set-auto-fog-vision', { enabled: e.target.checked })
+                        }
+                        className="accent-sky-400"
+                      />
+                    </label>
+                  </div>
+
+                  {/* V27: Tactical Walls & Doors */}
+                  <div className="space-y-1.5 border-t border-obsidian-800 pt-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-slate-200">🧱 墙体与门</span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {(battleMap?.walls || []).length} 段
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 text-[10px]">
+                      {(
+                        [
+                          ['wall', '🧱 画墙体'],
+                          ['door', '🚪 普通门'],
+                          ['locked_door', '🔒 上锁门'],
+                          ['secret_door', '🔮 暗门'],
+                        ] as Array<[MapWallKind, string]>
+                      ).map(([wk, lbl]) => (
+                        <button
+                          key={wk}
+                          type="button"
+                          onClick={() => {
+                            setWallDraftKind(wk);
+                            setTool('wall-draw');
+                            setLayerMenuOpen(false);
+                          }}
+                          className="rounded bg-obsidian-850 px-2 py-1 text-slate-200 hover:bg-obsidian-800"
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    {(battleMap?.walls || []).length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => socket.emit('map:clear-walls')}
+                        className="w-full rounded bg-obsidian-900 py-1 text-[10px] text-rose-300 hover:bg-obsidian-800"
+                      >
+                        清空全部墙体与门
+                      </button>
+                    )}
+                  </div>
+
+                  {/* V27: Secret Map Traps */}
+                  <div className="space-y-1.5 border-t border-obsidian-800 pt-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-rose-200">💣 隐藏陷阱</span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {(battleMap?.traps || []).length} 处
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 text-[10px]">
+                      <input
+                        type="text"
+                        value={trapDraft.name}
+                        onChange={(e) => setTrapDraft((p) => ({ ...p, name: e.target.value }))}
+                        placeholder="陷阱名称"
+                        className="col-span-2 rounded border border-obsidian-700 bg-obsidian-900 px-1.5 py-1 text-slate-100"
+                      />
+                      <label className="flex items-center justify-between rounded bg-obsidian-900 px-1.5 py-0.5 text-slate-400">
+                        察觉DC
+                        <input
+                          type="number"
+                          value={trapDraft.detectDc}
+                          onChange={(e) =>
+                            setTrapDraft((p) => ({ ...p, detectDc: Number(e.target.value) || 14 }))
+                          }
+                          className="w-10 bg-transparent text-right font-mono text-gold-300 focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between rounded bg-obsidian-900 px-1.5 py-0.5 text-slate-400">
+                        豁免DC
+                        <input
+                          type="number"
+                          value={trapDraft.saveDc}
+                          onChange={(e) =>
+                            setTrapDraft((p) => ({ ...p, saveDc: Number(e.target.value) || 13 }))
+                          }
+                          className="w-10 bg-transparent text-right font-mono text-rose-300 focus:outline-none"
+                        />
+                      </label>
+                      <input
+                        type="text"
+                        value={trapDraft.damageExpr}
+                        onChange={(e) => setTrapDraft((p) => ({ ...p, damageExpr: e.target.value }))}
+                        placeholder="伤害 如 2d6"
+                        className="rounded border border-obsidian-700 bg-obsidian-900 px-1.5 py-1 font-mono text-amber-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTool('trap-place');
+                          setLayerMenuOpen(false);
+                        }}
+                        className="rounded bg-crimson-800/80 px-2 py-1 font-bold text-rose-100 hover:bg-crimson-700"
+                      >
+                        💣 地图埋设
+                      </button>
+                    </div>
+                    {(battleMap?.traps || []).length > 0 && (
+                      <div className="space-y-1">
+                        {(battleMap?.traps || []).map((tr) => (
+                          <div
+                            key={tr.id}
+                            className="flex items-center justify-between gap-1 rounded bg-obsidian-900 px-2 py-1 text-[10px]"
+                          >
+                            <span className="truncate text-rose-200">
+                              {tr.disarmed ? '🔧' : tr.revealed ? '👁️' : '💣'} {tr.name}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {!tr.disarmed && (
+                                <button
+                                  type="button"
+                                  onClick={() => socket.emit('map:trigger-trap', { trapId: tr.id })}
+                                  className="rounded bg-crimson-900/70 px-1 text-rose-200 hover:bg-crimson-700"
+                                  title="立即触发"
+                                >
+                                  触发
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => socket.emit('map:remove-trap', { trapId: tr.id })}
+                                className="text-slate-400 hover:text-rose-300"
+                                title="删除陷阱"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-1.5 border-t border-obsidian-800 pt-2">
@@ -1841,9 +2094,10 @@ export const BattleMapCanvas: React.FC = () => {
             const linkedCmbForStyle = findCombatantForToken(token, combat.combatants);
             const isDeadMonster = Boolean(
               linkedCmbForStyle &&
-                linkedCmbForStyle.type === 'monster' &&
+                linkedCmbForStyle.type !== 'pc' &&
                 isCombatantDead(linkedCmbForStyle)
             );
+            const effTokFaction = getEffectiveFaction(linkedCmbForStyle || token);
             const hasFaerieFire = Boolean(linkedCmbForStyle?.conditions?.includes('妖火'));
             const isInvisibleGhost = Boolean(
               linkedCmbForStyle?.conditions?.includes('隐形') && !hasFaerieFire
@@ -1866,6 +2120,8 @@ export const BattleMapCanvas: React.FC = () => {
                   tool === 'fog-hide' ||
                   tool === 'terrain-add' ||
                   tool === 'terrain-erase' ||
+                  tool === 'wall-draw' ||
+                  tool === 'trap-place' ||
                   tool === 'ping' ||
                   tool === 'pan'
                     ? 'pointer-events-none'
@@ -1881,11 +2137,9 @@ export const BattleMapCanvas: React.FC = () => {
                           ? 'border-fuchsia-300 ring-2 ring-fuchsia-400/75'
                           : token.kind === 'PC'
                             ? 'border-gold-300 shadow-gold'
-                            : token.kind === 'Monster'
-                              ? 'border-rose-400'
-                              : token.kind === 'Companion'
-                                ? 'border-purple-400'
-                                : 'border-sky-300'
+                            : token.kind === 'Companion'
+                              ? 'border-purple-400'
+                              : FACTION_META[effTokFaction].tokenBorderClass
                 } ${isDragging ? 'z-30 ring-4 ring-gold-400/50' : 'z-10 hover:z-20'}`}
               >
                 <div
@@ -1927,6 +2181,16 @@ export const BattleMapCanvas: React.FC = () => {
                     className="pointer-events-none absolute -top-3.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border border-sky-400/70 bg-sky-950/95 px-1.5 py-0.2 font-mono text-[9px] font-bold text-sky-200 shadow"
                   >
                     🪽{token.elevationFt}尺
+                  </span>
+                )}
+
+                {/* V28: Mounted Badge */}
+                {token.mountedOnTokenId && (
+                  <span
+                    title="骑乘状态（移动坐骑将自动携带骑手，右键可下马）"
+                    className="pointer-events-none absolute -bottom-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-amber-400/80 bg-amber-950/95 text-[10px] shadow"
+                  >
+                    🐴
                   </span>
                 )}
 
@@ -2518,6 +2782,161 @@ export const BattleMapCanvas: React.FC = () => {
           )}
 
           {/* 5ft Distance & Free Geometry Ruler SVG Overlay */}
+          {/* V27: Tactical Walls & Clickable Doors SVG Layer */}
+          {((battleMap?.walls && battleMap.walls.length > 0) || wallDrawingLine) && (
+            <svg
+              width={WORLD_W}
+              height={WORLD_H}
+              className="pointer-events-none absolute inset-0 z-20"
+            >
+              {(battleMap?.walls || []).map((w) => {
+                const isDoor = w.kind !== 'wall';
+                const strokeColor = w.isForceWall
+                  ? '#38bdf8'
+                  : w.kind === 'wall'
+                    ? '#94a3b8'
+                    : w.kind === 'locked_door'
+                      ? '#f59e0b'
+                      : w.kind === 'secret_door'
+                        ? '#c084fc'
+                        : '#d97706';
+                const midX = (w.x1 + w.x2) / 2;
+                const midY = (w.y1 + w.y2) / 2;
+                return (
+                  <g key={w.id}>
+                    {w.isForceWall && (
+                      <line
+                        x1={w.x1}
+                        y1={w.y1}
+                        x2={w.x2}
+                        y2={w.y2}
+                        stroke="#818cf8"
+                        strokeWidth={12}
+                        strokeLinecap="round"
+                        opacity={0.35}
+                      />
+                    )}
+                    <line
+                      x1={w.x1}
+                      y1={w.y1}
+                      x2={w.x2}
+                      y2={w.y2}
+                      stroke={strokeColor}
+                      strokeWidth={w.isOpen ? 3 : 6}
+                      strokeLinecap="round"
+                      strokeDasharray={
+                        w.isForceWall
+                          ? '10 5'
+                          : w.isOpen || w.kind === 'secret_door'
+                            ? '8 6'
+                            : undefined
+                      }
+                      opacity={w.isOpen ? 0.4 : 0.92}
+                    />
+                    {isDoor && (
+                      <g
+                        transform={`translate(${midX}, ${midY})`}
+                        className="pointer-events-auto cursor-pointer"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          socket.emit('map:toggle-door', { wallId: w.id });
+                        }}
+                        onContextMenu={(ev) => {
+                          if (role !== 'DM') return;
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          socket.emit('map:remove-wall', { wallId: w.id });
+                        }}
+                      >
+                        <circle
+                          r={12}
+                          fill={w.isOpen ? '#064e3b' : '#1e1b2e'}
+                          stroke={strokeColor}
+                          strokeWidth={2}
+                        />
+                        <text
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize={11}
+                          fill="#f8fafc"
+                        >
+                          {w.isOpen ? '🔓' : w.kind === 'locked_door' ? '🔒' : w.kind === 'secret_door' ? '🔮' : '🚪'}
+                        </text>
+                      </g>
+                    )}
+                    {!isDoor && role === 'DM' && (
+                      <line
+                        x1={w.x1}
+                        y1={w.y1}
+                        x2={w.x2}
+                        y2={w.y2}
+                        stroke="transparent"
+                        strokeWidth={14}
+                        className="pointer-events-auto cursor-pointer"
+                        onContextMenu={(ev) => {
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          socket.emit('map:remove-wall', { wallId: w.id });
+                        }}
+                      />
+                    )}
+                  </g>
+                );
+              })}
+              {wallDrawingLine && (
+                <line
+                  x1={wallDrawingLine.x1}
+                  y1={wallDrawingLine.y1}
+                  x2={wallDrawingLine.x2}
+                  y2={wallDrawingLine.y2}
+                  stroke="#facc15"
+                  strokeWidth={5}
+                  strokeDasharray="6 4"
+                  strokeLinecap="round"
+                />
+              )}
+            </svg>
+          )}
+
+          {/* V27: Secret Map Traps Layer (DM sees all; PL only sees revealed traps) */}
+          {(battleMap?.traps || []).map((tr) => {
+            if (role !== 'DM' && !tr.revealed) return null;
+            const radPx = Math.max(0.45, tr.radiusCells || 0.7) * gridSize;
+            return (
+              <div
+                key={tr.id}
+                style={{
+                  left: tr.x,
+                  top: tr.y,
+                  width: radPx * 2,
+                  height: radPx * 2,
+                  transform: 'translate(-50%, -50%)',
+                }}
+                onClick={(ev) => {
+                  if (role !== 'DM') return;
+                  ev.stopPropagation();
+                  if (!tr.disarmed) {
+                    socket.emit('map:trigger-trap', { trapId: tr.id });
+                  }
+                }}
+                title={`${tr.name} · 察觉 DC ${tr.detectDc} · 解除 DC ${tr.disarmDc}${
+                  tr.damageExpr ? ` · ${tr.damageExpr} ${tr.damageType || '穿刺'}` : ''
+                }${role === 'DM' ? '（点击触发）' : ''}`}
+                className={`absolute z-15 flex items-center justify-center rounded-full border-2 border-dashed text-xs font-bold shadow ${
+                  role === 'DM' ? 'cursor-pointer' : 'pointer-events-none'
+                } ${
+                  tr.disarmed
+                    ? 'border-emerald-400/60 bg-emerald-950/35 text-emerald-300'
+                    : tr.revealed
+                      ? 'border-rose-400 bg-crimson-950/45 text-rose-200'
+                      : 'border-amber-400/75 bg-amber-950/35 text-amber-200 opacity-80'
+                }`}
+              >
+                <span className="select-none">{tr.disarmed ? '🔧' : '💣'}</span>
+              </div>
+            );
+          })}
+
           {ruler && rulerStats && (
             <svg
               width={WORLD_W}
@@ -2682,6 +3101,63 @@ export const BattleMapCanvas: React.FC = () => {
 
           {role === 'DM' && (
             <>
+              <div className="mt-1 border-t border-obsidian-800 px-2 py-1">
+                <div className="mb-1 text-[10px] font-bold text-slate-400">
+                  阵营态度{contextMenu.token.factionGroup ? ` · ${contextMenu.token.factionGroup}` : ''}
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {(['ally', 'neutral', 'hostile', 'third_party'] as FactionType[]).map((fac) => {
+                    const fm = FACTION_META[fac];
+                    const curFac = getEffectiveFaction(
+                      findCombatantForToken(contextMenu.token, combat.combatants) || contextMenu.token
+                    );
+                    return (
+                      <button
+                        key={fac}
+                        type="button"
+                        onClick={() => {
+                          socket.emit('combat:set-faction', {
+                            tokenId: contextMenu.token.id,
+                            faction: fac,
+                            joinInitiative: fac === 'hostile' || fac === 'third_party',
+                          });
+                          setContextMenu(null);
+                        }}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                          curFac === fac
+                            ? fm.badgeClass
+                            : 'border-obsidian-800 bg-obsidian-950 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {fm.emoji} {fm.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const grp = window.prompt(
+                      `为【${contextMenu.token.name}】设置阵营分组名（如：城镇卫兵、散塔林会，用于一键同组翻脸）：`,
+                      contextMenu.token.factionGroup || ''
+                    );
+                    if (grp !== null) {
+                      const curFac = getEffectiveFaction(
+                        findCombatantForToken(contextMenu.token, combat.combatants) || contextMenu.token
+                      );
+                      socket.emit('combat:set-faction', {
+                        tokenId: contextMenu.token.id,
+                        faction: curFac,
+                        factionGroup: grp.trim(),
+                      });
+                    }
+                    setContextMenu(null);
+                  }}
+                  className="mt-1 w-full rounded bg-obsidian-950 px-2 py-1 text-[10px] text-amber-200 hover:bg-obsidian-800"
+                >
+                  🏷️ 设置阵营分组
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -2906,6 +3382,93 @@ export const BattleMapCanvas: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* V28: Mounted Combat (Mount / Dismount) in Token Context Menu */}
+          {(() => {
+            const tok = contextMenu.token;
+            const myPcTok = battleMap?.tokens.find(
+              (t) => t.kind === 'PC' && t.ownerClientId === clientId
+            );
+            const canControlTok = role === 'DM' || tok.ownerClientId === clientId;
+            if (tok.mountedOnTokenId && canControlTok) {
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    socket.emit(
+                      'token:mount-toggle',
+                      { riderTokenId: tok.id, mountTokenId: null },
+                      (res: { ok: boolean; error?: string }) => {
+                        if (!res?.ok && res?.error) pushToast(`🚫 ${res.error}`, 'error');
+                      }
+                    );
+                    setContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-amber-200 hover:bg-amber-900/40"
+                >
+                  🚶 下马（消耗半速）
+                </button>
+              );
+            }
+            // Right-clicked a Mount while user's PC token is within 5ft
+            if (
+              tok.kind === 'Companion' &&
+              tok.companionKind === 'mount' &&
+              myPcTok &&
+              !myPcTok.mountedOnTokenId &&
+              battleMap
+            ) {
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    socket.emit(
+                      'token:mount-toggle',
+                      { riderTokenId: myPcTok.id, mountTokenId: tok.id },
+                      (res: { ok: boolean; error?: string }) => {
+                        if (!res?.ok && res?.error) pushToast(`🚫 ${res.error}`, 'error');
+                      }
+                    );
+                    setContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-amber-200 hover:bg-amber-900/40"
+                >
+                  🐴 骑乘此坐骑（5 尺内）
+                </button>
+              );
+            }
+            // Right-clicked a PC token while a nearby Mount token is within 5ft
+            if (tok.kind === 'PC' && !tok.mountedOnTokenId && canControlTok && battleMap) {
+              const nearbyMount = battleMap.tokens.find(
+                (m) =>
+                  m.id !== tok.id &&
+                  m.kind === 'Companion' &&
+                  m.companionKind === 'mount' &&
+                  calcTokenDistanceFt(tok, m, battleMap.gridSize) <= 5
+              );
+              if (nearbyMount) {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      socket.emit(
+                        'token:mount-toggle',
+                        { riderTokenId: tok.id, mountTokenId: nearbyMount.id },
+                        (res: { ok: boolean; error?: string }) => {
+                          if (!res?.ok && res?.error) pushToast(`🚫 ${res.error}`, 'error');
+                        }
+                      );
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-amber-200 hover:bg-amber-900/40"
+                  >
+                    🐴 上马骑乘【{nearbyMount.name}】
+                  </button>
+                );
+              }
+            }
+            return null;
+          })()}
 
           {(role === 'DM' || contextMenu.token.ownerClientId === clientId) && (
             <button

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BellRing,
   BookOpen,
+  Compass,
   Crown,
   Map as MapIcon,
   PanelLeftClose,
@@ -28,6 +29,7 @@ import { DmBuffModal } from '../components/dm/DmBuffModal';
 import { DmOverrideModal } from '../components/dm/DmOverrideModal';
 import { DmPlayerSheetModal } from '../components/dm/DmPlayerSheetModal';
 import { DmToolboxModal } from '../components/dm/DmToolboxModal';
+import { PartyHubModal } from '../components/party/PartyHubModal';
 import { RoomSettingsModal } from '../components/dm/RoomSettingsModal';
 import { CombatTurnDock } from '../components/combat/CombatTurnDock';
 import { ReactionOverlayBanner } from '../components/combat/ReactionOverlayBanner';
@@ -41,10 +43,14 @@ export const TablePage: React.FC = () => {
     setCharacterDrawerOpen,
     setRequestCheckModalOpen,
     setDmToolboxOpen,
+    setPartyHubOpen,
+    containers,
     gameClock,
     ambientAudio,
     localAudioMuted,
     setLocalAudioMuted,
+    localSfxMuted,
+    setLocalSfxMuted,
   } = useVttStore();
 
   useEffect(() => {
@@ -198,6 +204,34 @@ export const TablePage: React.FC = () => {
               </span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => setPartyHubOpen(true)}
+              title="冒险志：商店与战利品宝箱、任务板与 NPC 态度档案、战报 MVP 与一键导出"
+              className="relative inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-obsidian-950 px-2.5 py-1.5 text-xs font-bold text-emerald-200 transition hover:border-emerald-400 hover:text-emerald-100"
+            >
+              <Compass className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span>冒险志</span>
+              {containers.length > 0 && (
+                <span className="rounded-full bg-gold-400 px-1 text-[9px] font-extrabold text-obsidian-950">
+                  {containers.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLocalSfxMuted(!localSfxMuted)}
+              title={localSfxMuted ? '交互音效已静音（点击开启掷骰/回合提示音）' : '交互音效已开启（点击静音）'}
+              className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-bold transition ${
+                localSfxMuted
+                  ? 'border-obsidian-700 bg-obsidian-950 text-slate-500'
+                  : 'border-gold-500/40 bg-obsidian-950 text-gold-300 hover:border-gold-400'
+              }`}
+            >
+              {localSfxMuted ? '🔕' : '🔔'}
+            </button>
+
             {ambientAudio.playing && ambientAudio.presetId !== 'none' && (
               <button
                 type="button"
@@ -290,6 +324,7 @@ export const TablePage: React.FC = () => {
       <DmBuffModal />
       <DmPlayerSheetModal />
       <DmToolboxModal />
+      <PartyHubModal />
       <RoomSettingsModal />
     </div>
   );

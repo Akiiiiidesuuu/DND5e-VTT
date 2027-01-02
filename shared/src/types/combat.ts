@@ -3,6 +3,38 @@ import type { MonsterStatBlock, TurnEconomy } from './monster.js';
 
 export type HealthTier = 'healthy' | 'injured' | 'bloodied' | 'critical' | 'dead';
 export type CoverLevel = 'none' | 'half' | 'three_quarters' | 'total';
+/** V27: Unit Faction / Attitude ('ally' = party friendly, 'neutral' = non-hostile bystander until provoked, 'hostile' = enemy, 'third_party' = hostile to both) */
+export type FactionType = 'ally' | 'neutral' | 'hostile' | 'third_party';
+
+export const FACTION_META: Record<
+  FactionType,
+  { label: string; emoji: string; badgeClass: string; tokenBorderClass: string }
+> = {
+  ally: {
+    label: '友方',
+    emoji: '🟢',
+    badgeClass: 'border-emerald-500/50 bg-emerald-950/70 text-emerald-200',
+    tokenBorderClass: 'border-emerald-400',
+  },
+  neutral: {
+    label: '中立',
+    emoji: '🟡',
+    badgeClass: 'border-amber-400/55 bg-amber-950/70 text-amber-200',
+    tokenBorderClass: 'border-amber-300',
+  },
+  hostile: {
+    label: '敌对',
+    emoji: '🔴',
+    badgeClass: 'border-rose-500/55 bg-crimson-950/80 text-rose-200',
+    tokenBorderClass: 'border-rose-400',
+  },
+  third_party: {
+    label: '第三方',
+    emoji: '🟣',
+    badgeClass: 'border-purple-400/55 bg-purple-950/75 text-purple-200',
+    tokenBorderClass: 'border-purple-400',
+  },
+};
 
 export type ConditionTag =
   | '专注'
@@ -64,6 +96,10 @@ export interface Combatant {
   id: string;
   name: string;
   type: 'pc' | 'npc' | 'monster';
+  /** V27: Dynamic Faction / Attitude (defaults: pc -> 'ally', npc -> 'neutral', monster -> 'hostile') */
+  faction?: FactionType;
+  /** V27: Optional group tag (e.g. '城镇卫兵', '散塔林会') for one-click group hostility switching */
+  factionGroup?: string;
   ownerClientId?: string;
   entityId?: string;
   initiative: number | null;
@@ -164,7 +200,17 @@ export interface Combatant {
   hasSentinelFeat?: boolean;
   hasPamFeat?: boolean;
   hasHeavyArmorMaster?: boolean;
+  hasMobileFeat?: boolean;
+  hasShieldMasterFeat?: boolean;
   isBarbarian11Plus?: boolean;
+  /** V28: Targets attacked in melee this turn by a PC with Mobile feat (cannot make OA against mover) */
+  mobileAttackedTargetIds?: string[];
+  /** V28: True when combatant took Dash this turn (for Mobile feat ignore difficult terrain) */
+  dashedThisTurn?: boolean;
+  /** V28: Basilisk/Medusa 2-stage petrification tracker (1 = Restrained, 2 = Petrified) */
+  petrificationStage?: number;
+  /** V28: Water Elemental Freeze (-20ft speed until end of next turn after taking Cold damage) */
+  waterElementalFrozen?: boolean;
   /** True when Barbarian/Berserker used Reckless Attack (attacks against them have Advantage until next turn) */
   recklessUntilNextTurn?: boolean;
   /** Server-authoritative PC death save progress (visible to DM in InitiativeTracker) */
@@ -174,8 +220,9 @@ export interface Combatant {
   /** Active concentration-linked debuffs/buffs cast by this combatant (auto-cleared when concentration breaks!) */
   concentrationLinks?: Array<{
     targetCombatantId: string;
-    condition: ConditionTag | '加速' | '信仰护盾' | '缓慢' | '放逐' | '变形' | '场地';
+    condition: ConditionTag | '加速' | '信仰护盾' | '缓慢' | '放逐' | '变形' | '场地' | '行动无踪' | '力墙';
     hazardZoneId?: string;
+    wallIds?: string[];
   }>;
   /** DM-granted or spell-granted custom buffs/debuffs with automated modifiers & round countdown */
   customBuffs?: CustomBuff[];
@@ -225,7 +272,9 @@ export type ReactionSpellKind =
   | 'bm_riposte'
   | 'protection'
   | 'sentinel_strike'
-  | 'feather_fall';
+  | 'feather_fall'
+  | 'monster_parry'
+  | 'shield_master_evade';
 
 export interface ReactionSpellWindow {
   id: string;

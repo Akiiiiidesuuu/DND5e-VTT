@@ -36,6 +36,9 @@ class RoomManager {
         difficultTerrainCells: [],
         drawings: [],
         lighting: { ambient: 'bright', sources: [] },
+        traps: [],
+        walls: [],
+        autoFogVision: false,
       },
       combat: {
         round: 1,
@@ -58,6 +61,10 @@ class RoomManager {
       gameClock: { totalMinutes: 480 },
       ambientAudio: { presetId: 'none', playing: false, volume: 0.35 },
       activeGroupCheck: null,
+      containers: [],
+      quests: [],
+      knownNpcs: [],
+      sessionStats: { startedAt: Date.now(), byActor: {}, highlights: [] },
       module: null,
       activeSceneId: null,
     };
@@ -78,6 +85,10 @@ class RoomManager {
       logs: room.logs,
       publishedHandouts: room.publishedHandouts,
       houseRules: room.houseRules,
+      containers: room.containers,
+      quests: room.quests,
+      knownNpcs: room.knownNpcs,
+      sessionStats: room.sessionStats,
       module: room.module,
       activeSceneId: room.activeSceneId,
     };
@@ -89,6 +100,10 @@ class RoomManager {
     if (Array.isArray(snapshot.logs)) room.logs = snapshot.logs.slice(-300);
     if (Array.isArray(snapshot.publishedHandouts)) room.publishedHandouts = snapshot.publishedHandouts;
     if (snapshot.houseRules) room.houseRules = { ...room.houseRules, ...snapshot.houseRules };
+    if (Array.isArray(snapshot.containers)) room.containers = snapshot.containers;
+    if (Array.isArray(snapshot.quests)) room.quests = snapshot.quests;
+    if (Array.isArray(snapshot.knownNpcs)) room.knownNpcs = snapshot.knownNpcs;
+    if (snapshot.sessionStats) room.sessionStats = snapshot.sessionStats;
     if (snapshot.module !== undefined) room.module = snapshot.module;
     if (snapshot.activeSceneId !== undefined) room.activeSceneId = snapshot.activeSceneId;
   }

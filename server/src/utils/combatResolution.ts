@@ -13,6 +13,7 @@ import {
   evaluateCustomBuffModifiers5e,
   findCombatantForToken,
   findTokenForCombatant,
+  getEffectiveFaction,
   getExhaustionEffects5e,
   getCharacterFeatsAndInvocations5e,
   getRacialPassives5e,
@@ -21,6 +22,7 @@ import {
   INCAPACITATING_CONDITIONS,
   isAttackMagicalOrSilvered5e,
   isCombatantDead,
+  isCombatantHostileToParty,
   isTargetAllyOf,
   isTokenInsideAoeTemplate,
   isTokenInsideHazardZone5e,
@@ -45,6 +47,8 @@ import {
   broadcastMap,
   clearConcentrationLinks,
   dmChannel,
+  emitNeutralProvocation,
+  recordSessionStat,
   getNearbyPaladinAura,
   releaseOutOfReachGrapples,
   syncMemberFromCombatant,
@@ -349,6 +353,21 @@ export function pushCombatantTokenAway(
   targetTok.x = Math.round(snappedX);
   targetTok.y = Math.round(snappedY);
 
+  // V28: Mounted Combat (PHB p.198) — forced movement on a mounted rider forces a DC 10 DEX save or dismounts!
+  if (targetTok.mountedOnTokenId) {
+    targetTok.mountedOnTokenId = undefined;
+    broadcastMap(io, room);
+    appendLog(io, room, {
+      id: `mount-push-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: 'public',
+      senderName: '骑乘坠马',
+      senderRole: 'DM',
+      content: `🐴【${target.name}】在骑乘状态遭到【${effectName}】强制位移，已自动下马（5e PHB p.198：需过 DC 10 敏捷豁免，失败将倒地）！`,
+    });
+  }
+
   const targetChannel = targetTok.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
   io.to(targetChannel).emit('token:moved', {
     tokenId: targetTok.id,
@@ -429,20 +448,23 @@ export function applyHpDeltaToCombatant(
         ownerMember?.characterSheet &&
           getCharacterFeatsAndInvocations5e(ownerMember.characterSheet).bearTotem
       );
+    const underwaterFireRes = room.houseRules?.underwaterCombat ? ['火焰'] : [];
     const effectiveTarget = isTransformed
       ? {
           ...target,
           hasHeavyArmorMaster: false,
-          resistances: [],
+          resistances: [...underwaterFireRes],
           immunities: [],
           vulnerabilities: [],
           bearTotemRage,
         }
-      : racialRes.length > 0 || bearTotemRage
+      : racialRes.length > 0 || bearTotemRage || underwaterFireRes.length > 0
         ? {
             ...target,
             bearTotemRage,
-            resistances: Array.from(new Set([...(target.resistances || []), ...racialRes])),
+            resistances: Array.from(
+              new Set([...(target.resistances || []), ...racialRes, ...underwaterFireRes])
+            ),
           }
         : target;
     const mod = applyDamageModifiers5e(Math.abs(delta), opts?.damageType, effectiveTarget, {
@@ -477,6 +499,9 @@ export function applyHpDeltaToCombatant(
   let totalDamageTakenForConc = 0;
   let wokeFromSleepOrHypnotic = false;
   let agathysRecoilDmg = 0;
+  let fireFormRecoil = false;
+  let mimicAdhesiveTriggered = false;
+  let waterElementalFrozenNote = '';
   const prevTier = target.healthTier;
 
   if (effectiveDelta < 0) {
@@ -486,6 +511,39 @@ export function applyHpDeltaToCombatant(
     // V24: Armor of Agathys — if melee hit lands while Temp HP > 0, recoil Cold damage to attacker!
     if (opts?.attackIsMelee && target.armorOfAgathys && oldTemp > 0 && dmgAmt > 0) {
       agathysRecoilDmg = target.armorOfAgathys.coldDamage;
+    }
+
+    // V28: Fire Elemental Fire Form (火焰形态): melee attacker within 5ft takes 1d10 Fire recoil!
+    if (
+      opts?.attackIsMelee &&
+      opts?.attackerCombatantId &&
+      dmgAmt > 0 &&
+      target.statBlock?.traits?.some((t) => /火焰形态|Fire Form/i.test(t.name))
+    ) {
+      fireFormRecoil = true;
+    }
+
+    // V28: Mimic Adhesive (强力黏着): melee attacker is automatically grappled (DC 13)!
+    if (
+      opts?.attackIsMelee &&
+      opts?.attackerCombatantId &&
+      dmgAmt > 0 &&
+      target.statBlock?.traits?.some((t) => /强力黏着|Adhesive/i.test(t.name))
+    ) {
+      mimicAdhesiveTriggered = true;
+    }
+
+    // V28: Water Elemental Freeze (遇冷冻结): Cold damage reduces speed by 20ft until end of next turn!
+    if (
+      dmgAmt > 0 &&
+      /寒冷|冷冻|cold/i.test(opts?.damageType || '') &&
+      target.statBlock?.traits?.some((t) => /遇冷冻结|Freeze/i.test(t.name))
+    ) {
+      target.waterElementalFrozen = true;
+      if (target.turnEconomy) {
+        target.turnEconomy.movementRemaining = Math.max(0, target.turnEconomy.movementRemaining - 20);
+      }
+      waterElementalFrozenNote = `❄️【${target.name}】触发【遇冷冻结】：身躯局部结冰，移动速度降低 20 尺直至其下回合结束！`;
     }
 
     // V24: Wake-on-Damage (Sleep / Hypnotic Pattern): taking any damage immediately wakes/frees the target!
@@ -905,6 +963,67 @@ export function applyHpDeltaToCombatant(
     }
   }
 
+  // V28: Fire Elemental Fire Form (火焰形态) 1d10 Fire recoil to 5ft melee attacker!
+  if (fireFormRecoil && opts?.attackerCombatantId) {
+    const attacker = room.combat.combatants.find((c) => c.id === opts.attackerCombatantId);
+    if (attacker && attacker.id !== target.id && (attacker.hp ?? 0) > 0) {
+      const aTok = findTokenForCombatant(attacker, room.battleMap.tokens);
+      const tTok = findTokenForCombatant(target, room.battleMap.tokens);
+      const distFt = aTok && tTok ? calcTokenDistanceFt(aTok, tTok, room.battleMap.gridSize) : 5;
+      if (distFt <= 5) {
+        const recoilRoll = rollDiceExpression('1d10');
+        appendLog(io, room, {
+          id: `fireform-roll-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: 'public',
+          senderName: target.name,
+          senderRole: 'DM',
+          title: `火焰形态灼烧反伤（→ ${attacker.name}）`,
+          roll: recoilRoll,
+          meta: { damageType: '火焰' },
+        });
+        applyHpDeltaToCombatant(io, room, attacker, -recoilRoll.total, `${target.name} 火焰形态反伤`, {
+          damageType: '火焰',
+        });
+      }
+    }
+  }
+
+  // V28: Mimic Adhesive (强力黏着) auto-grapple (DC 13) on melee hit!
+  if (mimicAdhesiveTriggered && opts?.attackerCombatantId) {
+    const attacker = room.combat.combatants.find((c) => c.id === opts.attackerCombatantId);
+    if (attacker && attacker.id !== target.id && (attacker.hp ?? 0) > 0 && !attacker.conditions.includes('被擒抱')) {
+      const applied = applyConditionRespectingImmunity(io, room, attacker, '被擒抱', `${target.name} 强力黏着 (DC 13)`, target);
+      if (applied) {
+        attacker.grappledBy = { combatantId: target.id, name: target.name, escapeDc: 13 };
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `mimic-adh-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '强力黏着',
+          senderRole: 'DM',
+          content: `🫠【${attacker.name}】近战触及【${target.name}】黏稠表皮，被自动【被擒抱】（挣脱 DC 13）！`,
+        });
+      }
+    }
+  }
+
+  // V28: Water Elemental Freeze log
+  if (waterElementalFrozenNote) {
+    appendLog(io, room, {
+      id: `we-freeze-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+      kind: 'system',
+      visibility: target.isHidden ? 'dm' : 'public',
+      senderName: '怪物特性 · 遇冷冻结',
+      senderRole: 'DM',
+      content: waterElementalFrozenNote,
+    });
+  }
+
   if (oldHp > 0 && nextHp === 0) {
     releaseGrapplesHeldBy(io, room, target);
   }
@@ -973,11 +1092,57 @@ export function applyHpDeltaToCombatant(
   pruneStores();
 
   const tierLabel = HEALTH_TIER_META[target.healthTier]?.label || '健康';
-  const statusText =
-    target.type === 'monster'
-      ? `（当前伤势：${tierLabel}）`
-      : `（HP ${oldHp} → ${nextHp}/${nextMaxHp}${nextTemp > 0 ? ` · 临时HP ${nextTemp}` : ''}）`;
+  const statusText = isCombatantHostileToParty(target)
+    ? `（当前伤势：${tierLabel}）`
+    : `（HP ${oldHp} → ${nextHp}/${nextMaxHp}${nextTemp > 0 ? ` · 临时HP ${nextTemp}` : ''}）`;
   const modSuffix = `${modNote ? ` [${modNote}]` : ''}${regenSuppressedNote}${maxHpReducedNote}`;
+
+  // V27: Track live session MVP stats (damage dealt/taken, healing, kills)
+  if (effectiveDelta < 0) {
+    const dealtAmt = Math.abs(effectiveDelta);
+    recordSessionStat(io, room, {
+      actorName: target.name,
+      isPc: target.type === 'pc',
+      damageTaken: dealtAmt,
+    });
+    if (opts?.attackerName) {
+      const atkCmb = opts.attackerCombatantId
+        ? room.combat.combatants.find((x) => x.id === opts.attackerCombatantId)
+        : undefined;
+      const killedHostile = target.type !== 'pc' && oldHp > 0 && nextHp <= 0;
+      recordSessionStat(io, room, {
+        actorName: opts.attackerName,
+        isPc: atkCmb ? atkCmb.type === 'pc' : !isCombatantHostileToParty(target),
+        damageDealt: dealtAmt,
+        kills: killedHostile ? 1 : 0,
+        highlight: killedHostile ? `⚔️【${opts.attackerName}】终结了【${target.name}】（${reasonLabel} ${dealtAmt} 伤）` : undefined,
+      });
+    }
+    // V27: If a neutral unit took damage from a PC attacker, notify DM to optionally turn it Hostile!
+    if (getEffectiveFaction(target) === 'neutral' && opts?.attackerName) {
+      const atkCmb = opts.attackerCombatantId
+        ? room.combat.combatants.find((x) => x.id === opts.attackerCombatantId)
+        : undefined;
+      if (!atkCmb || atkCmb.type === 'pc') {
+        const linkedTok = findTokenForCombatant(target, room.battleMap.tokens);
+        emitNeutralProvocation(io, room, {
+          attackerName: opts.attackerName,
+          attackerClientId: atkCmb?.ownerClientId,
+          targetCombatantId: target.id,
+          targetTokenId: linkedTok?.id,
+          targetName: target.name,
+          factionGroup: target.factionGroup || linkedTok?.factionGroup,
+          actionName: reasonLabel,
+        });
+      }
+    }
+  } else if (effectiveDelta > 0) {
+    recordSessionStat(io, room, {
+      actorName: opts?.attackerName || target.name,
+      isPc: target.type === 'pc',
+      healingDone: effectiveDelta,
+    });
+  }
 
   if (modTag === 'absorb') {
     appendLog(io, room, {
@@ -1192,10 +1357,10 @@ export function applyHpDeltaToCombatant(
       }
     }
 
-    // Check if a monster just died (HP dropped from >0 to 0) and if ALL monsters are now dead!
-    if (target.type === 'monster' && oldHp > 0 && nextHp <= 0) {
-      const monsters = room.combat.combatants.filter((x) => x.type === 'monster');
-      if (monsters.length > 0 && monsters.every((m) => (m.hp ?? 0) <= 0)) {
+    // Check if a hostile unit just died (HP dropped from >0 to 0) and if ALL hostiles are now dead!
+    if (isCombatantHostileToParty(target) && oldHp > 0 && nextHp <= 0) {
+      const hostiles = room.combat.combatants.filter((x) => isCombatantHostileToParty(x));
+      if (hostiles.length > 0 && hostiles.every((m) => (m.hp ?? 0) <= 0)) {
         appendLog(io, room, {
           id: `all-dead-${Date.now()}`,
           timestamp: Date.now(),
@@ -1203,7 +1368,7 @@ export function applyHpDeltaToCombatant(
           visibility: 'public',
           senderName: '战斗追踪器',
           senderRole: 'DM',
-          content: '🎉 战场上所有敌对怪物已全部阵亡！DM 可点击「结束战斗」或「清理尸体」。',
+          content: '🎉 战场上所有敌对单位已全部阵亡！DM 可点击「结束战斗」或「清理尸体」。',
         });
       }
     }
@@ -1366,10 +1531,15 @@ export function undoCombatEffect(
   return { ok: true };
 }
 
-function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
+function getMonsterSaveAdvantage(
+  target: Combatant,
+  saveAbility: AbilityKey,
+  contextText?: string
+): {
   autoFail?: string;
   adv: AdvantageMode;
   magicResistanceAdv?: boolean;
+  traitNote?: string;
 } {
   const conds = new Set(target.conditions);
   if (
@@ -1386,13 +1556,24 @@ function getMonsterSaveAdvantage(target: Combatant, saveAbility: AbilityKey): {
     return { autoFail: `陷入【${culprit}】，力/敏豁免自动失败`, adv: 'normal' };
   }
   const hasMagicRes = Boolean(target.magicResistance || target.statBlock?.magicResistance);
+  const ctx = contextText || '';
+  const traits = target.statBlock?.traits || [];
+  const hasDarkDevotion =
+    traits.some((t) => /黑暗虔诚|Dark Devotion/i.test(t.name)) &&
+    (/魅惑|恐慌|恐惧|催眠|定身|命令|暗示|charm|fright/i.test(ctx) || saveAbility === 'wis');
+  const hasBrave =
+    traits.some((t) => /无畏|Brave/i.test(t.name)) &&
+    /恐慌|恐惧|吓唬|威吓|fright/i.test(ctx);
   const hasAdv =
     hasMagicRes ||
+    hasDarkDevotion ||
+    hasBrave ||
     (saveAbility === 'dex' && (conds.has('回避') || Boolean(target.hasteActive))) ||
     (saveAbility === 'str' && conds.has('狂暴'));
   const hasDis =
     (saveAbility === 'dex' && conds.has('束缚')) || (target.exhaustion || 0) >= 3;
-  if (hasAdv && !hasDis) return { adv: 'advantage', magicResistanceAdv: hasMagicRes };
+  const traitNote = hasDarkDevotion ? '黑暗虔诚优势' : hasBrave ? '无畏优势' : undefined;
+  if (hasAdv && !hasDis) return { adv: 'advantage', magicResistanceAdv: hasMagicRes, traitNote };
   if (hasDis && !hasAdv) return { adv: 'disadvantage' };
   return { adv: 'normal' };
 }
@@ -1435,7 +1616,7 @@ export function collectAoeCombatantIds(
         continue;
       }
     }
-    if (opts?.dispositionFilter !== 'ally' && cmb.type === 'monster' && isCombatantDead(cmb)) {
+    if (opts?.dispositionFilter !== 'ally' && isCombatantHostileToParty(cmb) && isCombatantDead(cmb)) {
       continue;
     }
     if (isTokenInsideAoeTemplate(tok, aoeGeometry, gridSize)) {
@@ -1618,7 +1799,11 @@ export function initiateSaveBatch(
         meta: { dcTarget: opts.saveDc, dcSuccess: success },
       });
     } else {
-      const saveCheck = getMonsterSaveAdvantage(target, opts.saveAbility);
+      const saveCheck = getMonsterSaveAdvantage(
+        target,
+        opts.saveAbility,
+        `${opts.effectName} ${opts.applyConditionOnFail || ''}`
+      );
       if (saveCheck.autoFail) {
         success = false;
         rollTotal = 0;
@@ -2094,6 +2279,36 @@ export function applyDamageToSaveBatch(
             `${damageType || batch.damageType || ''}伤害（${batch.effectName}·豁免减半）`,
             { damageType: damageType || batch.damageType }
           );
+          // V28: Shield Master Reaction (PHB p.170) — on successful DEX save for half damage, spend Reaction to take 0 damage!
+          if (
+            batch.saveAbility === 'dex' &&
+            combatant.type === 'pc' &&
+            combatant.ownerClientId &&
+            combatant.hasShieldMasterFeat &&
+            (combatant.hp ?? 0) > 0 &&
+            (combatant.turnEconomy?.reactions ?? 1) > 0 &&
+            !combatant.surprised &&
+            !combatant.slowedActive &&
+            !combatant.conditions.some((c) => INCAPACITATING_CONDITIONS.includes(c))
+          ) {
+            const smMember = room.members[combatant.ownerClientId];
+            if (smMember?.socketId) {
+              const smWin: ReactionSpellWindow = {
+                id: `rx-sm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                triggerKind: 'damage_taken',
+                targetRole: 'PL',
+                targetClientId: combatant.ownerClientId,
+                targetCombatantId: combatant.id,
+                targetName: combatant.name,
+                attackerName: batch.effectName,
+                damageAmount: half,
+                damageType: damageType || batch.damageType,
+                eligibleSpells: ['shield_master_evade'],
+                createdAt: Date.now(),
+              };
+              io.to(smMember.socketId).emit('combat:reaction-window', { window: smWin });
+            }
+          }
         }
       }
     }

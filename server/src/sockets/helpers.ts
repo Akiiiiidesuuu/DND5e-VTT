@@ -13,6 +13,7 @@ import {
   type ConditionTag,
   type LogEntry,
   type MemberRole,
+  type NeutralProvocationPrompt,
   type ServerRoomState,
 } from '@dnd-vtt/shared';
 import {
@@ -213,8 +214,36 @@ export function clearConcentrationLinks(
   let membersTouched = false;
 
   for (const link of links) {
+    // V28: Wall of Force linked to concentration -> remove force wall segments from map!
+    if (link.condition === '力墙' && link.wallIds?.length) {
+      const idSet = new Set(link.wallIds);
+      const before = (room.battleMap.walls || []).length;
+      room.battleMap.walls = (room.battleMap.walls || []).filter((w) => !idSet.has(w.id));
+      if (room.battleMap.walls.length !== before) {
+        broadcastMap(io, room);
+        clearedDescriptions.push('【力墙术】力场屏障消散');
+      }
+      continue;
+    }
     const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
     if (!tgt) continue;
+    // V28: Pass without Trace concentration break -> strip +10 Stealth buff!
+    if (link.condition === '行动无踪') {
+      const before = (tgt.customBuffs || []).length;
+      tgt.customBuffs = (tgt.customBuffs || []).filter((b) => !/行动无踪/.test(b.name));
+      if (tgt.customBuffs.length !== before) {
+        clearedDescriptions.push(`${tgt.name}【行动无踪 (+10 隐匿) 消散】`);
+        if (tgt.type === 'pc' && tgt.ownerClientId) {
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          membersTouched = true;
+          const m = room.members[tgt.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:buffs-synced', { customBuffs: tgt.customBuffs });
+          }
+        }
+      }
+      continue;
+    }
     // V24: Haste concentration break -> remove hasteActive & trigger 1-turn Lethargy (PHB p.250)!
     if (link.condition === '加速' && tgt.hasteActive) {
       tgt.hasteActive = false;
@@ -540,6 +569,8 @@ export function syncCombatantSheetTraits(c: Combatant, sheet?: CharacterSheet): 
       : undefined;
   c.hasSentinelFeat = feats.sentinel;
   c.hasPamFeat = feats.pam;
+  c.hasMobileFeat = feats.mobile;
+  c.hasShieldMasterFeat = feats.shieldMaster && hasShield;
   c.hasProtectionStyle = styles.protection && hasShield;
   c.hasHeavyArmorMaster =
     feats.heavyArmorMaster && (hasHeavyArmor || (sheet.inventory || []).length === 0);
@@ -595,4 +626,100 @@ export function resyncSilenceZones(io: Server, room: ServerRoomState): void {
     broadcastCombat(io, room);
     broadcastMembers(io, room);
   }
+}
+
+/** V27: Broadcast role-filtered containers (shops/chests), quests, known NPCs, and session recap stats */
+export function broadcastContainers(io: Server, room: ServerRoomState): void {
+  const all = room.containers || [];
+  io.to(dmChannel(room.roomCode)).emit('room:containers-updated', { containers: all });
+  io.to(plChannel(room.roomCode)).emit('room:containers-updated', {
+    containers: all.filter((c) => c.openToPlayers),
+  });
+}
+
+export function broadcastQuests(io: Server, room: ServerRoomState): void {
+  io.to(allChannel(room.roomCode)).emit('room:quests-updated', {
+    quests: room.quests || [],
+  });
+}
+
+export function broadcastKnownNpcs(io: Server, room: ServerRoomState): void {
+  const all = room.knownNpcs || [];
+  io.to(dmChannel(room.roomCode)).emit('room:known-npcs-updated', { knownNpcs: all });
+  io.to(plChannel(room.roomCode)).emit('room:known-npcs-updated', {
+    knownNpcs: all.filter((n) => n.revealed),
+  });
+}
+
+export function broadcastSessionStats(io: Server, room: ServerRoomState): void {
+  if (!room.sessionStats) {
+    room.sessionStats = { startedAt: Date.now(), byActor: {}, highlights: [] };
+  }
+  io.to(allChannel(room.roomCode)).emit('room:stats-updated', {
+    sessionStats: room.sessionStats,
+  });
+}
+
+export function recordSessionStat(
+  io: Server,
+  room: ServerRoomState,
+  opts: {
+    actorName?: string;
+    isPc?: boolean;
+    damageDealt?: number;
+    damageTaken?: number;
+    healingDone?: number;
+    kills?: number;
+    nat20s?: number;
+    nat1s?: number;
+    highlight?: string;
+  }
+): void {
+  if (!room.sessionStats) {
+    room.sessionStats = { startedAt: Date.now(), byActor: {}, highlights: [] };
+  }
+  const cleanName = (opts.actorName || '').trim();
+  if (cleanName) {
+    const key = cleanName;
+    if (!room.sessionStats.byActor[key]) {
+      room.sessionStats.byActor[key] = {
+        name: cleanName,
+        isPc: Boolean(opts.isPc),
+        damageDealt: 0,
+        damageTaken: 0,
+        healingDone: 0,
+        kills: 0,
+        nat20s: 0,
+        nat1s: 0,
+      };
+    }
+    const row = room.sessionStats.byActor[key];
+    if (opts.isPc) row.isPc = true;
+    if (opts.damageDealt) row.damageDealt += Math.max(0, Math.floor(opts.damageDealt));
+    if (opts.damageTaken) row.damageTaken += Math.max(0, Math.floor(opts.damageTaken));
+    if (opts.healingDone) row.healingDone += Math.max(0, Math.floor(opts.healingDone));
+    if (opts.kills) row.kills += Math.max(0, Math.floor(opts.kills));
+    if (opts.nat20s) row.nat20s += Math.max(0, Math.floor(opts.nat20s));
+    if (opts.nat1s) row.nat1s += Math.max(0, Math.floor(opts.nat1s));
+  }
+  if (opts.highlight) {
+    room.sessionStats.highlights.push({ timestamp: Date.now(), text: opts.highlight });
+    if (room.sessionStats.highlights.length > 80) {
+      room.sessionStats.highlights = room.sessionStats.highlights.slice(-80);
+    }
+  }
+  broadcastSessionStats(io, room);
+}
+
+export function emitNeutralProvocation(
+  io: Server,
+  room: ServerRoomState,
+  prompt: Omit<NeutralProvocationPrompt, 'id' | 'createdAt'>
+): void {
+  const full: NeutralProvocationPrompt = {
+    ...prompt,
+    id: `prov-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    createdAt: Date.now(),
+  };
+  io.to(dmChannel(room.roomCode)).emit('dm:neutral-provoked', { prompt: full });
 }

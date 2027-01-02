@@ -1,10 +1,24 @@
 import type { Combatant } from '../types/combat.js';
-import type { AmbientLightLevel, BattleMapState, MapToken } from '../types/map.js';
-import type { AmbientAudioPresetId, GameClockState } from '../types/room.js';
+import type {
+  AmbientLightLevel,
+  BattleMapState,
+  MapToken,
+  MapTrap,
+  MapWallSegment,
+} from '../types/map.js';
+import type {
+  AmbientAudioPresetId,
+  GameClockState,
+  QuestEntry,
+  SessionRecapStats,
+} from '../types/room.js';
+import type { LogEntry } from '../types/dice.js';
 import { INCAPACITATING_CONDITIONS } from '../constants/dnd5e.js';
 import {
   calcTokenDistanceFt,
   findTokenForCombatant,
+  isTargetAllyOf,
+  isTargetHostileTo,
   parseCreatureSenses5e,
   parseCrNumber5e,
 } from './rules5e.js';
@@ -257,8 +271,8 @@ export function isTargetFlanked5e(opts: {
   const tTok = findTokenForCombatant(target, battleMap.tokens);
   if (!aTok || !tTok) return { flanked: false };
   if (calcTokenDistance3dFt(aTok, tTok, battleMap.gridSize) > 5) return { flanked: false };
+  if (!isTargetHostileTo(attacker, target)) return { flanked: false };
 
-  const attackerIsParty = attacker.type !== 'monster';
   const ax = aTok.x - tTok.x;
   const ay = aTok.y - tTok.y;
   const aLen = Math.hypot(ax, ay);
@@ -266,8 +280,7 @@ export function isTargetFlanked5e(opts: {
 
   for (const ally of combatants) {
     if (ally.id === attacker.id || ally.id === target.id) continue;
-    const allyIsParty = ally.type !== 'monster';
-    if (allyIsParty !== attackerIsParty) continue;
+    if (!isTargetAllyOf(attacker, ally)) continue;
     if ((ally.hp ?? 1) <= 0 || ally.banished) continue;
     if (ally.conditions.some((c) => INCAPACITATING_CONDITIONS.includes(c))) continue;
 
@@ -553,3 +566,222 @@ export const DM_SCREEN_REFERENCE_5E = {
     { topic: '光源时长', rule: '火把 20/40尺 (1小时)；提灯 30/60尺 (6小时)；光亮术 20/40尺 (1小时)' },
   ],
 };
+
+// ============================================================================
+// 7. V27: Tactical Walls / Doors Line-of-Sight, Auto-Reveal Fog, Traps & Recap
+// ============================================================================
+
+function segmentsProperlyIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): boolean {
+  const cross = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const d1 = cross(cx, cy, dx, dy, ax, ay);
+  const d2 = cross(cx, cy, dx, dy, bx, by);
+  const d3 = cross(ax, ay, bx, by, cx, cy);
+  const d4 = cross(ax, ay, bx, by, dx, dy);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+    return true;
+  }
+  const onSeg = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    Math.min(px, qx) - 1e-6 <= rx &&
+    rx <= Math.max(px, qx) + 1e-6 &&
+    Math.min(py, qy) - 1e-6 <= ry &&
+    ry <= Math.max(py, qy) + 1e-6;
+  if (Math.abs(d1) < 1e-6 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(d2) < 1e-6 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+  if (Math.abs(d3) < 1e-6 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(d4) < 1e-6 && onSeg(ax, ay, bx, by, dx, dy)) return true;
+  return false;
+}
+
+/**
+ * Returns the first closed wall/door segment intersecting the line from (x1,y1) to (x2,y2),
+ * or null if line-of-sight / movement is unobstructed.
+ */
+export function findBlockingWall5e(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  walls: MapWallSegment[] | undefined
+): MapWallSegment | null {
+  if (!walls || walls.length === 0) return null;
+  for (const w of walls) {
+    if (w.kind !== 'wall' && w.isOpen) continue;
+    if (segmentsProperlyIntersect(x1, y1, x2, y2, w.x1, w.y1, w.x2, w.y2)) {
+      return w;
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes Fog-of-War grid cells ("gx,gy") visible from a token within `visionRadiusFt`,
+ * respecting closed walls and closed doors via 2D ray-wall intersection.
+ */
+export function computeAutoRevealFogCells5e(opts: {
+  originX: number;
+  originY: number;
+  visionRadiusFt: number;
+  gridSize: number;
+  walls?: MapWallSegment[];
+  worldWidth?: number;
+  worldHeight?: number;
+}): string[] {
+  const g = Math.max(16, opts.gridSize || 64);
+  const maxW = opts.worldWidth ?? 1600;
+  const maxH = opts.worldHeight ?? 1040;
+  const radiusCells = Math.max(1, Math.ceil(opts.visionRadiusFt / 5));
+  const originGx = Math.floor(opts.originX / g);
+  const originGy = Math.floor(opts.originY / g);
+  const maxCols = Math.ceil(maxW / g);
+  const maxRows = Math.ceil(maxH / g);
+
+  const revealed: string[] = [];
+  for (let gx = Math.max(0, originGx - radiusCells); gx <= Math.min(maxCols - 1, originGx + radiusCells); gx++) {
+    for (let gy = Math.max(0, originGy - radiusCells); gy <= Math.min(maxRows - 1, originGy + radiusCells); gy++) {
+      const cx = gx * g + g / 2;
+      const cy = gy * g + g / 2;
+      const distFt = (Math.hypot(cx - opts.originX, cy - opts.originY) / g) * 5;
+      if (distFt > opts.visionRadiusFt + 2.5) continue;
+      if (gx === originGx && gy === originGy) {
+        revealed.push(`${gx},${gy}`);
+        continue;
+      }
+      const blocked = findBlockingWall5e(opts.originX, opts.originY, cx, cy, opts.walls);
+      if (!blocked) {
+        revealed.push(`${gx},${gy}`);
+      }
+    }
+  }
+  return revealed;
+}
+
+/**
+ * Finds armed traps touched along a token's movement segment from (prevX,prevY) to (x,y).
+ */
+export function findTriggeredTrapsOnPath5e(opts: {
+  prevX: number;
+  prevY: number;
+  x: number;
+  y: number;
+  gridSize: number;
+  traps?: MapTrap[];
+}): MapTrap[] {
+  const { prevX, prevY, x, y, traps } = opts;
+  if (!traps || traps.length === 0) return [];
+  const g = Math.max(16, opts.gridSize || 64);
+  const hit: MapTrap[] = [];
+
+  for (const trap of traps) {
+    if (trap.disarmed) continue;
+    if (trap.oneShot && trap.triggered) continue;
+    const radPx = Math.max(0.45, trap.radiusCells || 0.7) * g;
+    // Closest point on movement segment [prev -> curr] to trap center
+    const dx = x - prevX;
+    const dy = y - prevY;
+    const lenSq = dx * dx + dy * dy;
+    let t = 0;
+    if (lenSq > 0.001) {
+      t = Math.max(0, Math.min(1, ((trap.x - prevX) * dx + (trap.y - prevY) * dy) / lenSq));
+    }
+    const nearX = prevX + t * dx;
+    const nearY = prevY + t * dy;
+    const dist = Math.hypot(trap.x - nearX, trap.y - nearY);
+    if (dist <= radPx) {
+      hit.push(trap);
+    }
+  }
+  return hit;
+}
+
+/**
+ * Formats a clean Markdown session recap report with MVP leaderboards, quests, and key highlights.
+ */
+export function formatSessionRecapMarkdown5e(opts: {
+  roomCode: string;
+  moduleTitle?: string;
+  stats?: SessionRecapStats;
+  quests?: QuestEntry[];
+  logs?: LogEntry[];
+}): string {
+  const dateStr = new Date().toLocaleString('zh-CN');
+  const title = opts.moduleTitle ? `${opts.moduleTitle}（房间 ${opts.roomCode}）` : `秘境桌台跑团战报 · 房间 ${opts.roomCode}`;
+  const actors = Object.values(opts.stats?.byActor || {});
+  const byDmg = [...actors].sort((a, b) => b.damageDealt - a.damageDealt);
+  const byHeal = [...actors].filter((a) => a.healingDone > 0).sort((a, b) => b.healingDone - a.healingDone);
+  const byTank = [...actors].filter((a) => a.damageTaken > 0).sort((a, b) => b.damageTaken - a.damageTaken);
+
+  const lines: string[] = [
+    `# ${title}`,
+    ``,
+    `> 导出时间：${dateStr}`,
+    ``,
+    `## 一、本场 MVP 与战斗统计`,
+    ``,
+  ];
+
+  if (actors.length === 0) {
+    lines.push(`暂无战斗伤害或掷骰统计记录。`, ``);
+  } else {
+    lines.push(`| 角色/单位 | 阵营 | 总输出 | 总治疗 | 承伤 | 击杀 | 大成功 (NAT 20) | 大失败 (NAT 1) |`);
+    lines.push(`| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |`);
+    for (const a of byDmg) {
+      lines.push(
+        `| ${a.name} | ${a.isPc ? '冒险者' : 'NPC/怪物'} | ${a.damageDealt} | ${a.healingDone} | ${a.damageTaken} | ${a.kills} | ${a.nat20s} | ${a.nat1s} |`
+      );
+    }
+    lines.push(``);
+    if (byDmg[0]?.damageDealt > 0) {
+      lines.push(`- ⚔️ **最高输出 MVP**：${byDmg[0].name}（累计 ${byDmg[0].damageDealt} 点伤害）`);
+    }
+    if (byHeal[0]?.healingDone > 0) {
+      lines.push(`- 💚 **最强治疗**：${byHeal[0].name}（累计恢复 ${byHeal[0].healingDone} HP）`);
+    }
+    if (byTank[0]?.damageTaken > 0) {
+      lines.push(`- 🛡️ **铜墙铁壁**：${byTank[0].name}（累计承受 ${byTank[0].damageTaken} 点伤害）`);
+    }
+    lines.push(``);
+  }
+
+  if (opts.quests && opts.quests.length > 0) {
+    lines.push(`## 二、冒险任务进度`, ``);
+    for (const q of opts.quests) {
+      const st = q.status === 'completed' ? '✅ 已完成' : q.status === 'failed' ? '❌ 已失败' : '🧭 进行中';
+      lines.push(`- **${q.kind === 'main' ? '[主线]' : '[支线]'} ${q.title}**（${st}）${q.summary ? `：${q.summary}` : ''}`);
+    }
+    lines.push(``);
+  }
+
+  const highlights = opts.stats?.highlights || [];
+  if (highlights.length > 0) {
+    lines.push(`## 三、高光时刻`, ``);
+    for (const h of highlights.slice(-40)) {
+      lines.push(`- ${h.text}`);
+    }
+    lines.push(``);
+  }
+
+  const publicLogs = (opts.logs || []).filter((l) => l.visibility === 'public' && (l.kind === 'readAloud' || l.kind === 'handout' || l.kind === 'roll'));
+  if (publicLogs.length > 0) {
+    lines.push(`## 四、冒险日志精选（最近 ${Math.min(60, publicLogs.length)} 条）`, ``);
+    for (const l of publicLogs.slice(-60)) {
+      const tag = l.kind === 'readAloud' ? '📜 旁白' : l.kind === 'handout' ? '💌 线索' : '🎲 掷骰';
+      const body = l.roll
+        ? `${l.title || ''} → **${l.roll.total}** (\`${l.roll.expression}\`)`
+        : (l.content || l.title || '').replace(/\n+/g, ' ');
+      lines.push(`- [${tag}] **${l.senderName}**：${body}`);
+    }
+    lines.push(``);
+  }
+
+  return lines.join('\n');
+}

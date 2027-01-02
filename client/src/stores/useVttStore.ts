@@ -29,6 +29,7 @@ import {
   inferAttackRangeFt,
   inferCharacterDamageTraits,
   isCombatantDead,
+  isCombatantHostileToParty,
   isCombatantIncapacitated,
   validateAndApplyEquipHands5e,
   validateTargetDisposition5e,
@@ -51,23 +52,31 @@ import {
   type GameClockState,
   type GroupCheckState,
   type InventoryItem,
+  type KnownNpcEntry,
   type LogEntry,
   type MapPingPayload,
   type MapToken,
   type MemberRole,
   type ModulePackage,
+  type NeutralProvocationPrompt,
   type OpportunityAttackWindow,
   type ParsedRange,
   type PublishedHandout,
+  type QuestEntry,
   type ReactionSpellWindow,
+  type RoomContainer,
+  type RoomContainerItem,
   type RoomHouseRules,
   type RoomMember,
+  type SessionRecapStats,
   type SpellLevel,
   type TargetDisposition5e,
+  type TrapTriggerPrompt,
   type TurnEconomy,
   type WildShapeFormState,
 } from '@dnd-vtt/shared';
 import { getSocket } from './socket';
+import { sfxAudioEngine } from '../utils/sfxAudioEngine';
 
 const LS_CLIENT_ID = 'dnd5e_vtt_client_id';
 const LS_PROFILE = 'dnd5e_vtt_profile';
@@ -328,8 +337,16 @@ interface VttStore {
   gameClock: GameClockState;
   ambientAudio: AmbientAudioState;
   activeGroupCheck: GroupCheckState | null;
+  containers: RoomContainer[];
+  quests: QuestEntry[];
+  knownNpcs: KnownNpcEntry[];
+  sessionStats: SessionRecapStats;
+  neutralProvocations: NeutralProvocationPrompt[];
+  trapPrompts: TrapTriggerPrompt[];
   dmToolboxOpen: boolean;
+  partyHubOpen: boolean;
   localAudioMuted: boolean;
+  localSfxMuted: boolean;
   module: ModulePackage | null;
   activeSceneId: string | null;
 
@@ -396,7 +413,11 @@ interface VttStore {
   setPendingShieldAlert: (alert: PendingShieldAlert | null) => void;
   setRoomSettingsOpen: (open: boolean) => void;
   setDmToolboxOpen: (open: boolean) => void;
+  setPartyHubOpen: (open: boolean) => void;
   setLocalAudioMuted: (muted: boolean) => void;
+  setLocalSfxMuted: (muted: boolean) => void;
+  dismissNeutralProvocation: (id: string) => void;
+  dismissTrapPrompt: (id: string) => void;
   setReactionWindow: (win: ReactionSpellWindow | null) => void;
   setAbsorbElementsCharge: (c: { damageType: string; extraDice: string } | null) => void;
   setDeathSaveRolledThisTurn: (rolled: boolean) => void;
@@ -433,7 +454,8 @@ interface VttStore {
   spendTurnEconomy: (
     combatantId: string | undefined,
     kind: 'action' | 'bonus' | 'reaction' | 'movement' | 'reset',
-    delta?: number
+    delta?: number,
+    opts?: { isDash?: boolean }
   ) => void;
   findMyPcCombatantId: () => string | undefined;
   isMyPcActiveTurn: () => boolean;
@@ -487,8 +509,24 @@ export const useVttStore = create<VttStore>((set, get) => ({
   gameClock: { totalMinutes: 480 },
   ambientAudio: { presetId: 'none', playing: false, volume: 0.35 },
   activeGroupCheck: null,
+  containers: [],
+  quests: [],
+  knownNpcs: [],
+  sessionStats: { startedAt: Date.now(), byActor: {}, highlights: [] },
+  neutralProvocations: [],
+  trapPrompts: [],
   dmToolboxOpen: false,
+  partyHubOpen: false,
   localAudioMuted: false,
+  localSfxMuted: (() => {
+    try {
+      const m = localStorage.getItem('dnd5e_vtt_sfx_muted') === '1';
+      sfxAudioEngine.setMuted(m);
+      return m;
+    } catch {
+      return false;
+    }
+  })(),
   module: null,
   activeSceneId: null,
 
@@ -627,7 +665,141 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     socket.on('log:append', ({ entry }: { entry: LogEntry }) => {
       set((s) => ({ logs: [...s.logs.slice(-299), entry] }));
+      // V27: Subtle offline Web Audio SFX feedback
+      if (entry.kind === 'roll' && entry.roll) {
+        if (entry.roll.isCritSuccess) sfxAudioEngine.play('nat20');
+        else if (entry.roll.isCritFail) sfxAudioEngine.play('nat1');
+        else sfxAudioEngine.play('dice');
+      } else if (entry.kind === 'system') {
+        if (/恢复了 \d+ 点生命值|治疗/.test(entry.content || '')) {
+          sfxAudioEngine.play('heal');
+        } else if (/受到 \d+ 点/.test(entry.content || '')) {
+          sfxAudioEngine.play('hit');
+        }
+      }
     });
+
+    // V27: Shops/Chests, Quests, Known NPCs, Session Recap Stats & DM Prompts
+    socket.on('room:containers-updated', ({ containers }: { containers: RoomContainer[] }) => {
+      set({ containers: containers || [] });
+    });
+
+    socket.on('room:quests-updated', ({ quests }: { quests: QuestEntry[] }) => {
+      set({ quests: quests || [] });
+    });
+
+    socket.on('room:known-npcs-updated', ({ knownNpcs }: { knownNpcs: KnownNpcEntry[] }) => {
+      set({ knownNpcs: knownNpcs || [] });
+    });
+
+    socket.on('room:stats-updated', ({ sessionStats }: { sessionStats: SessionRecapStats }) => {
+      if (sessionStats) set({ sessionStats });
+    });
+
+    socket.on('dm:neutral-provoked', ({ prompt }: { prompt: NeutralProvocationPrompt }) => {
+      if (get().role !== 'DM' || !prompt) return;
+      sfxAudioEngine.play('alert');
+      set((s) => ({
+        neutralProvocations: [
+          ...s.neutralProvocations.filter((p) => p.targetCombatantId !== prompt.targetCombatantId),
+          prompt,
+        ].slice(-4),
+      }));
+    });
+
+    socket.on('dm:trap-triggered', ({ prompt }: { prompt: TrapTriggerPrompt }) => {
+      if (get().role !== 'DM' || !prompt) return;
+      sfxAudioEngine.play('alert');
+      set((s) => ({
+        trapPrompts: [
+          ...s.trapPrompts.filter(
+            (p) => !(p.trapId === prompt.trapId && p.victimTokenId === prompt.victimTokenId)
+          ),
+          prompt,
+        ].slice(-4),
+      }));
+    });
+
+    socket.on(
+      'character:container-item-received',
+      (payload: {
+        containerTitle: string;
+        containerKind: 'shop' | 'chest';
+        item: RoomContainerItem;
+        gpCost: number;
+      }) => {
+        sfxAudioEngine.play('coin');
+        const it = payload.item;
+        get().updateCharacter((prev) => {
+          const nextGp = Math.max(0, (prev.currency.gp || 0) - (payload.gpCost || 0));
+          const curInv = prev.inventory || [];
+          const existing = curInv.find(
+            (x) => x.name === it.name && x.kind === it.kind && !x.equipped
+          );
+          const nextInv: InventoryItem[] = existing
+            ? curInv.map((x) =>
+                x.id === existing.id ? { ...x, quantity: x.quantity + (it.quantity || 1) } : x
+              )
+            : [
+                ...curInv,
+                {
+                  id: `cont-inv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  name: it.name,
+                  kind: it.kind || 'gear',
+                  quantity: it.quantity || 1,
+                  weightLb: it.weight ?? 1,
+                  equipped: false,
+                  summary: it.description || it.name,
+                  acBonus: it.acBonus,
+                  ...(it.damageExpr
+                    ? {
+                        linkedAttack: {
+                          name: it.name,
+                          attackType: 'melee' as const,
+                          actionCost: 'action' as const,
+                          ability: 'str' as const,
+                          proficient: true,
+                          extraAtkBonus: /\+1/.test(it.name) ? 1 : /\+2/.test(it.name) ? 2 : 0,
+                          damageExpr: it.damageExpr,
+                          addAbilityToDamage: true,
+                          damageType: it.damageType || '挥砍',
+                          rangeFt: 5,
+                        },
+                      }
+                    : {}),
+                  ...(it.spellId
+                    ? (() => {
+                        const lvl = (it.spellLevel ?? 1) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+                        const dc = lvl <= 2 ? 13 : lvl <= 4 ? 15 : lvl <= 6 ? 17 : 18;
+                        const atk = lvl <= 2 ? 5 : lvl <= 4 ? 7 : lvl <= 6 ? 9 : 10;
+                        return {
+                          spellScroll: {
+                            spellId: it.spellId,
+                            spellName: it.name.replace(/魔法卷轴[：:]\s*/, ''),
+                            level: lvl,
+                            saveDc: dc,
+                            attackBonus: atk,
+                            classes: ['wizard', 'sorcerer', 'cleric', 'bard', 'druid', 'warlock', 'paladin', 'ranger'],
+                          },
+                        };
+                      })()
+                    : {}),
+                },
+              ];
+          return {
+            ...prev,
+            currency: { ...prev.currency, gp: nextGp },
+            inventory: nextInv,
+          };
+        });
+        get().pushToast(
+          payload.containerKind === 'shop'
+            ? `🪙 已购买【${it.name}】×${it.quantity}（-${payload.gpCost} GP），已自动存入背包！`
+            : `🎁 已拾取【${it.name}】×${it.quantity}，已自动存入背包！`,
+          'gold'
+        );
+      }
+    );
 
     socket.on('map:updated', ({ map }: { map: BattleMapState }) => {
       set({ battleMap: map });
@@ -677,7 +849,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       const validIds = state.selectedTargetIds.filter((tid) => {
         const found = combat.combatants.find((c) => c.id === tid);
         if (!found) return false;
-        if (found.type === 'monster' && isCombatantDead(found)) return false;
+        if (isCombatantHostileToParty(found) && isCombatantDead(found)) return false;
         return true;
       });
       const nextPrimary = validIds[0] ?? null;
@@ -693,12 +865,15 @@ export const useVttStore = create<VttStore>((set, get) => ({
         if (active) {
           const isMyTurn =
             (state.role === 'PL' && active.type === 'pc' && active.ownerClientId === state.clientId) ||
-            (state.role === 'DM' && active.type === 'monster');
+            (state.role === 'DM' && active.type !== 'pc');
           if (isMyTurn) {
+            if (state.role === 'PL') {
+              sfxAudioEngine.play('yourTurn');
+            }
             nextBanner =
               state.role === 'PL'
                 ? `⚔️ 第 ${combat.round} 轮 · 轮到你的回合【${active.name}】！`
-                : `💀 第 ${combat.round} 轮 · 怪物回合【${active.name}】`;
+                : `💀 第 ${combat.round} 轮 · 敌方/NPC 回合【${active.name}】`;
             setTimeout(() => {
               if (get().turnBannerText === nextBanner) {
                 set({ turnBannerText: null });
@@ -781,11 +956,14 @@ export const useVttStore = create<VttStore>((set, get) => ({
           return;
         }
         const st = get();
-        // V21: Support DM-side Monster Reaction Shield (e.g. Mage / Lich)
+        // V21+V28: Support DM-side Monster Reaction Shield & Parry (Bandit Captain / Knight)
         if (rxWin.targetRole === 'DM') {
           if (st.role === 'DM') {
             set({ reactionWindow: rxWin });
-            st.pushToast(`⚡ 【${rxWin.targetName || '怪物'}】触发反应时机（护盾术）！`, 'gold');
+            const rxNames = rxWin.eligibleSpells
+              .map((k) => (k === 'monster_parry' ? '格挡/招架' : '护盾术'))
+              .join(' / ');
+            st.pushToast(`⚡ 【${rxWin.targetName || '怪物'}】触发反应时机（${rxNames}）！`, 'gold');
           }
           return;
         }
@@ -828,6 +1006,12 @@ export const useVttStore = create<VttStore>((set, get) => ({
           }
           if (kind === 'bm_riposte') {
             return hasSupDice && acts.some((a) => a.id === 'bm-riposte');
+          }
+          if (kind === 'shield_master_evade' || kind === 'protection' || kind === 'sentinel_strike') {
+            return true;
+          }
+          if (kind === 'feather_fall') {
+            return known.some((s) => s.id === 'sp-feather-fall' || s.name.includes('羽落术'));
           }
           return false;
         });
@@ -1386,7 +1570,21 @@ export const useVttStore = create<VttStore>((set, get) => ({
   setPendingShieldAlert: (pendingShieldAlert) => set({ pendingShieldAlert }),
   setRoomSettingsOpen: (roomSettingsOpen) => set({ roomSettingsOpen }),
   setDmToolboxOpen: (dmToolboxOpen) => set({ dmToolboxOpen }),
+  setPartyHubOpen: (partyHubOpen) => set({ partyHubOpen }),
   setLocalAudioMuted: (localAudioMuted) => set({ localAudioMuted }),
+  setLocalSfxMuted: (localSfxMuted) => {
+    sfxAudioEngine.setMuted(localSfxMuted);
+    try {
+      localStorage.setItem('dnd5e_vtt_sfx_muted', localSfxMuted ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    set({ localSfxMuted });
+  },
+  dismissNeutralProvocation: (id) =>
+    set((s) => ({ neutralProvocations: s.neutralProvocations.filter((p) => p.id !== id) })),
+  dismissTrapPrompt: (id) =>
+    set((s) => ({ trapPrompts: s.trapPrompts.filter((p) => p.id !== id) })),
   setReactionWindow: (reactionWindow) => set({ reactionWindow }),
   setAbsorbElementsCharge: (absorbElementsCharge) => set({ absorbElementsCharge }),
   setDeathSaveRolledThisTurn: (deathSaveRolledThisTurn) => set({ deathSaveRolledThisTurn }),
@@ -1768,7 +1966,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
     return Boolean(active && myId && active.id === myId);
   },
 
-  spendTurnEconomy: (combatantId, kind, delta = -1) => {
+  spendTurnEconomy: (combatantId, kind, delta = -1, opts) => {
     if (!combatantId) return;
     // Instant optimistic update on client so 1/1 -> 0/1 reflects immediately
     set((s) => ({
@@ -1804,7 +2002,12 @@ export const useVttStore = create<VttStore>((set, get) => ({
         }),
       },
     }));
-    getSocket().emit('combat:spend-economy', { combatantId, kind, delta });
+    getSocket().emit('combat:spend-economy', {
+      combatantId,
+      kind,
+      delta,
+      isDash: opts?.isDash,
+    });
   },
 
   canAffordMyAction: (cost = 'action', opts) => {
@@ -3184,6 +3387,10 @@ function applyRoomSnapshot(
     gameClock: state.gameClock || { totalMinutes: 480 },
     ambientAudio: state.ambientAudio || { presetId: 'none', playing: false, volume: 0.35 },
     activeGroupCheck: state.activeGroupCheck ?? null,
+    containers: state.containers || [],
+    quests: state.quests || [],
+    knownNpcs: state.knownNpcs || [],
+    sessionStats: state.sessionStats || { startedAt: Date.now(), byActor: {}, highlights: [] },
     ...(state.module !== undefined ? { module: state.module } : {}),
     ...(state.activeSceneId !== undefined ? { activeSceneId: state.activeSceneId } : {}),
   });

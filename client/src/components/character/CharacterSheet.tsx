@@ -27,6 +27,7 @@ import {
   computeAttackAdvantage5e,
   computeBlessBaneRollModifier5e,
   computeConcentrationDc,
+  computeEncumbrancePenalty5e,
   computeEquipmentDerivedStats5e,
   CONDITION_RULES,
   CONDITION_TAGS,
@@ -1549,6 +1550,27 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     <option value="__custom__">{character.className}（自定义）</option>
                   )}
                 </select>
+                {character.multiclassLevels && character.multiclassLevels.length > 1 && (
+                  <div className="mt-1 rounded-md border border-purple-500/40 bg-purple-950/35 px-1.5 py-0.5 text-[10px] font-semibold text-purple-200">
+                    🔀 兼职：{character.multiclassLevels.map((m) => `${m.className} ${m.level}`).join(' / ')}
+                  </div>
+                )}
+                {houseRules.encumbranceSpeedPenalty && (() => {
+                  const enc = computeEncumbrancePenalty5e(character, true);
+                  if (enc.tier === 'normal') return null;
+                  return (
+                    <div
+                      title={enc.label}
+                      className={`mt-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${
+                        enc.tier === 'heavily_encumbered' || enc.tier === 'overloaded'
+                          ? 'border-rose-500/50 bg-crimson-950/50 text-rose-200'
+                          : 'border-amber-500/50 bg-amber-950/40 text-amber-200'
+                      }`}
+                    >
+                      🎒 {enc.label || (enc.tier === 'encumbered' ? '轻度负重 (-10尺)' : '重度负重 (-20尺 · 物理劣势)')}
+                    </div>
+                  );
+                })()}
               </div>
               <div>
                 <label className="text-[10px] text-slate-400">背景</label>
@@ -2326,13 +2348,18 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                                   : disadvSources.length > 0
                                     ? 'disadvantage'
                                     : undefined;
+                            const hasPassWithoutTrace =
+                              sk.key === 'stealth' &&
+                              (character.customBuffs || []).some((b) => /行动无踪/.test(b.name));
+                            const effectiveSkillBonus = bonus + (hasPassWithoutTrace ? 10 : 0);
                             const lbls = [
+                              hasPassWithoutTrace ? '行动无踪 +10' : '',
                               ...cb.checkLabels,
                               ...advSources,
                               ...disadvSources,
                             ].filter(Boolean);
                             rollDice({
-                              expression: `1d20${formatSigned(bonus)}${cb.checkExprSuffix}`,
+                              expression: `1d20${formatSigned(effectiveSkillBonus)}${cb.checkExprSuffix}`,
                               label: `${sk.label}检定${useReliable ? '（可靠才能）' : ''}${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
                               advantage: advMode,
                               senderOverride: character.name,

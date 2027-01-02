@@ -6,10 +6,13 @@ import {
   computeConcentrationDc,
   computeHealthTier,
   createDefaultTurnEconomy,
+  FACTION_META,
+  findSrdMonsterById,
   findTokenForCombatant,
   getCharacterFeatsAndInvocations5e,
   getCombatantPassivePerception5e,
   getDestroyUndeadMaxCr5e,
+  getEffectiveFaction,
   getExhaustionEffects5e,
   getRacialPassives5e,
   getRacialResistances5e,
@@ -18,6 +21,7 @@ import {
   inferMonsterSizeInCells,
   initMonsterSpellSlots,
   isCombatantDead,
+  isCombatantHostileToParty,
   isCreatureUndead5e,
   isTargetAllyOf,
   parseCrNumber5e,
@@ -31,6 +35,7 @@ import {
   type CoverLevel,
   type CustomBuff,
   type DeathSavesState,
+  type FactionType,
   type InventoryItem,
   type MapToken,
   type MonsterAction,
@@ -46,6 +51,7 @@ import {
   appendLog,
   applyExhaustionLevelEffects,
   broadcastCombat,
+  broadcastKnownNpcs,
   broadcastMap,
   broadcastMembers,
   clearConcentrationLinks,
@@ -87,7 +93,16 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
       ? Math.max(5, Math.floor(baseMaxMove / 2))
       : baseMaxMove;
   const effectiveMoveRaw = c.hasteActive ? effectiveMoveBase * 2 : effectiveMoveBase;
-  const effectiveMove = c.slowedActive ? Math.max(5, Math.floor(effectiveMoveRaw / 2)) : effectiveMoveRaw;
+  const effectiveMoveSlowed = c.slowedActive
+    ? Math.max(5, Math.floor(effectiveMoveRaw / 2))
+    : effectiveMoveRaw;
+  // V28: Water Elemental Freeze reduces speed by 20ft until end of next turn!
+  const effectiveMove = c.waterElementalFrozen
+    ? Math.max(0, effectiveMoveSlowed - 20)
+    : effectiveMoveSlowed;
+  if (c.waterElementalFrozen) {
+    c.waterElementalFrozen = false;
+  }
   const immobilized = c.conditions.some((t) =>
     (['束缚', '麻痹', '昏迷', '眩晕', '被擒抱', '石化'] as ConditionTag[]).includes(t)
   );
@@ -151,6 +166,8 @@ function resetCombatantTurnEconomy(io: Server, room: ServerRoomState, c: Combata
     c.legendaryActions.current = c.legendaryActions.max;
   }
   c.multiattackRemaining = 0;
+  c.mobileAttackedTargetIds = [];
+  c.dashedThisTurn = false;
   c.bonusLeveledSpellCast = false;
   c.actionLeveledSpellCast = false;
   c.disengaged = false;
@@ -243,6 +260,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     (payload: {
       name: string;
       type: 'pc' | 'npc' | 'monster';
+      faction?: FactionType;
+      factionGroup?: string;
       ownerClientId?: string;
       initBonus: number;
       initiative?: number;
@@ -385,6 +404,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         id: `cmb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: type === 'pc' && ownerSummary?.name ? ownerSummary.name : payload.name,
         type,
+        faction: isDm
+          ? payload.faction || (type === 'monster' ? 'hostile' : type === 'npc' ? 'neutral' : 'ally')
+          : 'ally',
+        factionGroup: isDm ? payload.factionGroup?.trim() || undefined : undefined,
         ownerClientId: effectiveOwnerId,
         entityId: payload.entityId,
         initiative,
@@ -525,6 +548,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         conditions: ConditionTag[];
         surprised: boolean;
         isHidden: boolean;
+        faction: FactionType;
+        factionGroup: string;
       }>;
     }) => {
       const ctx = getAuthorizedRoom(socket);
@@ -578,7 +603,23 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         if (payload.patch.name !== undefined) combatant.name = payload.patch.name;
         if (payload.patch.initiative !== undefined) combatant.initiative = payload.patch.initiative;
         if (payload.patch.conditions !== undefined) combatant.conditions = payload.patch.conditions;
-        if (session.role === 'DM' && payload.patch.isHidden !== undefined) {
+        if (session.role === 'DM' && payload.patch.faction !== undefined) {
+        combatant.faction = payload.patch.faction;
+        const linkedTok = findTokenForCombatant(combatant, room.battleMap.tokens);
+        if (linkedTok) {
+          linkedTok.faction = payload.patch.faction;
+          broadcastMap(io, room);
+        }
+      }
+      if (session.role === 'DM' && payload.patch.factionGroup !== undefined) {
+        combatant.factionGroup = payload.patch.factionGroup.trim() || undefined;
+        const linkedTok = findTokenForCombatant(combatant, room.battleMap.tokens);
+        if (linkedTok) {
+          linkedTok.factionGroup = combatant.factionGroup;
+          broadcastMap(io, room);
+        }
+      }
+      if (session.role === 'DM' && payload.patch.isHidden !== undefined) {
           combatant.isHidden = payload.patch.isHidden;
           const tok = findTokenForCombatant(combatant, room.battleMap.tokens);
           if (tok && tok.isHidden !== combatant.isHidden) {
@@ -629,6 +670,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
               combatant.turnEconomy.maxReactions = 1;
             }
           }
+        }
+      }
+      if (session.role === 'DM' && payload.patch.faction !== undefined) {
+        combatant.faction = payload.patch.faction;
+        const linkedTok = findTokenForCombatant(combatant, room.battleMap.tokens);
+        if (linkedTok) {
+          linkedTok.faction = payload.patch.faction;
+          broadcastMap(io, room);
+        }
+      }
+      if (session.role === 'DM' && payload.patch.factionGroup !== undefined) {
+        combatant.factionGroup = payload.patch.factionGroup.trim() || undefined;
+        const linkedTok = findTokenForCombatant(combatant, room.battleMap.tokens);
+        if (linkedTok) {
+          linkedTok.factionGroup = combatant.factionGroup;
+          broadcastMap(io, room);
         }
       }
       if (session.role === 'DM' && payload.patch.isHidden !== undefined) {
@@ -810,12 +867,12 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     if (count === 0) return;
 
     const canReviveAtZero = (c: Combatant) =>
-      c.type === 'monster' &&
+      c.type !== 'pc' &&
       (c.hp ?? 0) <= 0 &&
       Boolean(c.statBlock?.regeneration?.revivesAtZero) &&
       !c.regenSuppressed;
     const isDeadMonster = (c: Combatant) =>
-      (c.type === 'monster' && (c.hp ?? 0) <= 0 && !canReviveAtZero(c)) || Boolean(c.banished);
+      (c.type !== 'pc' && (c.hp ?? 0) <= 0 && !canReviveAtZero(c)) || Boolean(c.banished);
 
     // V24+V25: End-of-Turn Lifecycle (Surprise expiry, Haste Lethargy expiry & End-of-Turn Repeat Saves!)
     if (room.combat.activeTurnIndex >= 0 && room.combat.activeTurnIndex < count) {
@@ -1094,6 +1151,39 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         }
       }
 
+      // V28: Balor Fire Aura (烈焰灵光) — at start of Balor's turn, every creature within 5ft takes 3d6 Fire damage!
+      if (
+        (active.hp ?? 0) > 0 &&
+        active.statBlock?.traits?.some((t) => /烈焰灵光|Fire Aura/i.test(t.name))
+      ) {
+        const aTok = findTokenForCombatant(active, room.battleMap.tokens);
+        const auraVictims = room.combat.combatants.filter((other) => {
+          if (other.id === active.id || (other.hp ?? 0) <= 0) return false;
+          const oTok = findTokenForCombatant(other, room.battleMap.tokens);
+          if (!aTok || !oTok) return false;
+          return calcTokenDistanceFt(aTok, oTok, room.battleMap.gridSize) <= 5;
+        });
+        if (auraVictims.length > 0) {
+          const auraRoll = rollDiceExpression('3d6');
+          appendLog(io, room, {
+            id: `fireaura-roll-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'roll',
+            visibility: active.isHidden ? 'dm' : 'public',
+            senderName: active.name,
+            senderRole: 'DM',
+            title: `烈焰灵光 · 5 尺范围灼烧（波及 ${auraVictims.map((v) => v.name).join('、')}）`,
+            roll: auraRoll,
+            meta: { damageType: '火焰' },
+          });
+          for (const v of auraVictims) {
+            applyHpDeltaToCombatant(io, room, v, -auraRoll.total, `${active.name} 烈焰灵光`, {
+              damageType: '火焰',
+            });
+          }
+        }
+      }
+
       // V25: Trigger persistent MapHazardZones at start of combatant's turn (Spirit Guardians, Web, Grease, Wall of Fire, Silence)!
       if ((room.battleMap.hazardZones || []).length > 0) {
         triggerHazardZonesForCombatant(io, room, active, 'turn_start');
@@ -1151,6 +1241,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       combatantId: string;
       kind: 'action' | 'bonus' | 'reaction' | 'movement' | 'reset';
       delta?: number;
+      isDash?: boolean;
     }) => {
       const ctx = getAuthorizedRoom(socket);
       if (!ctx || !payload?.combatantId) return;
@@ -1189,6 +1280,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           0,
           Math.min(c.turnEconomy.maxMovement * 3, c.turnEconomy.movementRemaining + d)
         );
+        if (payload.isDash && d > 0) {
+          c.dashedThisTurn = true;
+        }
       }
 
       broadcastCombat(io, room);
@@ -4078,7 +4172,200 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
 
+      if (payload.spellKind === 'monster_parry') {
+        if (caster) {
+          caster.tempAcBonus = Math.max(caster.tempAcBonus || 0, 2);
+          broadcastCombat(io, room);
+        }
+        const newAc = caster ? getEffectiveAc(caster) : (payload.targetAcBefore || 15) + 2;
+        const deflected =
+          payload.attackRollTotal !== undefined ? payload.attackRollTotal < newAc : false;
+        let rolledBackDmg = 0;
+        if (deflected && caster) {
+          const rb = rollbackRecentDamageForShield(io, room, caster.id);
+          if (rb.rolledBack) rolledBackDmg = rb.refundedDamage;
+          io.to(allChannel(room.roomCode)).emit('combat:shield-deflected', {
+            casterName: payload.casterName,
+            casterCombatantId: caster.id,
+            newAc,
+            attackRollTotal: payload.attackRollTotal,
+            rolledBackDmg,
+          });
+        }
+        const rollbackNote =
+          rolledBackDmg > 0 ? `（并自动退回已结算的 ${rolledBackDmg} 点伤害）` : '';
+        appendLog(io, room, {
+          id: `rx-mparry-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '怪物反应 · 格挡/招架',
+          senderRole: session.role,
+          content: deflected
+            ? `⚔️【${payload.casterName}】举刃【格挡】(+2 AC → ${newAc})，险险架开了 ${payload.attackerName || '攻击者'} 的近战斩击（命中 ${payload.attackRollTotal} < AC ${newAc}）${rollbackNote}！`
+            : `⚔️【${payload.casterName}】举刃【格挡】(+2 AC → ${newAc})，但仍未能架住这次近战攻击！`,
+        });
+        ack?.({ ok: true, deflected, refundedHp: rolledBackDmg });
+        return;
+      }
+
+      if (payload.spellKind === 'shield_master_evade') {
+        const refund = Math.max(0, Math.floor(payload.damageAmount || 0));
+        if (caster && refund > 0) {
+          applyHpDeltaToCombatant(io, room, caster, refund, '盾牌大师完全免伤');
+        } else if (caster) {
+          broadcastCombat(io, room);
+        }
+        appendLog(io, room, {
+          id: `rx-sm-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '专长反应 · 盾牌大师',
+          senderRole: session.role,
+          content: `🛡️【${payload.casterName}】敏捷豁免成功后消耗反应举盾护身，触发【盾牌大师】完全免除了【${payload.attackerName || '范围法术'}】的减半伤害（退血 +${refund} HP → 0 伤）！`,
+        });
+        ack?.({ ok: true, refundedHp: refund });
+        return;
+      }
+
       ack?.({ ok: true });
+    }
+  );
+
+  // V28: Basilisk (DC 12) / Medusa (DC 14) 2-Stage Petrifying Gaze!
+  socket.on(
+    'combat:petrifying-gaze',
+    (
+      payload: {
+        sourceName?: string;
+        targetCombatantId: string;
+        saveDc?: number;
+        failByFiveInstant?: boolean;
+      },
+      ack?: (res: { ok: boolean; stage?: number; passed?: boolean; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.targetCombatantId) {
+        ack?.({ ok: false, error: '仅 DM 可触发石化凝视' });
+        return;
+      }
+      const { room } = ctx;
+      const target = room.combat.combatants.find((c) => c.id === payload.targetCombatantId);
+      if (!target) {
+        ack?.({ ok: false, error: '未找到目标单位' });
+        return;
+      }
+      const dc = payload.saveDc || 12;
+      const srcName = payload.sourceName || '石化怪物';
+      let conBonus = 0;
+      if (target.type === 'pc' && target.ownerClientId) {
+        const sheet = room.members[target.ownerClientId]?.characterSheet;
+        if (sheet) {
+          const conMod = Math.floor((sheet.abilities.con - 10) / 2);
+          const pb = Math.ceil(sheet.level / 4) + 1;
+          conBonus = conMod + (sheet.savingThrows?.con ? pb : 0);
+        }
+      } else {
+        const sb = resolveMonsterStatBlock(target);
+        conBonus = sb.savingThrows?.con ?? Math.floor(((sb.abilities?.con ?? 10) - 10) / 2);
+      }
+      const roll = rollDiceExpression(`1d20${conBonus >= 0 ? `+${conBonus}` : conBonus}`);
+      const passed = roll.total >= dc;
+      appendLog(io, room, {
+        id: `petr-roll-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'roll',
+        visibility: target.isHidden ? 'dm' : 'public',
+        senderName: target.name,
+        senderRole: 'DM',
+        title: `石化凝视 · 体质豁免（对抗 ${srcName} DC ${dc}）`,
+        roll,
+        meta: { dcTarget: dc, dcSuccess: passed },
+      });
+
+      if (passed) {
+        if (target.petrificationStage === 1) {
+          target.petrificationStage = 0;
+          target.conditions = target.conditions.filter((c) => c !== '束缚');
+          syncMemberFromCombatant(io, room, target);
+          broadcastCombat(io, room);
+        }
+        appendLog(io, room, {
+          id: `petr-ok-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '石化凝视',
+          senderRole: 'DM',
+          content: `✨【${target.name}】体质豁免成功（${roll.total} ≥ DC ${dc}），摆脱了【${srcName}】的石化凝视！`,
+        });
+        ack?.({ ok: true, stage: 0, passed: true });
+        return;
+      }
+
+      const failByFive = Boolean(payload.failByFiveInstant) && dc - roll.total >= 5;
+      const curStage = target.petrificationStage || 0;
+      if (curStage >= 1 || failByFive) {
+        target.petrificationStage = 2;
+        const condSet = new Set<ConditionTag>(target.conditions);
+        condSet.delete('束缚');
+        condSet.add('石化');
+        const brokeConc = condSet.delete('专注');
+        target.conditions = Array.from(condSet);
+        if (brokeConc) clearConcentrationLinks(io, room, target, '陷入【石化】专注中断');
+        syncMemberFromCombatant(io, room, target);
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const m = room.members[target.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:condition-delta', {
+              add: ['石化'],
+              remove: brokeConc ? ['束缚', '专注'] : ['束缚'],
+              conditions: target.conditions,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `petr-s2-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '石化凝视 · 完全石化',
+          senderRole: 'DM',
+          content: `🗿【${target.name}】${
+            failByFive ? `体质豁免大败（低于 DC ${dc} 达 5 点以上）` : '第二次体质豁免失败'
+          }，彻底化作冰冷石像陷入【石化】状态！`,
+        });
+        ack?.({ ok: true, stage: 2, passed: false });
+      } else {
+        target.petrificationStage = 1;
+        if (!target.conditions.includes('束缚')) {
+          target.conditions = [...target.conditions, '束缚'];
+        }
+        syncMemberFromCombatant(io, room, target);
+        broadcastCombat(io, room);
+        if (target.type === 'pc' && target.ownerClientId) {
+          const m = room.members[target.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:condition-delta', {
+              add: ['束缚'],
+              remove: [],
+              conditions: target.conditions,
+            });
+          }
+        }
+        appendLog(io, room, {
+          id: `petr-s1-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: '石化凝视 · 1 阶段',
+          senderRole: 'DM',
+          content: `🪨【${target.name}】首次体质豁免失败（${roll.total} < DC ${dc}），躯体开始石化陷入【束缚】！下回合结束须再过一次 DC ${dc} 体质豁免，再败将彻底【石化】！`,
+        });
+        ack?.({ ok: true, stage: 1, passed: false });
+      }
     }
   );
 
@@ -4550,6 +4837,175 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           io.to(dmChannel(room.roomCode)).emit('combat:reaction-window', { window: rxWin });
         }
       }
+    }
+  );
+
+  // =========================================================================
+  // V27: Dynamic Faction / Attitude Switcher (with Group Turn-Hostile & Auto-Join Initiative!)
+  // =========================================================================
+  socket.on(
+    'combat:set-faction',
+    (
+      payload: {
+        combatantId?: string;
+        tokenId?: string;
+        faction: FactionType;
+        factionGroup?: string;
+        applyToGroup?: boolean;
+        joinInitiative?: boolean;
+      },
+      ack?: (res: { ok: boolean; affectedCount?: number; joinedId?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload?.faction) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room } = ctx;
+      let targetCmb = payload.combatantId
+        ? room.combat.combatants.find((c) => c.id === payload.combatantId)
+        : undefined;
+      let targetTok = payload.tokenId
+        ? room.battleMap.tokens.find((t) => t.id === payload.tokenId)
+        : targetCmb
+          ? findTokenForCombatant(targetCmb, room.battleMap.tokens)
+          : undefined;
+
+      if (!targetCmb && targetTok) {
+        targetCmb = room.combat.combatants.find(
+          (c) =>
+            (targetTok!.ownerClientId && c.ownerClientId === targetTok!.ownerClientId) ||
+            (targetTok!.entityId && c.entityId === targetTok!.entityId) ||
+            c.name === targetTok!.name
+        );
+      }
+
+      if (!targetCmb && !targetTok) {
+        ack?.({ ok: false });
+        return;
+      }
+
+      const nextGroup =
+        payload.factionGroup !== undefined
+          ? payload.factionGroup.trim() || undefined
+          : targetCmb?.factionGroup || targetTok?.factionGroup;
+
+      const updatedNames: string[] = [];
+      let joinedId: string | undefined;
+
+      const ensureTokenJoinedInitiative = (tok: MapToken): Combatant => {
+        const existing = room.combat.combatants.find(
+          (c) =>
+            (tok.entityId && c.entityId === tok.entityId) ||
+            c.name === tok.name
+        );
+        if (existing) return existing;
+        const preset = tok.monsterPresetId ? findSrdMonsterById(tok.monsterPresetId) : undefined;
+        const hp = preset?.hp ?? 16;
+        const ac = preset?.ac ?? 12;
+        const initBonus = preset?.initBonus ?? 1;
+        const rolled = rollDiceExpression(`1d20${initBonus >= 0 ? `+${initBonus}` : initBonus}`).total;
+        const sb = preset
+          ? resolveMonsterStatBlock({
+              id: tok.id,
+              name: tok.name,
+              hp,
+              ac,
+              initBonus,
+              statBlock: preset,
+            })
+          : resolveMonsterStatBlock({ id: tok.id, name: tok.name, hp, ac, initBonus });
+        const created: Combatant = {
+          id: `cmb-fac-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: tok.name,
+          type: tok.kind === 'Monster' ? 'monster' : 'npc',
+          faction: payload.faction,
+          factionGroup: nextGroup,
+          entityId: tok.entityId,
+          initiative: rolled,
+          initBonus,
+          hp,
+          maxHp: hp,
+          ac,
+          healthTier: computeHealthTier(hp, hp),
+          conditions: [],
+          isHidden: tok.isHidden,
+          meleeReachFt: inferMonsterMeleeReachFt(sb.actions || []),
+          resistances: sb.resistances,
+          immunities: sb.immunities,
+          vulnerabilities: sb.vulnerabilities,
+          damageAbsorption: sb.damageAbsorption,
+          conditionImmunities: sb.conditionImmunities,
+          magicResistance: sb.magicResistance,
+          statBlock: sb,
+          turnEconomy: createDefaultTurnEconomy(sb.speed || 30),
+        };
+        room.combat.combatants.push(created);
+        room.combat.combatants.sort((a, b) => (b.initiative ?? -99) - (a.initiative ?? -99));
+        joinedId = created.id;
+        return created;
+      };
+
+      if (payload.applyToGroup && nextGroup) {
+        for (const c of room.combat.combatants) {
+          if (c.factionGroup === nextGroup) {
+            c.faction = payload.faction;
+            updatedNames.push(c.name);
+          }
+        }
+        for (const t of room.battleMap.tokens) {
+          if (t.factionGroup === nextGroup) {
+            t.faction = payload.faction;
+            if (!updatedNames.includes(t.name)) updatedNames.push(t.name);
+            if (payload.joinInitiative && t.kind !== 'PC' && t.kind !== 'Companion') {
+              ensureTokenJoinedInitiative(t);
+            }
+          }
+        }
+      } else {
+        if (targetCmb) {
+          targetCmb.faction = payload.faction;
+          if (payload.factionGroup !== undefined) targetCmb.factionGroup = nextGroup;
+          updatedNames.push(targetCmb.name);
+        }
+        if (targetTok) {
+          targetTok.faction = payload.faction;
+          if (payload.factionGroup !== undefined) targetTok.factionGroup = nextGroup;
+          if (!updatedNames.includes(targetTok.name)) updatedNames.push(targetTok.name);
+          if (payload.joinInitiative && !targetCmb && targetTok.kind !== 'PC' && targetTok.kind !== 'Companion') {
+            ensureTokenJoinedInitiative(targetTok);
+          }
+        }
+      }
+
+      // Sync attitude into Known NPC Directory if matching name/group exists
+      let npcsChanged = false;
+      for (const npc of room.knownNpcs || []) {
+        if (
+          updatedNames.includes(npc.name) ||
+          (payload.applyToGroup && nextGroup && npc.factionGroup === nextGroup)
+        ) {
+          npc.faction = payload.faction;
+          npcsChanged = true;
+        }
+      }
+      if (npcsChanged) broadcastKnownNpcs(io, room);
+
+      broadcastCombat(io, room);
+      broadcastMap(io, room);
+      const fMeta = FACTION_META[payload.faction];
+      appendLog(io, room, {
+        id: `fac-${Date.now()}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '阵营变动',
+        senderRole: 'DM',
+        content: `${fMeta.emoji}【${updatedNames.join('、')}】的立场已转变为【${fMeta.label}】${
+          nextGroup ? `（所属阵营：${nextGroup}）` : ''
+        }${joinedId ? '，并已投掷先攻加入战斗！' : '！'}`,
+      });
+      ack?.({ ok: true, affectedCount: updatedNames.length, joinedId });
     }
   );
 }

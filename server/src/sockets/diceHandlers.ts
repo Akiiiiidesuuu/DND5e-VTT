@@ -6,7 +6,9 @@ import {
   calcTokenDistanceFt,
   evaluateGroupCheck5e,
   findTokenForCombatant,
+  getEffectiveFaction,
   INCAPACITATING_CONDITIONS,
+  isCombatantHostileToParty,
   isAttackMagicalOrSilvered5e,
   parseSlashRollCommand,
   rollDiceExpression,
@@ -25,7 +27,9 @@ import {
   broadcastMap,
   clearConcentrationLinks,
   dmChannel,
+  emitNeutralProvocation,
   getAuthorizedRoom,
+  recordSessionStat,
   requireDm,
   syncMemberFromCombatant,
 } from './helpers.js';
@@ -121,7 +125,21 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           meta.dcSuccess = result.total >= meta.dcTarget;
         }
 
-        // Authoritative Target Attack Hit vs Effective AC Check (strictly hides monster AC from PL!)
+        // V27: Track Nat 20 / Nat 1 milestones in Session Recap stats
+        if (!isSecret && (result.isCritSuccess || result.isCritFail)) {
+          const rollerName = payload.senderOverride || session.nickname;
+          recordSessionStat(io, room, {
+            actorName: rollerName,
+            isPc: session.role === 'PL',
+            nat20s: result.isCritSuccess ? 1 : 0,
+            nat1s: result.isCritFail ? 1 : 0,
+            highlight: result.isCritSuccess
+              ? `🌟【${rollerName}】在「${payload.label || '检定'}」掷出大成功 NAT 20（总计 ${result.total}）！`
+              : `💀【${rollerName}】在「${payload.label || '检定'}」掷出大失败 NAT 1！`,
+          });
+        }
+
+        // Authoritative Target Attack Hit vs Effective AC Check (strictly hides hostile AC from PL!)
         const targetCombatant = meta?.targetCombatantId
           ? room.combat.combatants.find((c) => c.id === meta.targetCombatantId)
           : undefined;
@@ -137,6 +155,23 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               : result.isCritFail
                 ? false
                 : result.total >= effectiveAc;
+          }
+          // V27: Provoking a Neutral NPC by attacking (even on a miss!) alerts DM immediately!
+          if (
+            meta.isAttack &&
+            session.role === 'PL' &&
+            getEffectiveFaction(targetCombatant) === 'neutral'
+          ) {
+            const linkedTok = findTokenForCombatant(targetCombatant, room.battleMap.tokens);
+            emitNeutralProvocation(io, room, {
+              attackerName: payload.senderOverride || session.nickname,
+              attackerClientId: session.clientId,
+              targetCombatantId: targetCombatant.id,
+              targetTokenId: linkedTok?.id,
+              targetName: targetCombatant.name,
+              factionGroup: targetCombatant.factionGroup || linkedTok?.factionGroup,
+              actionName: payload.label || '攻击',
+            });
           }
         }
 
@@ -442,6 +477,23 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           });
         }
 
+        // V28: Mobile Feat (PHB p.168) — making a melee attack against a creature prevents OA from that creature for the rest of the turn!
+        if (!isSecret && meta?.isAttack && !meta.attackIsRanged && targetCombatant) {
+          const mobileAttacker = room.combat.combatants.find(
+            (c) =>
+              (session.role === 'PL' && c.ownerClientId === session.clientId) ||
+              c.name === entry.senderName
+          );
+          if (mobileAttacker?.hasMobileFeat) {
+            const set = new Set(mobileAttacker.mobileAttackedTargetIds || []);
+            if (!set.has(targetCombatant.id)) {
+              set.add(targetCombatant.id);
+              mobileAttacker.mobileAttackedTargetIds = Array.from(set);
+              broadcastCombat(io, room);
+            }
+          }
+        }
+
         // 5e Reaction Spell Window: Enemy attack HIT a living PC -> offer Shield (+5 AC) to deflect!
         if (
           !isSecret &&
@@ -528,13 +580,26 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               (a) => a.actionCost === 'reaction' && /护盾术|shield/i.test(a.name)
             )
           );
+          const monHasParry = Boolean(
+            !meta.attackIsRanged &&
+              targetCombatant.statBlock?.actions?.some(
+                (a) => a.actionCost === 'reaction' && /格挡|招架|parry/i.test(a.name)
+              )
+          );
           const monSlots = targetCombatant.monsterSpellSlots || {};
           const monHasSlot = Object.values(monSlots).some((sl) => sl && sl.max > sl.used);
+          const dmEligible: ReactionSpellKind[] = [];
           if (monHasShield && (Object.keys(monSlots).length === 0 || monHasSlot)) {
+            dmEligible.push('shield');
+          }
+          if (monHasParry) {
+            dmEligible.push('monster_parry');
+          }
+          if (dmEligible.length > 0) {
             const attackerCmb = room.combat.combatants.find((c) => c.name === entry.senderName);
             const targetAcBefore = getEffectiveAc(targetCombatant);
             const dmWin: ReactionSpellWindow = {
-              id: `rx-mon-shield-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              id: `rx-mon-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               triggerKind: 'attack_hit',
               targetRole: 'DM',
               targetCombatantId: targetCombatant.id,
@@ -543,7 +608,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               attackerName: entry.senderName,
               attackRollTotal: result.total,
               targetAcBefore,
-              eligibleSpells: ['shield'],
+              eligibleSpells: dmEligible,
               createdAt: Date.now(),
             };
             io.to(dmChannel(room.roomCode)).emit('combat:reaction-window', { window: dmWin });
@@ -973,7 +1038,11 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         | 'slow'
         | 'banish'
         | 'fly'
-        | 'spiritual_weapon';
+        | 'spiritual_weapon'
+        | 'pass_without_trace'
+        | 'wall_of_force'
+        | 'forcecage'
+        | 'monster_heal';
       amount?: number;
       effectName: string;
       sourceName?: string;
@@ -986,6 +1055,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       castLevel?: number;
       damageExpr?: string;
       endOfTurnSave?: { condition: ConditionTag; saveAbility: AbilityKey; saveDc: number };
+      x?: number;
+      y?: number;
     }) => {
       const ctx = getAuthorizedRoom(socket);
       if (!ctx || !payload?.targetCombatantId) return;
@@ -1213,6 +1284,144 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           senderRole: session.role,
           content: `🪽【${sourceName}】对【${target.name}】专注施放【飞行术】：获得 60 尺飞行速度（已升空 10 尺，可在棋子右键继续调整高度）！`,
         });
+      } else if (payload.kind === 'pass_without_trace') {
+        const caster =
+          (payload.casterCombatantId
+            ? room.combat.combatants.find((c) => c.id === payload.casterCombatantId)
+            : undefined) || target;
+        const casterTok = findTokenForCombatant(caster, room.battleMap.tokens);
+        const casterIsHostile = isCombatantHostileToParty(caster);
+        const affected: string[] = [];
+        const links = [...(caster.concentrationLinks || [])];
+        if (!caster.conditions.includes('专注')) {
+          caster.conditions = [...caster.conditions, '专注'];
+        }
+        for (const ally of room.combat.combatants) {
+          if (isCombatantHostileToParty(ally) !== casterIsHostile) continue;
+          if ((ally.hp ?? 1) <= 0) continue;
+          const aTok = findTokenForCombatant(ally, room.battleMap.tokens);
+          if (casterTok && aTok && calcTokenDistanceFt(casterTok, aTok, room.battleMap.gridSize) > 30) {
+            continue;
+          }
+          ally.customBuffs = [
+            ...(ally.customBuffs || []).filter((b) => !/行动无踪/.test(b.name)),
+            {
+              id: `pwt-${Date.now()}-${Math.random().toString(36).slice(2, 4)}`,
+              name: '行动无踪 (+10 隐匿)',
+              polarity: 'buff',
+              durationMode: 'concentration',
+              note: '专注 1 小时：30 尺内盟友敏捷（隐匿）检定 +10 且无法被非魔法手段追踪',
+            },
+          ];
+          links.push({ targetCombatantId: ally.id, condition: '行动无踪' });
+          affected.push(ally.name);
+          syncMemberFromCombatant(io, room, ally, { broadcast: false });
+          if (ally.type === 'pc' && ally.ownerClientId) {
+            const m = room.members[ally.ownerClientId];
+            if (m?.socketId) {
+              io.to(m.socketId).emit('character:buffs-synced', { customBuffs: ally.customBuffs });
+            }
+          }
+        }
+        caster.concentrationLinks = links;
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `pwt-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '行动无踪',
+          senderRole: session.role,
+          content: `🌫️【${sourceName}】专注施放【行动无踪】：30 尺内盟友（${affected.join('、') || caster.name}）隐匿检定 +10（专注中断自动消散）！`,
+        });
+      } else if (payload.kind === 'wall_of_force') {
+        const caster =
+          (payload.casterCombatantId
+            ? room.combat.combatants.find((c) => c.id === payload.casterCombatantId)
+            : undefined) || target;
+        const g = Math.max(24, room.battleMap.gridSize || 64);
+        const refTok =
+          findTokenForCombatant(target, room.battleMap.tokens) ||
+          findTokenForCombatant(caster, room.battleMap.tokens);
+        const cx = payload.x ?? (refTok ? refTok.x : g * 6);
+        const cy = payload.y ?? (refTok ? refTok.y - g : g * 5);
+        const wallId = `fwall-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        if (!room.battleMap.walls) room.battleMap.walls = [];
+        room.battleMap.walls.push({
+          id: wallId,
+          x1: Math.max(0, Math.round(cx - g * 2.5)),
+          y1: Math.max(0, Math.round(cy)),
+          x2: Math.min(1600, Math.round(cx + g * 2.5)),
+          y2: Math.max(0, Math.round(cy)),
+          kind: 'wall',
+          isOpen: false,
+          isForceWall: true,
+          casterCombatantId: caster.id,
+        });
+        if (!caster.conditions.includes('专注')) {
+          caster.conditions = [...caster.conditions, '专注'];
+        }
+        caster.concentrationLinks = [
+          ...(caster.concentrationLinks || []),
+          { targetCombatantId: caster.id, condition: '力墙', wallIds: [wallId] },
+        ];
+        broadcastMap(io, room);
+        broadcastCombat(io, room);
+        appendLog(io, room, {
+          id: `wof-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '力墙术',
+          senderRole: session.role,
+          content: `🔷【${sourceName}】专注施放【力墙术】：在战棋地图上升起一道无敌的透明力场墙体（不可穿透，专注中断自动消散）！`,
+        });
+      } else if (payload.kind === 'forcecage') {
+        const caster =
+          (payload.casterCombatantId
+            ? room.combat.combatants.find((c) => c.id === payload.casterCombatantId)
+            : undefined) || target;
+        const g = Math.max(24, room.battleMap.gridSize || 64);
+        const refTok = findTokenForCombatant(target, room.battleMap.tokens);
+        const cx = payload.x ?? (refTok ? refTok.x : g * 6);
+        const cy = payload.y ?? (refTok ? refTok.y : g * 5);
+        const half = g * 2; // 20x20ft box (4x4 grid cells)
+        const left = Math.max(0, Math.round(cx - half));
+        const right = Math.min(1600, Math.round(cx + half));
+        const top = Math.max(0, Math.round(cy - half));
+        const bottom = Math.min(1040, Math.round(cy + half));
+        const baseId = `fcage-${Date.now()}`;
+        if (!room.battleMap.walls) room.battleMap.walls = [];
+        room.battleMap.walls.push(
+          { id: `${baseId}-n`, x1: left, y1: top, x2: right, y2: top, kind: 'wall', isOpen: false, isForceWall: true, casterCombatantId: caster.id },
+          { id: `${baseId}-s`, x1: left, y1: bottom, x2: right, y2: bottom, kind: 'wall', isOpen: false, isForceWall: true, casterCombatantId: caster.id },
+          { id: `${baseId}-w`, x1: left, y1: top, x2: left, y2: bottom, kind: 'wall', isOpen: false, isForceWall: true, casterCombatantId: caster.id },
+          { id: `${baseId}-e`, x1: right, y1: top, x2: right, y2: bottom, kind: 'wall', isOpen: false, isForceWall: true, casterCombatantId: caster.id }
+        );
+        broadcastMap(io, room);
+        appendLog(io, room, {
+          id: `fcage-log-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '力场监牢',
+          senderRole: session.role,
+          content: `💠【${sourceName}】施放 7 环【力场监牢】（无需专注）：在【${target.name}】四周筑起 20×20 尺不可穿透的立体力场囚笼！`,
+        });
+      } else if (payload.kind === 'monster_heal') {
+        const healExpr = payload.damageExpr || '1d8+2';
+        const healRoll = rollDiceExpression(healExpr);
+        appendLog(io, room, {
+          id: `mheal-roll-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'roll',
+          visibility: target.isHidden ? 'dm' : 'public',
+          senderName: sourceName,
+          senderRole: session.role,
+          title: `${payload.effectName} · 治疗量（→ ${target.name}）`,
+          roll: healRoll,
+        });
+        applyHpDeltaToCombatant(io, room, target, healRoll.total, payload.effectName);
       } else if (payload.kind === 'spiritual_weapon') {
         target.spiritualWeaponActive = {
           castLevel: payload.castLevel || 2,

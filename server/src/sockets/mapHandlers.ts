@@ -5,13 +5,18 @@ import {
   canCreatureSeeTarget5e,
   createDefaultTurnEconomy,
   evaluateTokenPathOccupancy5e,
+  findBlockingWall5e,
   findCombatantForToken,
   findOpportunityAttackThreateners,
   findTokenForCombatant,
+  findTriggeredTrapsOnPath5e,
+  hasMonsterIncorporealMove5e,
+  hasMonsterSpiderClimb5e,
   isTokenInsideHazardZone5e,
   type BattleMapState,
   type MapHazardZone,
   type MapToken,
+  type TrapTriggerPrompt,
 } from '@dnd-vtt/shared';
 import {
   allChannel,
@@ -27,6 +32,7 @@ import {
   resyncSilenceZones,
 } from './helpers.js';
 import { triggerHazardZonesForCombatant } from '../utils/combatResolution.js';
+import { revealAutoFogForAllPartyTokens } from './v27Handlers.js';
 
 export function registerMapHandlers(io: Server, socket: Socket): void {
   socket.on(
@@ -95,8 +101,18 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         id: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: payload.token.name || session.nickname,
         kind: isDm ? payload.token.kind : isPlCompanion ? 'Companion' : 'PC',
+        faction: isDm
+          ? payload.token.faction ||
+            (payload.token.kind === 'Monster'
+              ? 'hostile'
+              : payload.token.kind === 'NPC'
+                ? 'neutral'
+                : 'ally')
+          : 'ally',
+        factionGroup: isDm ? payload.token.factionGroup : undefined,
         ownerClientId: isDm ? payload.token.ownerClientId : session.clientId,
         entityId: isDm ? payload.token.entityId : undefined,
+        monsterPresetId: isDm ? payload.token.monsterPresetId : undefined,
         x: Number.isFinite(payload.token.x) ? payload.token.x : 192,
         y: Number.isFinite(payload.token.y) ? payload.token.y : 192,
         elevationFt: Number.isFinite(payload.token.elevationFt)
@@ -175,6 +191,18 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
           x: token.x,
           y: token.y,
         });
+        // V28: Mounted Combat — moving a Mount automatically carries any mounted rider token(s)!
+        for (const rider of room.battleMap.tokens) {
+          if (rider.mountedOnTokenId === token.id) {
+            rider.x = token.x;
+            rider.y = token.y;
+            io.to(allChannel(room.roomCode)).emit('token:moved', {
+              tokenId: rider.id,
+              x: rider.x,
+              y: rider.y,
+            });
+          }
+        }
         return;
       }
 
@@ -278,7 +306,11 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
             }
           }
         }
-        const hazardDiffExtraFt = (inDifficultHazard ? moveEval.baseFt : 0) + paintedDiffExtraFt;
+        // V28: Mobile Feat Dash (PHB p.168) ignores difficult terrain for the rest of the turn!
+        const ignoresDifficultTerrain = Boolean(active.hasMobileFeat && active.dashedThisTurn);
+        const hazardDiffExtraFt = ignoresDifficultTerrain
+          ? 0
+          : (inDifficultHazard ? moveEval.baseFt : 0) + paintedDiffExtraFt;
         const basePlusDragAndHazardFt = moveEval.costFt * dragMultiplier + hazardDiffExtraFt;
         if (basePlusDragAndHazardFt > active.turnEconomy.movementRemaining) {
           socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
@@ -451,7 +483,8 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
               });
               return;
             }
-            const dmTotalCost = moveEval.costFt + dmOcc.extraDifficultFt;
+            const dmExtraDiff = hasMonsterSpiderClimb5e(active.statBlock) ? 0 : dmOcc.extraDifficultFt;
+            const dmTotalCost = moveEval.costFt + dmExtraDiff;
             if (dmTotalCost > active.turnEconomy.movementRemaining) {
               socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
               socket.emit('error:toast', {
@@ -518,10 +551,77 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       }
     }
 
+    // V27+V28: Tactical Wall / Closed Door movement check (Ghost Incorporeal Movement passes through walls!)
+    const movedCmbForWall = findCombatantForToken(token, room.combat.combatants);
+    const isIncorporealMover = hasMonsterIncorporealMove5e(movedCmbForWall?.statBlock);
+    if (
+      (session.role === 'PL' || Boolean(payload.dmRuleMode)) &&
+      !payload.dmFreeMode &&
+      !isIncorporealMover &&
+      (targetX !== prevX || targetY !== prevY) &&
+      (room.battleMap.walls || []).length > 0
+    ) {
+      const blockingWall = findBlockingWall5e(
+        prevX,
+        prevY,
+        targetX,
+        targetY,
+        room.battleMap.walls
+      );
+      if (blockingWall) {
+        socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+        socket.emit('error:toast', {
+          message:
+            blockingWall.isForceWall
+              ? '🔷 前方有【力墙术/力场监牢】阻挡，无法穿过！'
+              : blockingWall.kind === 'wall'
+                ? '🧱 前方有实心墙体阻挡，无法穿过！'
+                : blockingWall.kind === 'locked_door'
+                  ? '🔒 前方的门已上锁，无法穿过！'
+                  : '🚪 前方的门目前是关闭的，请先点击门打开！',
+        });
+        return;
+      }
+    } else if (
+      isIncorporealMover &&
+      (targetX !== prevX || targetY !== prevY) &&
+      (room.battleMap.walls || []).length > 0 &&
+      findBlockingWall5e(prevX, prevY, targetX, targetY, room.battleMap.walls)
+    ) {
+      appendLog(io, room, {
+        id: `incorp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: token.isHidden ? 'dm' : 'public',
+        senderName: '虚体移动',
+        senderRole: 'DM',
+        content: `👻【${token.name}】以【虚体移动】直接穿墙而过（若在墙体内结束回合将受 1d10 力场伤害）！`,
+      });
+    }
+
     const deltaX = targetX - prevX;
     const deltaY = targetY - prevY;
     token.x = targetX;
     token.y = targetY;
+
+    // V28: Mounted Combat — moving a mount carries its rider; rider moving away dismounts!
+    if (deltaX !== 0 || deltaY !== 0) {
+      for (const rider of room.battleMap.tokens) {
+        if (rider.mountedOnTokenId === token.id) {
+          rider.x = token.x;
+          rider.y = token.y;
+          const rChan = rider.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
+          io.to(rChan).emit('token:moved', { tokenId: rider.id, x: rider.x, y: rider.y });
+        }
+      }
+      if (token.mountedOnTokenId) {
+        const mount = room.battleMap.tokens.find((m) => m.id === token.mountedOnTokenId);
+        if (!mount || calcTokenDistanceFt(token, mount, room.battleMap.gridSize) > 5) {
+          token.mountedOnTokenId = undefined;
+          broadcastMap(io, room);
+        }
+      }
+    }
 
     if (token.isHidden) {
       io.to(dmChannel(room.roomCode)).emit('token:moved', {
@@ -535,6 +635,57 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         x: token.x,
         y: token.y,
       });
+    }
+
+    // V27: Auto-Reveal Fog of War around moving PC/Companion tokens (respecting closed walls & doors)
+    if (
+      room.battleMap.fog?.enabled &&
+      room.battleMap.autoFogVision &&
+      (token.kind === 'PC' || token.kind === 'Companion')
+    ) {
+      if (revealAutoFogForAllPartyTokens(room)) {
+        broadcastMap(io, room);
+      }
+    }
+
+    // V27: Secret Trap Trigger detection when PC token enters an armed trap!
+    if (
+      token.kind === 'PC' &&
+      (deltaX !== 0 || deltaY !== 0) &&
+      (room.battleMap.traps || []).length > 0
+    ) {
+      const steppedTraps = findTriggeredTrapsOnPath5e({
+        prevX,
+        prevY,
+        x: targetX,
+        y: targetY,
+        gridSize: room.battleMap.gridSize,
+        traps: room.battleMap.traps,
+      });
+      if (steppedTraps.length > 0) {
+        const victimCmb = findCombatantForToken(token, room.combat.combatants);
+        const ownerMem = token.ownerClientId ? room.members[token.ownerClientId] : undefined;
+        const passivePerc = ownerMem?.characterSummary?.passivePerception ?? 10;
+        for (const trap of steppedTraps) {
+          const prompt: TrapTriggerPrompt = {
+            id: `ttrig-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            trapId: trap.id,
+            trapName: trap.name,
+            victimCombatantId: victimCmb?.id,
+            victimTokenId: token.id,
+            victimName: token.name,
+            passivePerception: passivePerc,
+            detectDc: trap.detectDc,
+            passiveDetected: passivePerc >= trap.detectDc,
+            saveAbility: trap.saveAbility,
+            saveDc: trap.saveDc,
+            damageExpr: trap.damageExpr,
+            damageType: trap.damageType,
+            createdAt: Date.now(),
+          };
+          io.to(dmChannel(room.roomCode)).emit('dm:trap-triggered', { prompt });
+        }
+      }
     }
 
     // V25: Drag any creature currently grappled by this mover + trigger entered MapHazardZones!

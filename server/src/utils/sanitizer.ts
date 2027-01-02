@@ -1,5 +1,7 @@
 import {
   computeHealthTier,
+  getEffectiveFaction,
+  isCombatantHostileToParty,
   type BattleMapState,
   type ClientRoomState,
   type Combatant,
@@ -27,6 +29,9 @@ export function sanitizeMapForRole(map: BattleMapState, role: MemberRole): Battl
 
   return {
     ...map,
+    // V27: Strip unrevealed traps & closed secret doors from PL views!
+    traps: (map.traps || []).filter((tr) => tr.revealed),
+    walls: (map.walls || []).filter((w) => !(w.kind === 'secret_door' && !w.isOpen)),
     tokens: map.tokens
       .filter((t) => {
         if (t.isHidden) return false;
@@ -50,15 +55,17 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
   if (role === 'DM') {
     return { ...combatant, healthTier };
   }
-  if (combatant.type === 'monster') {
+  if (isCombatantHostileToParty(combatant)) {
     return {
       id: combatant.id,
       name: combatant.name,
       type: combatant.type,
+      faction: getEffectiveFaction(combatant),
+      factionGroup: combatant.factionGroup,
       entityId: combatant.entityId,
       initiative: combatant.initiative,
       initBonus: combatant.initBonus,
-      // Explicitly omit exact HP, AC, and statBlock for monsters on PL side
+      // Explicitly omit exact HP, AC, and statBlock for hostile enemies on PL side
       hp: undefined,
       maxHp: undefined,
       tempHp: undefined,
@@ -66,6 +73,9 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       statBlock: undefined,
       healthTier,
       knockedOut: combatant.knockedOut,
+      surprised: combatant.surprised,
+      slowedActive: combatant.slowedActive,
+      banished: combatant.banished,
       conditions: combatant.conditions,
       turnEconomy: combatant.turnEconomy,
       grappledBy: combatant.grappledBy,
@@ -78,7 +88,7 @@ export function sanitizeCombatantForRole(combatant: Combatant, role: MemberRole)
       isHidden: false,
     };
   }
-  return { ...combatant, healthTier };
+  return { ...combatant, faction: getEffectiveFaction(combatant), healthTier };
 }
 
 export function sanitizeCombatForRole(combat: CombatState, role: MemberRole): CombatState {
@@ -122,6 +132,16 @@ export function sanitizeRoomForRole(room: ServerRoomState, role: MemberRole): Cl
     gameClock: room.gameClock,
     ambientAudio: room.ambientAudio,
     activeGroupCheck: room.activeGroupCheck ?? null,
+    containers:
+      role === 'DM'
+        ? room.containers || []
+        : (room.containers || []).filter((c) => c.openToPlayers),
+    quests: room.quests || [],
+    knownNpcs:
+      role === 'DM'
+        ? room.knownNpcs || []
+        : (room.knownNpcs || []).filter((n) => n.revealed),
+    sessionStats: room.sessionStats,
   };
 
   if (role === 'DM') {

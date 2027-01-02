@@ -1,6 +1,6 @@
 import type { BattleMapState } from './map.js';
-import type { CharacterSheet, DeathSavesState } from './character.js';
-import type { CombatState, CoverLevel, CustomBuff } from './combat.js';
+import type { CharacterSheet, DeathSavesState, InventoryItem } from './character.js';
+import type { CombatState, CoverLevel, CustomBuff, FactionType } from './combat.js';
 import type { LogEntry } from './dice.js';
 import type { ModulePackage } from './module.js';
 
@@ -23,6 +23,10 @@ export interface RoomHouseRules {
   bg3HelpUpEnabled?: boolean;
   /** V26 Tier-3: DMG p.251 optional Flanking rule (two opposite-side melee allies grant melee Advantage) */
   flankingAdvantage?: boolean;
+  /** V28: PHB p.176 Variant Encumbrance (>5×STR -10ft speed, >10×STR -20ft & STR/DEX/CON disadv) */
+  encumbranceSpeedPenalty?: boolean;
+  /** V28: PHB p.198 Underwater Combat (non-piercing melee disadv unless swim speed, Fire resistance) */
+  underwaterCombat?: boolean;
 }
 
 export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
@@ -34,6 +38,8 @@ export const DEFAULT_ROOM_HOUSE_RULES: RoomHouseRules = {
   anyClassCanUseScrolls: false,
   bg3HelpUpEnabled: false,
   flankingAdvantage: false,
+  encumbranceSpeedPenalty: false,
+  underwaterCombat: false,
 };
 
 export interface CharacterSummary {
@@ -131,6 +137,74 @@ export interface GroupCheckState {
   groupPassed?: boolean;
 }
 
+/** V27: Loot Chest / Merchant Shop item */
+export interface RoomContainerItem {
+  id: string;
+  name: string;
+  kind: InventoryItem['kind'];
+  quantity: number;
+  priceGp: number;
+  weight?: number;
+  description?: string;
+  srdItemId?: string;
+  acBonus?: number;
+  damageExpr?: string;
+  damageType?: string;
+  spellId?: string;
+  spellLevel?: number;
+}
+
+export interface RoomContainer {
+  id: string;
+  kind: 'shop' | 'chest';
+  title: string;
+  description?: string;
+  openToPlayers: boolean;
+  items: RoomContainerItem[];
+  createdAt: number;
+}
+
+/** V27: Shared Party Quest Journal entry */
+export interface QuestEntry {
+  id: string;
+  title: string;
+  kind: 'main' | 'side';
+  status: 'active' | 'completed' | 'failed';
+  summary: string;
+  updatedAt: number;
+}
+
+/** V27: Shared Known NPC Attitude Directory entry */
+export interface KnownNpcEntry {
+  id: string;
+  name: string;
+  roleTitle?: string;
+  faction: FactionType;
+  factionGroup?: string;
+  notes?: string;
+  avatarUrl?: string;
+  /** Only revealed NPCs are visible to PLs */
+  revealed: boolean;
+}
+
+/** V27: Live Session MVP & Combat Recap Statistics */
+export interface ActorRecapStats {
+  name: string;
+  isPc: boolean;
+  damageDealt: number;
+  damageTaken: number;
+  healingDone: number;
+  kills: number;
+  nat20s: number;
+  nat1s: number;
+}
+
+export interface SessionRecapStats {
+  startedAt: number;
+  byActor: Record<string, ActorRecapStats>;
+  highlights: Array<{ timestamp: number; text: string }>;
+}
+
 export interface ServerRoomState {
   roomCode: string;
   createdAt: number;
@@ -146,6 +220,14 @@ export interface ServerRoomState {
   ambientAudio?: AmbientAudioState;
   /** V26 Tier-3: Active party group check */
   activeGroupCheck?: GroupCheckState | null;
+  /** V27: Merchant Shops & Loot Chests */
+  containers?: RoomContainer[];
+  /** V27: Shared Party Quest Journal */
+  quests?: QuestEntry[];
+  /** V27: Known NPC Directory & Attitude Tracker */
+  knownNpcs?: KnownNpcEntry[];
+  /** V27: Session Recap & MVP Statistics */
+  sessionStats?: SessionRecapStats;
   // Protected DM-only data
   module: ModulePackage | null;
   activeSceneId: string | null;
@@ -163,6 +245,10 @@ export interface ClientRoomState {
   gameClock?: GameClockState;
   ambientAudio?: AmbientAudioState;
   activeGroupCheck?: GroupCheckState | null;
+  containers?: RoomContainer[];
+  quests?: QuestEntry[];
+  knownNpcs?: KnownNpcEntry[];
+  sessionStats?: SessionRecapStats;
   // Present ONLY for DM clients; undefined for PL clients
   module?: ModulePackage | null;
   activeSceneId?: string | null;
@@ -176,6 +262,10 @@ export interface RoomSnapshotExport {
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
   houseRules?: RoomHouseRules;
+  containers?: RoomContainer[];
+  quests?: QuestEntry[];
+  knownNpcs?: KnownNpcEntry[];
+  sessionStats?: SessionRecapStats;
   module: ModulePackage | null;
   activeSceneId: string | null;
 }

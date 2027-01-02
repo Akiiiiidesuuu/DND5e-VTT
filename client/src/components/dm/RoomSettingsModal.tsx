@@ -253,6 +253,56 @@ export const RoomSettingsModal: React.FC = () => {
                 {houseRules.flankingAdvantage ? '已开启夹击优势' : '已关闭（标准5e）'}
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-obsidian-800 bg-obsidian-950/80 px-3 py-2.5">
+              <div>
+                <div className="font-bold text-slate-100">🎒 变体负重减速 (PHB p.176)</div>
+                <div className="text-[11px] text-slate-400">
+                  背包总重超 5×力量 时移动 -10 尺；超 10×力量 时移动 -20 尺且物理检定与攻击劣势
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!isDm}
+                onClick={() =>
+                  updateHouseRules({
+                    encumbranceSpeedPenalty: !houseRules.encumbranceSpeedPenalty,
+                  })
+                }
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  houseRules.encumbranceSpeedPenalty
+                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                    : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
+                }`}
+              >
+                {houseRules.encumbranceSpeedPenalty ? '已开启变体负重' : '已关闭（标准负重）'}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-obsidian-800 bg-obsidian-950/80 px-3 py-2.5">
+              <div>
+                <div className="font-bold text-slate-100">🌊 水下战斗环境 (PHB p.198)</div>
+                <div className="text-[11px] text-slate-400">
+                  水下非穿刺近战武器攻击自动劣势（除非拥有游泳速度），且全体水下单位自动获得火焰伤害抗性
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!isDm}
+                onClick={() =>
+                  updateHouseRules({
+                    underwaterCombat: !houseRules.underwaterCombat,
+                  })
+                }
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  houseRules.underwaterCombat
+                    ? 'border-sky-400/70 bg-sky-500/20 text-sky-200'
+                    : 'border-obsidian-700 bg-obsidian-900 text-slate-400'
+                }`}
+              >
+                {houseRules.underwaterCombat ? '🌊 水下环境中' : '陆地环境（默认）'}
+              </button>
+            </div>
           </div>
 
           {/* Section 2: PL Character Sheet DIY Permission Control */}

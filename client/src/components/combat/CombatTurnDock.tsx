@@ -26,6 +26,7 @@ import {
   checkFreeHandForGrapple5e,
   computeAttackAdvantage5e,
   computeBlessBaneRollModifier5e,
+  computeEncumbrancePenalty5e,
   computeEquipmentDerivedStats5e,
   CONDITION_RULES,
   createDefaultTurnEconomy,
@@ -34,9 +35,11 @@ import {
   evaluateArmorProficiencyPenalty5e,
   evaluateCustomBuffModifiers5e,
   evaluateLightAndSight5e,
+  evaluateMonsterSpecialBonusDamage5e,
   evaluateOpportunityAttack5e,
   evaluateSneakAttack5e,
   evaluateSpellScrollUsability5e,
+  evaluateUnderwaterCombat5e,
   extractSingleWeaponDie5e,
   findTokenForCombatant,
   formatSigned,
@@ -45,6 +48,7 @@ import {
   getCharacterFeatsAndInvocations5e,
   getCharacterMeleeReachFt,
   getCharacterSkillBonus5e,
+  getCrossbowExpertBonusAttack5e,
   getExhaustionEffects5e,
   getMonkUnarmedDamageExpr,
   getPaladinAuraBonus5e,
@@ -53,6 +57,7 @@ import {
   getRacialPassives5e,
   getSuperiorityDie,
   getTwoWeaponOffhandAttack5e,
+  hasMonsterSunlightPenalty5e,
   hasPackTacticsAdvantage5e,
   hasReliableTalent5e,
   hasTotalCover5e,
@@ -69,6 +74,7 @@ import {
   resolveSpellMeta5e,
   resolveWeaponAttackProfile5e,
   spellRequiresSight5e,
+  SRD_SPELLS,
   SRD_WILD_SHAPE_BEASTS,
   validateBonusActionSpellRule5e,
   validateGrappleOrShoveSize5e,
@@ -1045,11 +1051,25 @@ export const CombatTurnDock: React.FC = () => {
                 targetToken: findTokenForCombatant(primaryTarget, battleMap.tokens),
                 battleMap,
                 observerSensesText: targetMonster.statBlock?.senses,
-                observerHasSunlightSensitivity: (targetMonster.statBlock?.traits || []).some((t) =>
-                  /日光敏感|sunlight sensitivity/i.test(`${t.name} ${t.description}`)
-                ),
+                observerHasSunlightSensitivity: hasMonsterSunlightPenalty5e(targetMonster.statBlock),
               })
             : null;
+        // V28: Assassin Assassinate, Hobgoblin Martial Advantage, Bugbear Surprise Attack, Spy Sneak Attack!
+        const monSpecial = evaluateMonsterSpecialBonusDamage5e({
+          attacker: targetMonster,
+          target: primaryTarget,
+          combatants: combat.combatants,
+          battleMap,
+          round: combat.round,
+          attackAdvMode: packAdv || monFlank.flanked || helpAdv || hiddenAdv ? 'advantage' : 'normal',
+        });
+        const monUnderwater = evaluateUnderwaterCombat5e({
+          enabled: Boolean(houseRules.underwaterCombat),
+          isMelee: isMeleeStrike,
+          damageType: act.damageType,
+          weaponName: act.name,
+          hasSwimSpeed: /游泳|swim/i.test(`${targetMonster.statBlock?.senses || ''} ${targetMonster.statBlock?.traits?.map((t) => t.name).join(' ') || ''}`),
+        });
         const monAdvReasons = [
           packAdv ? '集群战术优势' : '',
           monFlank.flanked ? `夹击优势(协同${monFlank.allyName})` : '',
@@ -1057,6 +1077,9 @@ export const CombatTurnDock: React.FC = () => {
           hiddenAdv ? '隐匿未察觉优势' : '',
           targetRecklessAdv ? '目标鲁莽攻击优势' : '',
           selfRecklessAdv ? '鲁莽攻击优势' : '',
+          monSpecial.autoAdvantageReason || '',
+          monSpecial.autoCritReason || '',
+          monSpecial.extraDamageLabel || '',
         ].filter(Boolean);
         const condEval = computeAttackAdvantage5e({
           attackerConditions: targetMonster.conditions,
@@ -1069,14 +1092,21 @@ export const CombatTurnDock: React.FC = () => {
             [
               rangeCheck.status === 'disadvantage' ? rangeCheck.reason : '',
               monLightEval?.effectivelyBlindedAgainstTarget ? '黑暗无视觉劣势' : '',
-              monLightEval?.sunlightDisadvantage ? '日光敏感劣势' : '',
+              monLightEval?.sunlightDisadvantage ? '日光/日照敏感劣势' : '',
+              monUnderwater.meleeDisadvantage ? monUnderwater.reason || '' : '',
             ]
               .filter(Boolean)
               .join('；') || undefined,
           userOverride:
             defaultAdvantage !== 'normal'
               ? defaultAdvantage
-              : packAdv || monFlank.flanked || helpAdv || hiddenAdv || targetRecklessAdv || selfRecklessAdv
+              : packAdv ||
+                  monFlank.flanked ||
+                  helpAdv ||
+                  hiddenAdv ||
+                  targetRecklessAdv ||
+                  selfRecklessAdv ||
+                  monSpecial.autoAdvantage
                 ? 'advantage'
                 : undefined,
         });
@@ -1095,7 +1125,7 @@ export const CombatTurnDock: React.FC = () => {
           meta: {
             isAttack: true,
             targetCombatantId: selectedTargetId || undefined,
-            attackAutoCrit: condEval.autoCritOnHit,
+            attackAutoCrit: condEval.autoCritOnHit || monSpecial.autoCritOnHit,
             attackIsMelee: isMeleeStrike,
             attackIsRanged: !isMeleeStrike,
             isMagicalOrSilvered: isAttackMagicalOrSilvered5e(act.name, act.damageType),
@@ -1136,11 +1166,11 @@ export const CombatTurnDock: React.FC = () => {
               outcome: hitOutcome,
               rollTotal: entry.roll.total,
               isCrit: Boolean(entry.roll.isCritSuccess),
-              isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
+              isAutoCrit: hitOutcome === 'hit' && (condEval.autoCritOnHit || monSpecial.autoCritOnHit),
               damageExpr: act.damageExpr,
               damageType: act.damageType || '物理',
-              bonusDamageExpr: act.bonusDamageExpr,
-              bonusDamageType: act.bonusDamageType,
+              bonusDamageExpr: act.bonusDamageExpr || monSpecial.extraDamageDice,
+              bonusDamageType: act.bonusDamageType || (monSpecial.extraDamageDice ? act.damageType || '穿刺' : undefined),
               lifesteal: act.lifesteal,
               reduceMaxHpOnFail: act.reduceMaxHpOnFail,
               forcedMoveFt: act.forcedMoveFt,
@@ -1171,6 +1201,44 @@ export const CombatTurnDock: React.FC = () => {
             pushToast(`❌ ${targetMonster.name} 的【${act.name}】未命中目标 AC，伤害已锁定`, 'info');
           }
         }
+      } else if (/石化凝视|petrifying gaze/i.test(act.name)) {
+        if (!primaryTarget) {
+          pushToast('🚫 请先锁定 1 名被凝视的目标！', 'error');
+          return;
+        }
+        const isMedusa = /美杜莎|medusa/i.test(targetMonster.name) || (act.saveDc ?? 12) >= 14;
+        socket.emit(
+          'combat:petrifying-gaze',
+          {
+            sourceName: targetMonster.name,
+            targetCombatantId: primaryTarget.id,
+            saveDc: act.saveDc || (isMedusa ? 14 : 12),
+            failByFiveInstant: isMedusa,
+          },
+          (res: { ok: boolean; stage?: number; passed?: boolean; error?: string }) => {
+            if (res?.ok) {
+              pushToast(
+                res.passed
+                  ? `✨【${primaryTarget.name}】豁免通过，避开了石化凝视！`
+                  : res.stage === 2
+                    ? `🗿【${primaryTarget.name}】已彻底【石化】！`
+                    : `🪨【${primaryTarget.name}】开始石化（1阶段·束缚）！`,
+                'gold'
+              );
+            }
+          }
+        );
+      } else if (/疗伤术|治疗术|cure wounds/i.test(act.name)) {
+        const healTgt = primaryTarget || targetMonster;
+        const exprMatch = /(\d+d\d+(?:\s*[+-]\s*\d+)?)/i.exec(act.description || '');
+        socket.emit('combat:apply-target-effect', {
+          targetCombatantId: healTgt.id,
+          kind: 'monster_heal',
+          sourceName: targetMonster.name,
+          effectName: act.name,
+          damageExpr: exprMatch ? exprMatch[1].replace(/\s+/g, '') : '1d8+2',
+        });
+        pushToast(`💚【${targetMonster.name}】对【${healTgt.name}】施放【${act.name}】！`, 'gold');
       } else if (act.saveAbility && act.saveDc) {
         // Save-First & Multi-Target (AoE) Monster Breath / Special!
         const targets = selectedTargetIds.length > 0 ? selectedTargetIds : [];
@@ -2453,6 +2521,17 @@ export const CombatTurnDock: React.FC = () => {
             ),
           })
         : null;
+    const plEncumbrance = computeEncumbrancePenalty5e(
+      character,
+      Boolean(houseRules.encumbranceSpeedPenalty)
+    );
+    const plUnderwater = evaluateUnderwaterCombat5e({
+      enabled: Boolean(houseRules.underwaterCombat),
+      isMelee: atk.attackType === 'melee',
+      damageType: atk.damageType,
+      weaponName: atk.name,
+      hasSwimSpeed: /游泳|swim/i.test(`${character.race} ${character.subrace || ''} ${character.featuresAndNotes}`),
+    });
     const condEval = computeAttackAdvantage5e({
       attackerConditions: activeConditions,
       targetConditions: primaryTarget?.conditions,
@@ -2465,6 +2544,8 @@ export const CombatTurnDock: React.FC = () => {
           rangeDisReason,
           exhDis ? '力竭 3+ 级攻击劣势' : '',
           armorAtkDis ? '未熟练穿甲攻击劣势' : '',
+          plEncumbrance.physicalDisadvantage ? plEncumbrance.label || '重度负重攻击劣势' : '',
+          plUnderwater.meleeDisadvantage ? plUnderwater.reason || '' : '',
           weaponProfile.heavySmallDisadvantage ? weaponProfile.heavySmallReason || '' : '',
           myPcCombatant?.nextAttackDisadvantage ? '恶意嘲讽下击劣势' : '',
           plLightEval?.effectivelyBlindedAgainstTarget ? '黑暗无视觉劣势' : '',
@@ -2789,7 +2870,7 @@ export const CombatTurnDock: React.FC = () => {
   const handleCastSpell = async (
     spell: CharacterSpell,
     forceMapAoe = false,
-    scrollOverride?: { itemId: string; saveDc: number; attackBonus: number },
+    scrollOverride?: { itemId: string; saveDc: number; attackBonus: number; isWandCharge?: boolean },
     isRitualCast = false
   ) => {
     if (incapState.incapacitated) {
@@ -2952,7 +3033,9 @@ export const CombatTurnDock: React.FC = () => {
       if (isRitualCast) {
         // Ritual casting spends +10 minutes out of combat, 0 spell slots!
       } else if (scrollOverride) {
-        consumeInventoryItem(scrollOverride.itemId);
+        if (!scrollOverride.isWandCharge) {
+          consumeInventoryItem(scrollOverride.itemId);
+        }
       } else if (spell.level >= 1) {
         const lvl = chosenLevel as SpellLevel;
         const regularSlot = character.spellSlots[lvl];
@@ -3369,6 +3452,44 @@ export const CombatTurnDock: React.FC = () => {
           });
           pushToast(`✨ 已对【${dispTarget.name}】施放 ${chosenLevel} 环【解除魔法】！`, 'gold');
         }
+        return;
+      } else if (spell.id === 'sp-pass-without-trace') {
+        if (myPcCombatant) {
+          socket.emit('combat:apply-target-effect', {
+            targetCombatantId: myPcCombatant.id,
+            casterCombatantId: myPcCombatant.id,
+            kind: 'pass_without_trace',
+            effectName: '行动无踪',
+            sourceName: character.name,
+          });
+        }
+        pushToast('🌫️ 行动无踪生效：30 尺内全体盟友隐匿检定 +10（专注 1 小时）！', 'gold');
+        return;
+      } else if (spell.id === 'sp-wall-of-force') {
+        const wTarget = targetCmb || myPcCombatant;
+        if (wTarget) {
+          socket.emit('combat:apply-target-effect', {
+            targetCombatantId: wTarget.id,
+            casterCombatantId: myPcCombatant?.id,
+            kind: 'wall_of_force',
+            effectName: '力墙术',
+            sourceName: character.name,
+          });
+        }
+        pushToast('🔷 力墙术已在地图上生成不可穿透的透明力场墙（专注中断自动消散）！', 'gold');
+        return;
+      } else if (spell.id === 'sp-forcecage') {
+        const cTarget = targetCmb || myPcCombatant;
+        if (cTarget) {
+          socket.emit('combat:apply-target-effect', {
+            targetCombatantId: cTarget.id,
+            casterCombatantId: myPcCombatant?.id,
+            kind: 'forcecage',
+            effectName: '力场监牢',
+            sourceName: character.name,
+          });
+        }
+        pushToast('💠 力场监牢已在目标四周筑起 20×20 尺力场囚笼（无需专注）！', 'gold');
         return;
       } else if (spell.id === 'sp-fly') {
         const flyTargets =
@@ -5071,6 +5192,36 @@ export const CombatTurnDock: React.FC = () => {
                   );
                 })}
 
+                {/* V28: Crossbow Expert Hand Crossbow Bonus Attack (PHB p.165) */}
+                {(() => {
+                  const cbeAtk = getCrossbowExpertBonusAttack5e(character);
+                  if (!cbeAtk) return null;
+                  const unlocked = usedAttackThisTurn || combat.activeTurnIndex < 0;
+                  const canBonus = canAffordMyAction('bonus');
+                  return (
+                    <div className="flex min-w-[205px] flex-col justify-between rounded-xl border border-sky-400/60 bg-sky-950/25 p-2">
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-bold text-sky-200">🏹 {cbeAtk.name}</span>
+                          <span className="rounded border border-amber-400/50 bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold text-amber-200">
+                            附赠
+                          </span>
+                        </div>
+                        <div className="mt-1 text-[10px] text-slate-400">
+                          弩手专家 · 1d6+敏捷 穿刺（无近战射击劣势）
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!unlocked || !canBonus}
+                        onClick={() => handlePlAttackHit(cbeAtk)}
+                        className="mt-2 rounded-lg bg-sky-500/25 py-1 text-[11px] font-bold text-sky-100 hover:bg-sky-500/40 disabled:opacity-40"
+                      >
+                        {!unlocked ? '需先发动攻击动作' : !canBonus ? '附赠不足' : `① 手弩追击 ${formatSigned(getAttackBonus(cbeAtk))}`}
+                      </button>
+                    </div>
+                  );
+                })()}
                 {/* V25: Polearm Master (PAM) Butt-End Bonus Attack & Spiritual Weapon Ongoing Bonus Attack */}
                 {(() => {
                   const pamAtk = getPamBonusAttack5e(character);
@@ -5326,7 +5477,7 @@ export const CombatTurnDock: React.FC = () => {
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
                     if (!tryConsumeMyAction('action')) return;
-                    spendTurnEconomy(myPcCombatant?.id, 'movement', eco.maxMovement);
+                    spendTurnEconomy(myPcCombatant?.id, 'movement', eco.maxMovement, { isDash: true });
                     socket.emit('log:system-note', {
                       title: '疾走 (Dash)',
                       content: `${character.name} 消耗 1 动作疾走，额外获得 +${eco.maxMovement} 尺移动力！`,
@@ -6378,12 +6529,63 @@ export const CombatTurnDock: React.FC = () => {
 
           {plTab === 'items' && (() => {
             const consumables = (character.inventory || []).filter(
-              (i) => i.kind === 'consumable' && i.quantity > 0
+              (i) => (i.kind === 'consumable' || Boolean(i.charges?.spellId)) && i.quantity > 0
             );
             const selfPotionCost: ActionCostType = houseRules.potionBonusAction ? 'bonus' : 'action';
             const dyingAlly = combat.combatants.find(
               (c) => c.type === 'pc' && (c.hp ?? 1) <= 0 && c.id !== myPcCombatant?.id
             );
+
+            const executeUseChargedWand = async (item: InventoryItem) => {
+              if (!item.charges?.spellId) return;
+              if (item.charges.current <= 0) {
+                pushToast(`🚫 【${item.name}】充能已耗尽（黎明时自动恢复）！`, 'error');
+                return;
+              }
+              const preset = SRD_SPELLS.find((s) => s.id === item.charges!.spellId);
+              if (!preset) {
+                pushToast(`⚠️ 未找到法术【${item.charges.spellName || item.charges.spellId}】`, 'warn');
+                return;
+              }
+              const { classes: _ignored, ...spellBase } = preset;
+              const castLvl = item.charges.castLevel || spellBase.level;
+              const spellObj: CharacterSpell = { ...spellBase, level: castLvl as SpellLevel };
+              if (!canAffordMyAction(spellObj.actionCost)) {
+                pushToast('🚫 本回合动作资源不足，无法挥动魔杖/法杖！', 'error');
+                return;
+              }
+              const nextCurrent = Math.max(0, item.charges.current - 1);
+              updateCharacter((prev) => ({
+                ...prev,
+                inventory: (prev.inventory || []).map((inv) =>
+                  inv.id === item.id && inv.charges
+                    ? { ...inv, charges: { ...inv.charges, current: nextCurrent } }
+                    : inv
+                ),
+              }));
+              await handleCastSpell(spellObj, false, {
+                itemId: item.id,
+                saveDc: Math.max(15, spellSaveDc),
+                attackBonus: Math.max(7, spellAtkBonus),
+                isWandCharge: true,
+              });
+              // DMG p.141: When last charge is expended, roll 1d20 — on a 1, the wand/staff crumbles to ashes!
+              if (nextCurrent === 0) {
+                const crumble = await rollDice({
+                  expression: '1d20',
+                  label: `${item.name} · 耗尽最后充能碎裂检定 (出1化灰)`,
+                  senderOverride: character.name,
+                });
+                if (crumble?.roll?.total === 1) {
+                  consumeInventoryItem(item.id);
+                  socket.emit('log:system-note', {
+                    title: '魔法物品损毁',
+                    content: `💥【${character.name}】的【${item.name}】耗尽最后 1 点充能且碎裂检定掷出 1，瞬间化为一捧奥术飞灰！`,
+                  });
+                  pushToast(`💥【${item.name}】碎裂检定掷出 1，已化灰销毁！`, 'error');
+                }
+              }
+            };
 
             const executeUseSpellScroll = async (item: InventoryItem) => {
               if (!item.spellScroll) return;
@@ -6529,6 +6731,37 @@ export const CombatTurnDock: React.FC = () => {
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     {consumables.map((item) => {
+                      if (item.charges?.spellId) {
+                        const ch = item.charges;
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex min-w-[215px] max-w-[280px] flex-col justify-between gap-1.5 rounded-xl border border-gold-400/50 bg-amber-950/25 p-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-bold text-gold-200">🪄 {item.name}</span>
+                              <span className="rounded bg-obsidian-950 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                                ⚡ {ch.current}/{ch.max}
+                              </span>
+                            </div>
+                            <RichTooltip content={item.summary}>
+                              <div className="line-clamp-2 text-[10px] text-slate-400">
+                                {item.summary}
+                              </div>
+                            </RichTooltip>
+                            <button
+                              type="button"
+                              disabled={ch.current <= 0 || !canAffordMyAction('action')}
+                              onClick={() => void executeUseChargedWand(item)}
+                              className="w-full rounded-lg bg-gradient-to-r from-amber-400 to-gold-400 px-2.5 py-1 text-[11px] font-extrabold text-obsidian-950 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              {ch.current <= 0
+                                ? '充能耗尽（黎明恢复）'
+                                : `⚡ 消耗 1 充能施放【${ch.spellName || '法术'}】`}
+                            </button>
+                          </div>
+                        );
+                      }
                       if (item.spellScroll) {
                         const evalRes = evaluateSpellScrollUsability5e(
                           character,

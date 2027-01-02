@@ -13,7 +13,9 @@ import {
   CLASS_FIGHTING_STYLES,
   CLASS_SUBCLASSES,
   computeEquipmentDerivedStats5e,
+  computeMulticlassSpellSlots5e,
   ELDRITCH_INVOCATIONS,
+  evaluateMulticlassEligibility5e,
   FIGHTING_STYLES,
   formatSigned,
   getBarbarianRageMax,
@@ -30,6 +32,7 @@ import {
   resolveClassIdByName,
   SKILL_LIST,
   SORCERER_METAMAGIC,
+  SRD_CLASSES,
   SRD_FEATS,
   SRD_SPELLS,
   WARLOCK_PACT_BOONS,
@@ -50,6 +53,11 @@ export const LevelUpModal: React.FC<{
 }> = ({ open, onClose, character }) => {
   const { updateCharacter, rollDice, pushToast } = useVttStore();
   const [rolling, setRolling] = useState(false);
+  const [multiclassMode, setMulticlassMode] = useState(false);
+  const [multiclassTargetName, setMulticlassTargetName] = useState<string>(() => {
+    const other = SRD_CLASSES.find((c) => c.name !== character.className);
+    return other?.name || '战士';
+  });
 
   const nextLevel = Math.min(20, character.level + 1);
   const classId = resolveClassIdByName(character.className);
@@ -98,6 +106,7 @@ export const LevelUpModal: React.FC<{
     setPickedArcanumId('');
     setSwapOutSpellId('');
     setSwapInSpellId('');
+    setMulticlassMode(false);
   }, [open, nextLevel, classId, character.subclass, subclassMeta]);
 
   if (!open) return null;
@@ -610,6 +619,11 @@ export const LevelUpModal: React.FC<{
         ...prev,
         level: nextLevel,
         subclass: effectiveSubclass,
+        multiclassLevels: prev.multiclassLevels?.length
+          ? prev.multiclassLevels.map((m, idx) =>
+              idx === 0 ? { ...m, level: m.level + 1, subclass: effectiveSubclass } : m
+            )
+          : undefined,
         abilities: nextAbilities,
         savingThrows: nextSaves,
         skills: nextSkills,
@@ -681,6 +695,190 @@ export const LevelUpModal: React.FC<{
           </button>
         </div>
 
+        {/* V28: Multiclassing (PHB p.163) Switcher */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 bg-obsidian-900/70 px-5 py-2 text-[11px]">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMulticlassMode(false)}
+              className={`rounded-lg px-2.5 py-1 font-bold transition ${
+                !multiclassMode
+                  ? 'bg-gold-500 text-obsidian-950'
+                  : 'border border-obsidian-700 bg-obsidian-950 text-slate-300 hover:text-white'
+              }`}
+            >
+              升级主职业（{character.className}）
+            </button>
+            <button
+              type="button"
+              onClick={() => setMulticlassMode(true)}
+              className={`rounded-lg px-2.5 py-1 font-bold transition ${
+                multiclassMode
+                  ? 'bg-purple-500 text-obsidian-950'
+                  : 'border border-obsidian-700 bg-obsidian-950 text-slate-300 hover:text-white'
+              }`}
+            >
+              🔀 兼职新职业 / 副职业 (PHB p.163)
+            </button>
+          </div>
+          {character.multiclassLevels && character.multiclassLevels.length > 1 && (
+            <span className="text-[10px] text-purple-300">
+              当前职业分配：{character.multiclassLevels.map((m) => `${m.className} ${m.level}`).join(' / ')}
+            </span>
+          )}
+        </div>
+
+        {multiclassMode && (() => {
+          const mcPreset = SRD_CLASSES.find((c) => c.name === multiclassTargetName) || SRD_CLASSES[0];
+          const mcEligibility = evaluateMulticlassEligibility5e(character, mcPreset.name);
+          const existingEntries =
+            character.multiclassLevels && character.multiclassLevels.length > 0
+              ? character.multiclassLevels
+              : [{ className: character.className, level: character.level, subclass: character.subclass, hitDie: character.hitDie }];
+          const existingMc = existingEntries.find((e) => e.className === mcPreset.name);
+          const nextMcClassLevel = (existingMc?.level || 0) + 1;
+          const nextEntries = existingMc
+            ? existingEntries.map((e) => (e.className === mcPreset.name ? { ...e, level: nextMcClassLevel } : e))
+            : [...existingEntries, { className: mcPreset.name, level: 1, hitDie: mcPreset.hitDie }];
+          const mcSlotPreview = computeMulticlassSpellSlots5e(nextEntries);
+          const mergedSpellSlots = { ...character.spellSlots };
+          for (let l = 1; l <= 9; l++) {
+            const lvl = l as SpellLevel;
+            const prevMax = character.spellSlots[lvl]?.max || 0;
+            const nextMax = Math.max(prevMax, mcSlotPreview.slots[lvl] || 0);
+            mergedSpellSlots[lvl] = {
+              max: nextMax,
+              used: Math.min(character.spellSlots[lvl]?.used || 0, nextMax),
+            };
+          }
+          const warlockEntry = nextEntries.find((e) => resolveClassIdByName(e.className) === 'warlock');
+          const mergedPactSlots = warlockEntry
+            ? buildSpellSlotsForClassLevel('邪术师', warlockEntry.level, warlockEntry.subclass, character.spellSlots, character.pactSlots).pactSlots
+            : character.pactSlots;
+          const mcAvgHp = Math.max(1, calcHitDieAverage(mcPreset.hitDie) + conMod);
+          const mcInfo = getClassLevelUpInfo(resolveClassIdByName(mcPreset.name), nextMcClassLevel);
+
+          const applyMulticlassLevel = (hpGain: number, label: string) => {
+            if (!mcEligibility.eligible) {
+              pushToast(`🚫 ${mcEligibility.reason || '不满足兼职属性先决条件'}`, 'error');
+              return;
+            }
+            const mcKit = buildClassFeatureKit(mcPreset.name, nextMcClassLevel, undefined, character.abilities);
+            updateCharacter((prev) => {
+              const prevResNames = new Set((prev.resources || []).map((r) => r.name));
+              const extraRes = mcKit.resources
+                .filter((r) => !prevResNames.has(r.name))
+                .map((r, i) => ({ ...r, id: `mc-res-${Date.now()}-${i}` }));
+              const prevActIds = new Set((prev.featureActions || []).map((a) => a.id));
+              const extraActs = mcKit.featureActions.filter((a) => !prevActIds.has(a.id));
+              const note = `\n【Lv.${nextLevel} 兼职记录：${mcPreset.name} Lv.${nextMcClassLevel}】\n${mcInfo.features.map((f) => `• ${f.name}：${f.description}`).join('\n')}`;
+              return {
+                ...prev,
+                level: nextLevel,
+                multiclassLevels: nextEntries,
+                spellcastingAbility: prev.spellcastingAbility || mcPreset.spellcastingAbility,
+                hp: {
+                  ...prev.hp,
+                  max: prev.hp.max + hpGain,
+                  current: prev.hp.current + hpGain,
+                },
+                hitDice: {
+                  current: prev.hitDice.current + 1,
+                  max: nextLevel,
+                },
+                spellSlots: mergedSpellSlots,
+                pactSlots: mergedPactSlots,
+                resources: [...prev.resources, ...extraRes],
+                featureActions: [...(prev.featureActions || []), ...extraActs],
+                featuresAndNotes: `${prev.featuresAndNotes || ''}${note}`.trim(),
+              };
+            });
+            getSocket().emit('log:system-note', {
+              title: '角色兼职升级',
+              content: `🔀【${character.name}】升至总等级 Lv.${nextLevel}（兼职 ${mcPreset.name} Lv.${nextMcClassLevel}）！通过【${label}】增加 ${hpGain} 最大 HP（合并施法者等级 ${mcSlotPreview.effectiveCasterLevel}，熟练加值 +${nextPb}）。`,
+            });
+            getSocket().emit('character:consume-level-up');
+            pushToast(`🎉 兼职升级成功：${mcPreset.name} Lv.${nextMcClassLevel}（总 Lv.${nextLevel}）！`, 'gold');
+            onClose();
+          };
+
+          return (
+            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs text-slate-300">
+              <div className="space-y-2 rounded-xl border border-purple-500/40 bg-purple-950/20 p-3.5">
+                <label className="block text-[11px] font-bold text-purple-200">
+                  选择要兼职/提升的职业
+                </label>
+                <select
+                  value={multiclassTargetName}
+                  onChange={(e) => setMulticlassTargetName(e.target.value)}
+                  className="w-full rounded-lg border border-purple-500/40 bg-obsidian-950 px-3 py-2 text-slate-100 focus:border-gold-400 focus:outline-none"
+                >
+                  {SRD_CLASSES.filter((c) => c.name !== character.className).map((c) => (
+                    <option key={c.id} value={c.name}>
+                      {c.name} (生命骰 d{c.hitDie})
+                    </option>
+                  ))}
+                </select>
+                {mcEligibility.eligible ? (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                    ✅ 满足 PHB p.163 兼职属性先决条件！即将获得【{mcPreset.name} Lv.{nextMcClassLevel}】，合并施法者等级：{mcSlotPreview.effectiveCasterLevel}。
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-rose-500/50 bg-crimson-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                    ❌ 暂不满足属性先决条件：{mcEligibility.reason}
+                  </div>
+                )}
+              </div>
+
+              {mcInfo.features.length > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-gold-500/35 bg-gold-500/10 p-3">
+                  <div className="font-bold text-gold-300">
+                    ✨ {mcPreset.name} Lv.{nextMcClassLevel} 解锁特性
+                  </div>
+                  {mcInfo.features.map((f) => (
+                    <div key={f.name} className="text-[11px] text-slate-200">
+                      • <strong>{f.name}</strong>：{f.description}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={!mcEligibility.eligible}
+                  onClick={() => applyMulticlassLevel(mcAvgHp, `取平均值 (${calcHitDieAverage(mcPreset.hitDie)}${formatSigned(conMod)})`)}
+                  className="flex-1 rounded-xl bg-gradient-to-r from-purple-500 to-gold-500 py-2.5 text-xs font-extrabold text-obsidian-950 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  ✅ 确认兼职（固定均值 +{mcAvgHp} HP）
+                </button>
+                <button
+                  type="button"
+                  disabled={!mcEligibility.eligible || rolling}
+                  onClick={async () => {
+                    setRolling(true);
+                    const expr = `1d${mcPreset.hitDie}${formatSigned(conMod)}`;
+                    const entry = await rollDice({
+                      expression: expr,
+                      label: `兼职 ${mcPreset.name} Lv.${nextMcClassLevel} 生命骰`,
+                      senderOverride: character.name,
+                      consumeInspiration: false,
+                    });
+                    setRolling(false);
+                    if (entry?.roll) {
+                      applyMulticlassLevel(Math.max(1, entry.roll.total), `掷生命骰 ${expr}`);
+                    }
+                  }}
+                  className="flex-1 rounded-xl border border-gold-500/50 bg-obsidian-900 py-2.5 text-xs font-bold text-gold-300 hover:bg-obsidian-800 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  🎲 掷生命骰 (1d{mcPreset.hitDie}{formatSigned(conMod)}) 兼职
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {!multiclassMode && (
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs text-slate-300">
           {/* Core Progression Strip */}
           <div className="grid grid-cols-3 gap-2 text-center">
@@ -1434,6 +1632,7 @@ export const LevelUpModal: React.FC<{
             </div>
           </div>
         </div>
+        )}
       </div>
     </div>
   );

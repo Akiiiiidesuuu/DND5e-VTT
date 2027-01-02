@@ -15,7 +15,7 @@ import type {
 import type { Combatant, CoverLevel, CustomBuff, OpportunityAttackWindow } from '../types/combat.js';
 import type { AdvantageMode, RollResult } from '../types/dice.js';
 import type { BattleMapState, MapHazardZone, MapToken } from '../types/map.js';
-import type { MonsterAction } from '../types/monster.js';
+import type { MonsterAction, MonsterStatBlock } from '../types/monster.js';
 import {
   getCantripScalingMultiplier,
   getMonkMartialArtsDie,
@@ -213,11 +213,8 @@ export function hasHostileWithin5ft(
     if (other.id === attacker.id) continue;
     if ((other.hp ?? 1) <= 0) continue;
     // Incapacitated enemies do not impose ranged-in-melee disadvantage (PHB p.195)
-    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕')) continue;
-    const isHostile =
-      (attacker.type === 'pc' && other.type === 'monster') ||
-      (attacker.type === 'monster' && other.type === 'pc');
-    if (!isHostile) continue;
+    if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕' || c === '石化' || c === '失能')) continue;
+    if (!isTargetHostileTo(attacker, other)) continue;
     const otherToken = findTokenForCombatant(other, battleMap.tokens);
     if (!otherToken || otherToken.isHidden) continue;
     if (calcTokenDistanceFt(attackerToken, otherToken, battleMap.gridSize) <= 5) {
@@ -1452,15 +1449,13 @@ export function findOpportunityAttackThreateners(params: {
     if ((other.hp ?? 1) <= 0) continue;
     if (other.surprised || other.conditions.includes('受惊') || other.banished || other.slowedActive) continue;
     if (other.conditions.some((c) => c === '昏迷' || c === '麻痹' || c === '眩晕' || c === '石化' || c === '失能')) continue;
-    const isHostile =
-      (mover.type === 'pc' && other.type === 'monster') ||
-      (mover.type === 'npc' && other.type === 'monster') ||
-      (mover.type === 'monster' && (other.type === 'pc' || other.type === 'npc'));
-    if (!isHostile) continue;
+    if (!isTargetHostileTo(other, mover)) continue;
     if (other.turnEconomy && other.turnEconomy.reactions <= 0) continue;
 
     // 5e PHB p.169 Sentinel feat: ignores Disengage! Otherwise Disengage prevents OA.
     if (mover.disengaged && !other.hasSentinelFeat) continue;
+    // V28: PHB p.168 Mobile feat: targets attacked in melee by mover this turn cannot make OA against mover!
+    if (mover.mobileAttackedTargetIds?.includes(other.id)) continue;
 
     const otherTok = findTokenForCombatant(other, battleMap.tokens);
     if (!otherTok || otherTok.isHidden) continue;
@@ -1645,11 +1640,63 @@ export function isCombatantIncapacitated(
   return { incapacitated: false };
 }
 
-/** PC & NPC are mutually allied; Monster is hostile to PC/NPC and allied with other Monsters. */
-export function isTargetAllyOf(actor: Combatant, target: Combatant): boolean {
-  const actorSide = actor.type === 'monster' ? 'monster' : 'party';
-  const targetSide = target.type === 'monster' ? 'monster' : 'party';
-  return actorSide === targetSide;
+/** V27: Resolves effective faction ('ally' | 'neutral' | 'hostile' | 'third_party') for any Combatant or MapToken. */
+export function getEffectiveFaction(
+  entity:
+    | { faction?: 'ally' | 'neutral' | 'hostile' | 'third_party'; type?: 'pc' | 'npc' | 'monster'; kind?: 'PC' | 'NPC' | 'Monster' | 'Companion' }
+    | null
+    | undefined
+): 'ally' | 'neutral' | 'hostile' | 'third_party' {
+  if (!entity) return 'neutral';
+  if (entity.faction) return entity.faction;
+  if (entity.type === 'monster' || entity.kind === 'Monster') return 'hostile';
+  return 'ally';
+}
+
+/** True when two entities actively belong to the same allied side. */
+export function isTargetAllyOf(
+  actor: Pick<Combatant, 'id' | 'type' | 'faction' | 'factionGroup'>,
+  target: Pick<Combatant, 'id' | 'type' | 'faction' | 'factionGroup'>
+): boolean {
+  if (actor.id === target.id) return true;
+  const aF = getEffectiveFaction(actor);
+  const tF = getEffectiveFaction(target);
+  if (aF === 'ally' && tF === 'ally') return true;
+  if (aF === 'hostile' && tF === 'hostile') return true;
+  if (aF === 'third_party' && tF === 'third_party') {
+    return Boolean(actor.factionGroup && target.factionGroup && actor.factionGroup === target.factionGroup);
+  }
+  return false;
+}
+
+/** True when two entities are actively hostile to each other (triggers OA, flanking, ranged-in-melee, etc.). */
+export function isTargetHostileTo(
+  actor: Pick<Combatant, 'id' | 'type' | 'faction' | 'factionGroup'>,
+  target: Pick<Combatant, 'id' | 'type' | 'faction' | 'factionGroup'>
+): boolean {
+  if (actor.id === target.id) return false;
+  const aF = getEffectiveFaction(actor);
+  const tF = getEffectiveFaction(target);
+  if (aF === 'neutral' || tF === 'neutral') return false;
+  if (aF === 'ally') return tF === 'hostile' || tF === 'third_party';
+  if (aF === 'hostile') return tF === 'ally' || tF === 'third_party';
+  // third_party is hostile to ally, hostile, and other-group third_party!
+  if (aF === 'third_party') {
+    if (tF === 'third_party' && actor.factionGroup && target.factionGroup && actor.factionGroup === target.factionGroup) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** True when combatant is a non-PC enemy whose exact HP/AC should be masked from PLs. */
+export function isCombatantHostileToParty(
+  c: Pick<Combatant, 'type' | 'faction'>
+): boolean {
+  if (c.type === 'pc') return false;
+  const f = getEffectiveFaction(c);
+  return f === 'hostile' || f === 'third_party';
 }
 
 export function validateTargetDisposition5e(params: {
@@ -1662,6 +1709,7 @@ export function validateTargetDisposition5e(params: {
   const { actionName, actor, target, disposition, allowDeadTarget } = params;
   const isSelf = actor.id === target.id;
   const isAlly = isTargetAllyOf(actor, target);
+  const targetFaction = getEffectiveFaction(target);
   const isDead = isCombatantDead(target);
 
   if (disposition === 'self') {
@@ -1672,8 +1720,9 @@ export function validateTargetDisposition5e(params: {
   }
 
   if (disposition === 'ally') {
-    if (!isAlly) {
-      return { ok: false, reason: `【${actionName}】仅可对盟友或自身释放，不能对敌对单位【${target.name}】使用` };
+    // Allow healing/buffing allies OR willing neutral bystanders (e.g. saving an injured town NPC)
+    if (!isAlly && targetFaction !== 'neutral') {
+      return { ok: false, reason: `【${actionName}】仅可对盟友、中立或自身释放，不能对敌对单位【${target.name}】使用` };
     }
     return { ok: true };
   }
@@ -1682,8 +1731,8 @@ export function validateTargetDisposition5e(params: {
     if (isSelf) {
       return { ok: false, reason: `【${actionName}】仅可对除自身以外的盟友释放` };
     }
-    if (!isAlly) {
-      return { ok: false, reason: `【${actionName}】仅可对盟友释放，不能对敌对单位【${target.name}】使用` };
+    if (!isAlly && targetFaction !== 'neutral') {
+      return { ok: false, reason: `【${actionName}】仅可对盟友或中立单位释放，不能对敌对单位【${target.name}】使用` };
     }
     return { ok: true };
   }
@@ -1693,7 +1742,7 @@ export function validateTargetDisposition5e(params: {
       return { ok: false, reason: `【${actionName}】不能以自身为目标` };
     }
     if (isAlly) {
-      return { ok: false, reason: `【${actionName}】仅可对敌对目标释放，不能对盟友【${target.name}】使用` };
+      return { ok: false, reason: `【${actionName}】仅可对敌对或中立目标释放，不能对友方盟友【${target.name}】使用` };
     }
     if (!allowDeadTarget && isDead) {
       return { ok: false, reason: `目标【${target.name}】已阵亡（0 HP），无法对其释放【${actionName}】` };
@@ -1702,7 +1751,7 @@ export function validateTargetDisposition5e(params: {
   }
 
   // 'any'
-  if (!allowDeadTarget && isDead && target.type === 'monster') {
+  if (!allowDeadTarget && isDead && target.type !== 'pc') {
     return { ok: false, reason: `目标【${target.name}】已阵亡（0 HP），无法作为【${actionName}】目标` };
   }
   return { ok: true };
@@ -2527,11 +2576,9 @@ export function evaluateSneakAttack5e(params: {
   if (params.target && params.battleMap && params.combatants && params.combatants.length > 0) {
     const tgtTok = findTokenForCombatant(params.target, params.battleMap.tokens);
     if (tgtTok) {
-      const attackerSide = params.attacker?.type === 'monster' ? 'monster' : 'party';
       const adjacentAlly = params.combatants.find((c) => {
         if (c.id === params.attacker?.id || c.id === params.target?.id) return false;
-        const cSide = c.type === 'monster' ? 'monster' : 'party';
-        if (cSide !== attackerSide) return false;
+        if (params.attacker && !isTargetAllyOf(params.attacker, c)) return false;
         if (isCombatantDead(c)) return false;
         if (isCombatantIncapacitated(c.conditions, c.hp).incapacitated) return false;
         const allyTok = findTokenForCombatant(c, params.battleMap!.tokens);
@@ -2846,6 +2893,7 @@ export interface CharacterFeatsAndInvocations5e {
   shieldMaster: boolean;
   dualWielder: boolean;
   crossbowExpert: boolean;
+  mobile: boolean;
   agonizingBlast: boolean;
   repellingBlast: boolean;
   eldritchSpear: boolean;
@@ -2875,6 +2923,7 @@ export function getCharacterFeatsAndInvocations5e(
     shieldMaster: /盾牌大师|Shield Master/i.test(text),
     dualWielder: /双持客|Dual Wielder/i.test(text),
     crossbowExpert: /弩手专家|Crossbow Expert/i.test(text),
+    mobile: /(?:专长[：:]\s*|\[专长\]\s*)(?:移动|机动|灵活移动)|(?:移动|机动)[（(]Mobile[）)]|\bMobile\b/i.test(text),
     agonizingBlast: /苦痛魔爆|Agonizing Blast/i.test(text),
     repellingBlast: /斥力魔爆|Repelling Blast/i.test(text),
     eldritchSpear: /魔能长枪|Eldritch Spear/i.test(text),
@@ -3819,5 +3868,355 @@ export function isTokenInsideHazardZone5e(
       angleRad: ((zone.angleDeg || 0) * Math.PI) / 180,
     },
     battleMap.gridSize
+  );
+}
+
+// ============================================================================
+// V28: P0 + P1 Rules Engine (Multiclassing, Encumbrance, Underwater, Feats, Monster Traits)
+// ============================================================================
+
+/** PHB p.163 Multiclassing Ability Score Prerequisites */
+export const MULTICLASS_PREREQUISITES_5E: Record<
+  string,
+  { abilities: AbilityKey[]; mode: 'all' | 'any'; minScore: number; label: string }
+> = {
+  野蛮人: { abilities: ['str'], mode: 'all', minScore: 13, label: '力量 13' },
+  吟游诗人: { abilities: ['cha'], mode: 'all', minScore: 13, label: '魅力 13' },
+  牧师: { abilities: ['wis'], mode: 'all', minScore: 13, label: '感知 13' },
+  德鲁伊: { abilities: ['wis'], mode: 'all', minScore: 13, label: '感知 13' },
+  战士: { abilities: ['str', 'dex'], mode: 'any', minScore: 13, label: '力量或敏捷 13' },
+  武僧: { abilities: ['dex', 'wis'], mode: 'all', minScore: 13, label: '敏捷 13 且 感知 13' },
+  圣武士: { abilities: ['str', 'cha'], mode: 'all', minScore: 13, label: '力量 13 且 魅力 13' },
+  游侠: { abilities: ['dex', 'wis'], mode: 'all', minScore: 13, label: '敏捷 13 且 感知 13' },
+  游荡者: { abilities: ['dex'], mode: 'all', minScore: 13, label: '敏捷 13' },
+  术士: { abilities: ['cha'], mode: 'all', minScore: 13, label: '魅力 13' },
+  邪术师: { abilities: ['cha'], mode: 'all', minScore: 13, label: '魅力 13' },
+  法师: { abilities: ['int'], mode: 'all', minScore: 13, label: '智力 13' },
+};
+
+function normalizeClassKeyForMulticlass(className: string): string {
+  const clean = (className || '').replace(/（.*）|\(.*\)/g, '').trim();
+  for (const k of Object.keys(MULTICLASS_PREREQUISITES_5E)) {
+    if (clean.includes(k)) return k;
+  }
+  return clean;
+}
+
+export function evaluateMulticlassEligibility5e(
+  character: Pick<CharacterSheet, 'className' | 'abilities'>,
+  targetClassName: string
+): { eligible: boolean; reason?: string } {
+  const checkOne = (cls: string): { ok: boolean; label?: string } => {
+    const k = normalizeClassKeyForMulticlass(cls);
+    const req = MULTICLASS_PREREQUISITES_5E[k];
+    if (!req) return { ok: true };
+    const pass =
+      req.mode === 'any'
+        ? req.abilities.some((a) => (character.abilities[a] ?? 10) >= req.minScore)
+        : req.abilities.every((a) => (character.abilities[a] ?? 10) >= req.minScore);
+    return pass ? { ok: true } : { ok: false, label: `${k} 需 ${req.label}` };
+  };
+  const curCheck = checkOne(character.className);
+  if (!curCheck.ok) {
+    return { eligible: false, reason: `主职业不满足兼职前置（${curCheck.label}）` };
+  }
+  const tgtCheck = checkOne(targetClassName);
+  if (!tgtCheck.ok) {
+    return { eligible: false, reason: `目标职业不满足兼职前置（${tgtCheck.label}）` };
+  }
+  return { eligible: true };
+}
+
+export function getTotalCharacterLevel5e(
+  character: Pick<CharacterSheet, 'level' | 'multiclassLevels'>
+): number {
+  const sec = (character.multiclassLevels || []).reduce((sum, m) => sum + Math.max(0, m.level || 0), 0);
+  // Note: character.level stores total character level when multiclassed; ensure >= sum of secondary + 1
+  return Math.max(1, Math.min(20, Math.max(character.level || 1, sec + 1)));
+}
+
+const MULTICLASS_SLOT_TABLE_5E: number[][] = [
+  [0, 0, 0, 0, 0, 0, 0, 0, 0], // 0
+  [2, 0, 0, 0, 0, 0, 0, 0, 0], // 1
+  [3, 0, 0, 0, 0, 0, 0, 0, 0], // 2
+  [4, 2, 0, 0, 0, 0, 0, 0, 0], // 3
+  [4, 3, 0, 0, 0, 0, 0, 0, 0], // 4
+  [4, 3, 2, 0, 0, 0, 0, 0, 0], // 5
+  [4, 3, 3, 0, 0, 0, 0, 0, 0], // 6
+  [4, 3, 3, 1, 0, 0, 0, 0, 0], // 7
+  [4, 3, 3, 2, 0, 0, 0, 0, 0], // 8
+  [4, 3, 3, 3, 1, 0, 0, 0, 0], // 9
+  [4, 3, 3, 3, 2, 0, 0, 0, 0], // 10
+  [4, 3, 3, 3, 2, 1, 0, 0, 0], // 11
+  [4, 3, 3, 3, 2, 1, 0, 0, 0], // 12
+  [4, 3, 3, 3, 2, 1, 1, 0, 0], // 13
+  [4, 3, 3, 3, 2, 1, 1, 0, 0], // 14
+  [4, 3, 3, 3, 2, 1, 1, 1, 0], // 15
+  [4, 3, 3, 3, 2, 1, 1, 1, 0], // 16
+  [4, 3, 3, 3, 2, 1, 1, 1, 1], // 17
+  [4, 3, 3, 3, 3, 1, 1, 1, 1], // 18
+  [4, 3, 3, 3, 3, 2, 1, 1, 1], // 19
+  [4, 3, 3, 3, 3, 2, 2, 1, 1], // 20
+];
+
+/** PHB p.164–165 Multiclass Combined Spell Slots Calculator (excludes Warlock Pact Magic) */
+export function computeMulticlassSpellSlots5e(
+  entries: Array<{ className: string; level: number; subclass?: string }>
+): { effectiveCasterLevel: number; slots: Record<SpellLevel, number> } {
+  let eff = 0;
+  for (const e of entries) {
+    const k = normalizeClassKeyForMulticlass(e.className);
+    const lvl = Math.max(0, Math.floor(e.level || 0));
+    if (['吟游诗人', '牧师', '德鲁伊', '术士', '法师'].includes(k)) {
+      eff += lvl;
+    } else if (['圣武士', '游侠'].includes(k)) {
+      eff += Math.floor(lvl / 2);
+    } else if (/奥法骑士|诡术师|eldritch knight|arcane trickster/i.test(e.subclass || '')) {
+      eff += Math.floor(lvl / 3);
+    }
+  }
+  const clamped = Math.max(0, Math.min(20, eff));
+  const row = MULTICLASS_SLOT_TABLE_5E[clamped];
+  const slots = {
+    1: row[0],
+    2: row[1],
+    3: row[2],
+    4: row[3],
+    5: row[4],
+    6: row[5],
+    7: row[6],
+    8: row[7],
+    9: row[8],
+  } as Record<SpellLevel, number>;
+  return { effectiveCasterLevel: clamped, slots };
+}
+
+/** PHB p.176 Variant Encumbrance Speed & Disadvantage Penalty */
+export function computeEncumbrancePenalty5e(
+  character: Pick<CharacterSheet, 'abilities' | 'inventory' | 'currency'>,
+  enabled?: boolean
+): {
+  totalWeightLb: number;
+  encumberedAtLb: number;
+  heavilyEncumberedAtLb: number;
+  maxCarryLb: number;
+  tier: 'normal' | 'encumbered' | 'heavily_encumbered' | 'overloaded';
+  speedPenaltyFt: number;
+  physicalDisadvantage: boolean;
+  label?: string;
+} {
+  const str = character.abilities?.str ?? 10;
+  const invLb = (character.inventory || []).reduce(
+    (sum, item) => sum + (item.weightLb ?? 1) * Math.max(0, item.quantity || 0),
+    0
+  );
+  const coins =
+    (character.currency?.cp || 0) +
+    (character.currency?.sp || 0) +
+    (character.currency?.ep || 0) +
+    (character.currency?.gp || 0) +
+    (character.currency?.pp || 0);
+  const totalWeightLb = Math.round((invLb + coins / 50) * 10) / 10;
+  const encumberedAtLb = str * 5;
+  const heavilyEncumberedAtLb = str * 10;
+  const maxCarryLb = str * 15;
+
+  if (!enabled) {
+    return {
+      totalWeightLb,
+      encumberedAtLb,
+      heavilyEncumberedAtLb,
+      maxCarryLb,
+      tier: totalWeightLb > maxCarryLb ? 'overloaded' : 'normal',
+      speedPenaltyFt: 0,
+      physicalDisadvantage: false,
+    };
+  }
+  if (totalWeightLb > maxCarryLb) {
+    return {
+      totalWeightLb,
+      encumberedAtLb,
+      heavilyEncumberedAtLb,
+      maxCarryLb,
+      tier: 'overloaded',
+      speedPenaltyFt: 25,
+      physicalDisadvantage: true,
+      label: `超载 (${totalWeightLb}/${maxCarryLb} lb)：移速降至 5 尺且力/敏/体劣势`,
+    };
+  }
+  if (totalWeightLb > heavilyEncumberedAtLb) {
+    return {
+      totalWeightLb,
+      encumberedAtLb,
+      heavilyEncumberedAtLb,
+      maxCarryLb,
+      tier: 'heavily_encumbered',
+      speedPenaltyFt: 20,
+      physicalDisadvantage: true,
+      label: `重度负重 (${totalWeightLb}/${heavilyEncumberedAtLb} lb)：移速 -20 尺且力/敏/体劣势`,
+    };
+  }
+  if (totalWeightLb > encumberedAtLb) {
+    return {
+      totalWeightLb,
+      encumberedAtLb,
+      heavilyEncumberedAtLb,
+      maxCarryLb,
+      tier: 'encumbered',
+      speedPenaltyFt: 10,
+      physicalDisadvantage: false,
+      label: `轻度负重 (${totalWeightLb}/${encumberedAtLb} lb)：移速 -10 尺`,
+    };
+  }
+  return {
+    totalWeightLb,
+    encumberedAtLb,
+    heavilyEncumberedAtLb,
+    maxCarryLb,
+    tier: 'normal',
+    speedPenaltyFt: 0,
+    physicalDisadvantage: false,
+  };
+}
+
+/** PHB p.198 Underwater Combat Evaluator */
+export function evaluateUnderwaterCombat5e(opts: {
+  enabled?: boolean;
+  isMelee: boolean;
+  weaponName?: string;
+  damageType?: string;
+  hasSwimSpeed?: boolean;
+}): { meleeDisadvantage: boolean; fireResistance: boolean; reason?: string } {
+  if (!opts.enabled) return { meleeDisadvantage: false, fireResistance: false };
+  const isPiercingAllowed =
+    /穿刺|匕首|标枪|短剑|矛|三叉戟|dagger|javelin|shortsword|spear|trident/i.test(
+      `${opts.weaponName || ''} ${opts.damageType || ''}`
+    );
+  const meleeDisadvantage = Boolean(opts.isMelee && !opts.hasSwimSpeed && !isPiercingAllowed);
+  return {
+    meleeDisadvantage,
+    fireResistance: true,
+    reason: meleeDisadvantage
+      ? '🌊 水下战斗：无游泳速度且非穿刺近战武器攻击劣势 (PHB p.198)'
+      : undefined,
+  };
+}
+
+/** PHB p.165 Crossbow Expert: Bonus Action Hand Crossbow shot after attacking with a 1-handed weapon */
+export function getCrossbowExpertBonusAttack5e(
+  character: CharacterSheet
+): CharacterAttack | null {
+  if (!getCharacterFeatsAndInvocations5e(character).crossbowExpert) return null;
+  const handXbow = (character.attacks || []).find((a) => /手弩|hand\s*crossbow/i.test(a.name));
+  if (!handXbow) return null;
+  return {
+    ...handXbow,
+    id: `cbe-bonus-${handXbow.id}`,
+    name: `${handXbow.name}（弩手专家附赠）`,
+    actionCost: 'bonus',
+  };
+}
+
+/** V28: Monster High-Frequency Special Traits Bonus Damage / Auto-Advantage / Auto-Crit Evaluator */
+export function evaluateMonsterSpecialBonusDamage5e(opts: {
+  attacker: Combatant;
+  target?: Combatant;
+  combatants: Combatant[];
+  battleMap?: BattleMapState | null;
+  round: number;
+  attackAdvMode?: AdvantageMode;
+}): {
+  extraDamageDice?: string;
+  extraDamageLabel?: string;
+  autoAdvantage?: boolean;
+  autoAdvantageReason?: string;
+  autoCritOnHit?: boolean;
+  autoCritReason?: string;
+} {
+  const { attacker, target, combatants, battleMap, round, attackAdvMode } = opts;
+  const traits = attacker.statBlock?.traits || [];
+  if (!target || traits.length === 0) return {};
+
+  const traitText = traits.map((t) => `${t.name} ${t.description}`).join('\n');
+  const isTargetSurprised = Boolean(target.surprised || target.conditions.includes('受惊'));
+  const result: {
+    extraDamageDice?: string;
+    extraDamageLabel?: string;
+    autoAdvantage?: boolean;
+    autoAdvantageReason?: string;
+    autoCritOnHit?: boolean;
+    autoCritReason?: string;
+  } = {};
+
+  // 1. Assassin Assassinate (暗杀): Auto-advantage vs unacted in Round 1 + Auto-Crit vs Surprised!
+  if (/暗杀|Assassinate/i.test(traitText)) {
+    if (round === 1 && (isTargetSurprised || (target.initiative ?? 0) < (attacker.initiative ?? 0))) {
+      result.autoAdvantage = true;
+      result.autoAdvantageReason = '🗡️ 刺客【暗杀】：首轮对未行动/受惊目标攻击优势';
+    }
+    if (isTargetSurprised) {
+      result.autoCritOnHit = true;
+      result.autoCritReason = '💀 刺客【暗杀】：命中受惊目标自动重击（伤害骰翻倍）！';
+    }
+  }
+
+  // 2. Bugbear Surprise Attack (突袭攻击): +2d6 vs Surprised in Round 1
+  if (/突袭攻击|Surprise Attack/i.test(traitText) && round === 1 && isTargetSurprised) {
+    result.extraDamageDice = '2d6';
+    result.extraDamageLabel = '突袭攻击 +2d6';
+  }
+
+  // 3. Hobgoblin Martial Advantage (军事优势): +2d6 if a living non-incapacitated ally is within 5ft of target
+  const hasAdjacentAlly = (() => {
+    if (!battleMap) return false;
+    const tTok = findTokenForCombatant(target, battleMap.tokens);
+    if (!tTok) return false;
+    return combatants.some((c) => {
+      if (c.id === attacker.id || c.id === target.id) return false;
+      if (!isTargetAllyOf(attacker, c)) return false;
+      if (isCombatantDead(c) || isCombatantIncapacitated(c.conditions, c.hp).incapacitated) return false;
+      const cTok = findTokenForCombatant(c, battleMap.tokens);
+      return Boolean(cTok && calcTokenDistanceFt(cTok, tTok, battleMap.gridSize) <= 5);
+    });
+  })();
+
+  if (!result.extraDamageDice && /军事优势|Martial Advantage/i.test(traitText) && hasAdjacentAlly) {
+    result.extraDamageDice = '2d6';
+    result.extraDamageLabel = '军事优势 +2d6';
+  }
+
+  // 4. Spy Sneak Attack (偷袭): +2d6 if advantage or adjacent ally
+  if (
+    !result.extraDamageDice &&
+    /偷袭[（(]2d6[）)]|Sneak Attack/i.test(traitText) &&
+    (attackAdvMode === 'advantage' || result.autoAdvantage || hasAdjacentAlly)
+  ) {
+    result.extraDamageDice = '2d6';
+    result.extraDamageLabel = '密探偷袭 +2d6';
+  }
+
+  return result;
+}
+
+/** V28: Monster Trait Helpers (Incorporeal Move, Spider Climb, Sunlight Penalty) */
+export function hasMonsterIncorporealMove5e(statBlock?: MonsterStatBlock): boolean {
+  return Boolean(
+    statBlock?.traits?.some((t) => /虚体移动|Incorporeal Movement/i.test(`${t.name} ${t.description}`))
+  );
+}
+
+export function hasMonsterSpiderClimb5e(statBlock?: MonsterStatBlock): boolean {
+  return Boolean(
+    statBlock?.traits?.some((t) => /蛛行术|蛛网感知|Spider Climb|Web Walker/i.test(`${t.name} ${t.description}`))
+  );
+}
+
+export function hasMonsterSunlightPenalty5e(statBlock?: MonsterStatBlock): boolean {
+  return Boolean(
+    statBlock?.traits?.some((t) =>
+      /日光敏感|日照敏感|阳光虚弱|日光过敏|Sunlight Sensitivity|Sunlight Hypersensitivity/i.test(
+        `${t.name} ${t.description}`
+      )
+    )
   );
 }

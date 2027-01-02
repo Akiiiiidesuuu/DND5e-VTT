@@ -35,24 +35,30 @@ export const ReactionOverlayBanner: React.FC = () => {
 
   const socket = getSocket();
 
-  // ======================== DM MODE: Monster Reaction Shield ========================
+  // ======================== DM MODE: Monster Reaction Shield / Parry ========================
   if (reactionWindow.targetRole === 'DM') {
     if (role !== 'DM') return null;
     const monster = combat.combatants.find((c) => c.id === reactionWindow.targetCombatantId);
     if (!monster || (monster.hp ?? 0) <= 0 || (monster.turnEconomy?.reactions ?? 1) <= 0) {
       return null;
     }
-    const willDeflect =
+    const canShield = reactionWindow.eligibleSpells.includes('shield');
+    const canParry = reactionWindow.eligibleSpells.includes('monster_parry');
+    const willDeflectShield =
       reactionWindow.triggerKind === 'magic_missile' ||
       (reactionWindow.attackRollTotal !== undefined &&
         reactionWindow.targetAcBefore !== undefined &&
         reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 5);
+    const willDeflectParry =
+      reactionWindow.attackRollTotal !== undefined &&
+      reactionWindow.targetAcBefore !== undefined &&
+      reactionWindow.attackRollTotal < reactionWindow.targetAcBefore + 2;
 
-    const handleMonsterShield = () => {
+    const handleMonsterReaction = (kind: 'shield' | 'monster_parry') => {
       socket.emit(
         'combat:resolve-reaction-spell',
         {
-          spellKind: 'shield',
+          spellKind: kind,
           casterCombatantId: monster.id,
           casterName: monster.name,
           castLevel: 1,
@@ -64,10 +70,11 @@ export const ReactionOverlayBanner: React.FC = () => {
         },
         (res: { ok: boolean; deflected?: boolean; refundedHp?: number }) => {
           if (res?.ok) {
+            const label = kind === 'monster_parry' ? '格挡/招架 (+2 AC)' : '护盾术 (+5 AC)';
             pushToast(
               res.deflected
-                ? `🛡️ 【${monster.name}】施放护盾术 (+5 AC) 成功挡下攻击${res.refundedHp ? `并退回 ${res.refundedHp} 伤害` : ''}！`
-                : `🛡️ 【${monster.name}】已施放护盾术 (+5 AC)！`,
+                ? `🛡️ 【${monster.name}】发动${label} 成功挡下攻击${res.refundedHp ? `并退回 ${res.refundedHp} 伤害` : ''}！`
+                : `🛡️ 【${monster.name}】已发动${label}！`,
               'gold'
             );
           }
@@ -77,7 +84,7 @@ export const ReactionOverlayBanner: React.FC = () => {
     };
 
     return (
-      <div className="animate-banner-drop fixed left-1/2 top-16 z-50 w-[min(92vw,680px)] -translate-x-1/2 rounded-2xl border-2 border-purple-400/80 bg-obsidian-950/95 px-4 py-3 shadow-2xl backdrop-blur-md">
+      <div className="animate-banner-drop fixed left-1/2 top-16 z-50 w-[min(92vw,720px)] -translate-x-1/2 rounded-2xl border-2 border-purple-400/80 bg-obsidian-950/95 px-4 py-3 shadow-2xl backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
           <div className="flex items-center gap-2 text-purple-100">
             <Shield className="h-5 w-5 shrink-0 animate-pulse text-purple-300" />
@@ -92,14 +99,25 @@ export const ReactionOverlayBanner: React.FC = () => {
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleMonsterShield}
-              className="rounded-lg bg-gradient-to-r from-purple-500 to-sky-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
-            >
-              🛡️ 怪物施放护盾术 [反应]{willDeflect ? ' · 可挡下！' : ''}
-            </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {canShield && (
+              <button
+                type="button"
+                onClick={() => handleMonsterReaction('shield')}
+                className="rounded-lg bg-gradient-to-r from-purple-500 to-sky-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+              >
+                🛡️ 怪物施放护盾术 [反应]{willDeflectShield ? ' · 可挡下！' : ''}
+              </button>
+            )}
+            {canParry && (
+              <button
+                type="button"
+                onClick={() => handleMonsterReaction('monster_parry')}
+                className="rounded-lg bg-gradient-to-r from-amber-400 to-gold-400 px-3 py-1.5 font-extrabold text-obsidian-950 shadow hover:brightness-110"
+              >
+                ⚔️ 怪物格挡/招架 (+2 AC) [反应]{willDeflectParry ? ' · 可架开！' : ''}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setReactionWindow(null)}
@@ -155,7 +173,13 @@ export const ReactionOverlayBanner: React.FC = () => {
   }> = [];
   let shieldScrollItem: InventoryItem | undefined;
   const classMatches: Array<
-    'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte' | 'protection' | 'sentinel_strike'
+    | 'uncanny_dodge'
+    | 'deflect_missiles'
+    | 'bm_parry'
+    | 'bm_riposte'
+    | 'protection'
+    | 'sentinel_strike'
+    | 'shield_master_evade'
   > = [];
 
   for (const kind of reactionWindow.eligibleSpells) {
@@ -222,6 +246,8 @@ export const ReactionOverlayBanner: React.FC = () => {
     } else if (kind === 'protection') {
       classMatches.push(kind);
     } else if (kind === 'sentinel_strike') {
+      classMatches.push(kind);
+    } else if (kind === 'shield_master_evade') {
       classMatches.push(kind);
     }
   }
@@ -329,7 +355,14 @@ export const ReactionOverlayBanner: React.FC = () => {
   };
 
   const triggerClassReaction = (
-    kind: 'uncanny_dodge' | 'deflect_missiles' | 'bm_parry' | 'bm_riposte' | 'protection' | 'sentinel_strike'
+    kind:
+      | 'uncanny_dodge'
+      | 'deflect_missiles'
+      | 'bm_parry'
+      | 'bm_riposte'
+      | 'protection'
+      | 'sentinel_strike'
+      | 'shield_master_evade'
   ) => {
     if (!canAffordMyAction('reaction')) {
       pushToast('🚫 本回合反应已耗尽！', 'error');
@@ -375,6 +408,8 @@ export const ReactionOverlayBanner: React.FC = () => {
             pushToast(`🥋 拨挡飞箭减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
           } else if (kind === 'bm_parry') {
             pushToast(`⚔️ 战技招架减伤 ${res.reducedBy || 0}！退回 +${res.refundedHp || 0} HP`, 'gold');
+          } else if (kind === 'shield_master_evade') {
+            pushToast(`🛡️ 盾牌大师完全免伤生效！已退回 +${res.refundedHp || 0} HP（0 伤）`, 'gold');
           } else if (kind === 'protection') {
             pushToast(
               res.deflected
@@ -547,7 +582,9 @@ export const ReactionOverlayBanner: React.FC = () => {
                       ? `🛡️ 护卫举盾 [反应 · 施加劣势]`
                       : kind === 'sentinel_strike'
                         ? `⚔️ 哨兵反击 [反应]`
-                        : `⚔️ 战技反击 [反应]`;
+                        : kind === 'shield_master_evade'
+                          ? `🛡️ 盾牌大师免伤 [反应 · 退血+${reactionWindow.damageAmount || 0} → 0伤]`
+                          : `⚔️ 战技反击 [反应]`;
             return (
               <button
                 key={kind}

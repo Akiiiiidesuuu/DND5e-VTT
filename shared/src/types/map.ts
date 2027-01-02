@@ -1,7 +1,13 @@
+import type { FactionType } from './combat.js';
+
 export interface MapToken {
   id: string;
   name: string;
   kind: 'PC' | 'NPC' | 'Monster' | 'Companion';
+  /** V27: Dynamic Faction / Attitude synced with Combatant */
+  faction?: FactionType;
+  /** V27: Optional faction group label for group hostility */
+  factionGroup?: string;
   ownerClientId?: string;
   entityId?: string;
   /** Optional SRD monster/NPC preset ID so DM right-click "Join Initiative" loads real 5e stats */
@@ -12,6 +18,8 @@ export interface MapToken {
   elevationFt?: number;
   /** V26 Tier-3: Companion/Familiar/Mount/Summon/Spiritual Weapon subtype */
   companionKind?: 'familiar' | 'mount' | 'summon' | 'spiritual_weapon';
+  /** V28: Mounted Combat (PHB p.198) — ID of the mount token this rider is currently riding */
+  mountedOnTokenId?: string;
   sizeInCells: number;
   color: string;
   avatarUrl?: string;
@@ -98,6 +106,50 @@ export interface MapHazardZone {
   remainingRounds?: number;
 }
 
+/** V27: DM-placed secret map trap / trigger zone */
+export interface MapTrap {
+  id: string;
+  name: string;
+  /** Center X/Y in canvas pixels */
+  x: number;
+  y: number;
+  /** Trigger radius in grid cells (default 0.7 = single 5ft square) */
+  radiusCells: number;
+  /** Passive/Active Perception DC to spot */
+  detectDc: number;
+  /** Thieves' Tools / Sleight of Hand DC to disarm */
+  disarmDc: number;
+  saveAbility?: 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
+  saveDc?: number;
+  damageExpr?: string;
+  damageType?: string;
+  saveHalfOnSuccess?: boolean;
+  applyConditionOnFail?: string;
+  description?: string;
+  /** Hidden from PLs until revealed or triggered */
+  revealed: boolean;
+  disarmed?: boolean;
+  triggered?: boolean;
+  oneShot?: boolean;
+}
+
+/** V27: Lightweight tactical wall / door segment blocking line-of-sight & movement */
+export type MapWallKind = 'wall' | 'door' | 'locked_door' | 'secret_door';
+
+export interface MapWallSegment {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  kind: MapWallKind;
+  /** Doors / secret doors allow passage & vision when isOpen === true */
+  isOpen?: boolean;
+  /** V28: Spell-created magical barrier (Wall of Force / Forcecage) */
+  isForceWall?: boolean;
+  casterCombatantId?: string;
+}
+
 export interface BattleMapState {
   id: string;
   name: string;
@@ -116,4 +168,10 @@ export interface BattleMapState {
   drawings?: MapDrawingStroke[];
   /** V26 Tier-3: Ambient lighting & dynamic light sources (Torches, Light spell, Lanterns) */
   lighting?: MapLightingState;
+  /** V27: Secret map traps & triggers (unrevealed traps stripped for PLs) */
+  traps?: MapTrap[];
+  /** V27: Tactical wall & door segments (closed secret doors stripped for PLs) */
+  walls?: MapWallSegment[];
+  /** V27: Auto-reveal Fog of War cells around PC tokens as they move (blocked by closed walls/doors) */
+  autoFogVision?: boolean;
 }

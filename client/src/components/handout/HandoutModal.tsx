@@ -24,11 +24,13 @@ import {
   type CheckRequestPayload,
 } from '@dnd-vtt/shared';
 import { useVttStore } from '../../stores/useVttStore';
+import { getSocket } from '../../stores/socket';
 import { RichTooltip } from '../common/RichTooltip';
 import { RequestCheckModal } from '../dm/RequestCheckModal';
 
 export const HandoutAndOverlays: React.FC = () => {
   const {
+    role,
     activeHandout,
     setActiveHandout,
     handoutHistoryOpen,
@@ -38,6 +40,10 @@ export const HandoutAndOverlays: React.FC = () => {
     setConcentrationPrompt,
     pendingCheckRequests,
     dismissCheckRequest,
+    neutralProvocations,
+    dismissNeutralProvocation,
+    trapPrompts,
+    dismissTrapPrompt,
     turnBannerText,
     setTurnBannerText,
     character,
@@ -49,6 +55,7 @@ export const HandoutAndOverlays: React.FC = () => {
     triggerClassResource,
     toasts,
     dismissToast,
+    pushToast,
   } = useVttStore();
 
   const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
@@ -607,6 +614,155 @@ export const HandoutAndOverlays: React.FC = () => {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* V27: DM Neutral Provocation & Hidden Trap Trigger Banners */}
+      {role === 'DM' && (neutralProvocations.length > 0 || trapPrompts.length > 0) && (
+        <div className="fixed left-1/2 top-14 z-50 flex w-full max-w-lg -translate-x-1/2 flex-col gap-2 px-4">
+          {neutralProvocations.map((p) => (
+            <div
+              key={p.id}
+              className="animate-banner-drop rounded-2xl border-2 border-amber-400 bg-obsidian-950/95 p-3.5 text-xs shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="font-bold text-amber-300">
+                  ⚠️ 中立单位受袭：【{p.attackerName}】攻击了【{p.targetName}】
+                  {p.factionGroup ? `（阵营：${p.factionGroup}）` : ''}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => dismissNeutralProvocation(p.id)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => dismissNeutralProvocation(p.id)}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+                >
+                  暂保持中立
+                </button>
+                {p.factionGroup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      getSocket().emit(
+                        'combat:set-faction',
+                        {
+                          combatantId: p.targetCombatantId,
+                          tokenId: p.targetTokenId,
+                          faction: 'hostile',
+                          factionGroup: p.factionGroup,
+                          applyToGroup: true,
+                          joinInitiative: true,
+                        },
+                        (res: { ok: boolean; affectedCount?: number }) => {
+                          if (res?.ok) {
+                            pushToast(`🔴 「${p.factionGroup}」全员（${res.affectedCount || 1}）已转为敌对并入战！`, 'gold');
+                          }
+                        }
+                      );
+                      dismissNeutralProvocation(p.id);
+                    }}
+                    className="rounded-lg border border-rose-400/70 bg-crimson-800/80 px-2.5 py-1 font-bold text-rose-100 hover:bg-crimson-700"
+                  >
+                    🔥 「{p.factionGroup}」全体翻脸
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    getSocket().emit(
+                      'combat:set-faction',
+                      {
+                        combatantId: p.targetCombatantId,
+                        tokenId: p.targetTokenId,
+                        faction: 'hostile',
+                        joinInitiative: true,
+                      },
+                      (res: { ok: boolean }) => {
+                        if (res?.ok) {
+                          pushToast(`⚔️ 【${p.targetName}】已转为敌对并加入先攻！`, 'gold');
+                        }
+                      }
+                    );
+                    dismissNeutralProvocation(p.id);
+                  }}
+                  className="rounded-lg bg-crimson-600 px-3 py-1 font-extrabold text-white hover:bg-crimson-500"
+                >
+                  ⚔️ 转为敌对并入战
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {trapPrompts.map((tp) => (
+            <div
+              key={tp.id}
+              className="animate-banner-drop rounded-2xl border-2 border-rose-400 bg-obsidian-950/95 p-3.5 text-xs shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="font-bold text-rose-300">
+                    💣 踩中陷阱：【{tp.victimName}】踏入【{tp.trapName}】区域！
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-300">
+                    被动察觉 <strong className="font-mono text-gold-300">{tp.passivePerception}</strong> vs 察觉 DC{' '}
+                    <strong className="font-mono text-amber-300">{tp.detectDc}</strong> →{' '}
+                    {tp.passiveDetected ? (
+                      <span className="font-bold text-emerald-300">✅ 被动已察觉异常</span>
+                    ) : (
+                      <span className="font-bold text-rose-300">❌ 未能察觉</span>
+                    )}
+                    {tp.damageExpr ? ` · 伤害 ${tp.damageExpr} ${tp.damageType || '穿刺'}` : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => dismissTrapPrompt(tp.id)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => dismissTrapPrompt(tp.id)}
+                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+                >
+                  忽略
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    getSocket().emit('map:trigger-trap', { trapId: tp.trapId, revealOnly: true });
+                    dismissTrapPrompt(tp.id);
+                  }}
+                  className="rounded-lg border border-sky-400/60 bg-sky-950/70 px-2.5 py-1 font-bold text-sky-200 hover:bg-sky-900/70"
+                >
+                  👁️ 仅显形陷阱
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    getSocket().emit('map:trigger-trap', {
+                      trapId: tp.trapId,
+                      victimCombatantIds: tp.victimCombatantId ? [tp.victimCombatantId] : undefined,
+                    });
+                    dismissTrapPrompt(tp.id);
+                  }}
+                  className="rounded-lg bg-crimson-600 px-3 py-1 font-extrabold text-white hover:bg-crimson-500"
+                >
+                  💥 立即触发陷阱结算
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

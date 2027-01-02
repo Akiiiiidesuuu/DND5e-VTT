@@ -39,3 +39,34 @@ export interface MapPingPayload {
   color: string;
   timestamp: number;
 }
+
+/** V27: DM-only prompt when a PL attacks a Neutral NPC/creature */
+export interface NeutralProvocationPrompt {
+  id: string;
+  attackerName: string;
+  attackerClientId?: string;
+  targetCombatantId?: string;
+  targetTokenId?: string;
+  targetName: string;
+  factionGroup?: string;
+  actionName?: string;
+  createdAt: number;
+}
+
+/** V27: DM-only prompt when a PC token enters an armed hidden trap */
+export interface TrapTriggerPrompt {
+  id: string;
+  trapId: string;
+  trapName: string;
+  victimCombatantId?: string;
+  victimTokenId: string;
+  victimName: string;
+  passivePerception: number;
+  detectDc: number;
+  passiveDetected: boolean;
+  saveAbility?: 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
+  saveDc?: number;
+  damageExpr?: string;
+  damageType?: string;
+  createdAt: number;
+}

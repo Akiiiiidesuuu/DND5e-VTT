@@ -23,10 +23,14 @@ import {
   CONDITION_RULES,
   CONDITION_TAGS,
   evaluateCustomBuffModifiers5e,
+  FACTION_META,
   getCharacterInitBonus5e,
+  getEffectiveFaction,
   HEALTH_TIER_META,
+  isCombatantHostileToParty,
   type Combatant,
   type ConditionTag,
+  type FactionType,
 } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -367,7 +371,9 @@ export const InitiativeTracker: React.FC = () => {
         {combat.combatants.map((c, idx) => {
           const isActive = idx === combat.activeTurnIndex;
           const canEdit = role === 'DM' || c.ownerClientId === clientId;
-          const isMaskedMonster = role !== 'DM' && c.type === 'monster';
+          const isMaskedMonster = role !== 'DM' && isCombatantHostileToParty(c);
+          const effFaction = getEffectiveFaction(c);
+          const factionMeta = FACTION_META[effFaction];
           const tierMeta = HEALTH_TIER_META[c.healthTier] || HEALTH_TIER_META.healthy;
 
           return (
@@ -392,18 +398,27 @@ export const InitiativeTracker: React.FC = () => {
                     {c.initiative ?? '--'}
                   </div>
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1">
-                      {c.type === 'monster' && <Skull className="h-3 w-3 shrink-0 text-rose-400" />}
+                    <div className="flex flex-wrap items-center gap-1">
+                      {isCombatantHostileToParty(c) && <Skull className="h-3 w-3 shrink-0 text-rose-400" />}
                       <span
                         className={`truncate text-xs font-bold ${
-                          c.type === 'monster' && (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0))
+                          c.type !== 'pc' && (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0))
                             ? 'text-slate-500 line-through'
                             : 'text-slate-100'
                         }`}
                       >
                         {c.name}
                       </span>
-                      {c.type === 'monster' &&
+                      {(c.type !== 'pc' || effFaction !== 'ally') && (
+                        <span
+                          title={`当前阵营：${factionMeta.label}${c.factionGroup ? `（${c.factionGroup}）` : ''}`}
+                          className={`rounded border px-1 py-0.5 text-[9px] font-bold ${factionMeta.badgeClass}`}
+                        >
+                          {factionMeta.emoji}
+                          {factionMeta.label}
+                        </span>
+                      )}
+                      {c.type !== 'pc' &&
                         (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0)) && (
                           <span
                             className={`rounded bg-obsidian-950 px-1 py-0.5 text-[9px] font-bold ${
@@ -639,6 +654,34 @@ export const InitiativeTracker: React.FC = () => {
                           <Sliders className="h-3.5 w-3.5 text-gold-300" />
                           DM 自由裁决 / 改数
                         </button>
+                        <div className="my-1 border-t border-obsidian-800 px-2 pt-1">
+                          <div className="mb-1 text-[9px] font-bold text-slate-400">切换阵营态度</div>
+                          <div className="grid grid-cols-2 gap-1">
+                            {(['ally', 'neutral', 'hostile', 'third_party'] as FactionType[]).map((fac) => {
+                              const fm = FACTION_META[fac];
+                              return (
+                                <button
+                                  key={fac}
+                                  type="button"
+                                  onClick={() => {
+                                    socket.emit('combat:set-faction', {
+                                      combatantId: c.id,
+                                      faction: fac,
+                                    });
+                                    setActionMenuState(null);
+                                  }}
+                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-bold transition ${
+                                    effFaction === fac
+                                      ? fm.badgeClass
+                                      : 'border-obsidian-800 bg-obsidian-900 text-slate-400 hover:text-slate-100'
+                                  }`}
+                                >
+                                  {fm.emoji} {fm.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                         <div className="my-1 border-t border-obsidian-800" />
                         <button
                           type="button"
