@@ -83,7 +83,19 @@ import { sfxAudioEngine } from '../utils/sfxAudioEngine';
 const LS_CLIENT_ID = 'dnd5e_vtt_client_id';
 const LS_PROFILE = 'dnd5e_vtt_profile';
 const LS_CHARACTER = 'dnd5e_vtt_character_v1';
+const LS_CHARACTER_BUILT = 'dnd5e_vtt_character_built_v1';
 const LS_DM_MODULE = 'dnd5e_vtt_dm_module_v1';
+
+function loadCharacterBuiltFlag(): boolean {
+  try {
+    if (localStorage.getItem(LS_CHARACTER_BUILT) === '1') return true;
+    // Backwards-compatibility: returning players who already saved a character stay unlocked
+    if (localStorage.getItem(LS_CHARACTER)) return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
 
 function getOrCreateClientId(): string {
   try {
@@ -393,6 +405,8 @@ interface VttStore {
   inspirationArmed: boolean;
   critAttackIds: Record<string, boolean>;
   extraAttacksRemaining: number;
+  characterBuilt: boolean;
+  setCharacterBuilt: (built: boolean) => void;
   toasts: ToastItem[];
 
   // Local 5e Character Sheet
@@ -594,6 +608,16 @@ export const useVttStore = create<VttStore>((set, get) => ({
   toasts: [],
 
   character: loadSavedCharacter(),
+  characterBuilt: loadCharacterBuiltFlag(),
+  setCharacterBuilt: (built) => {
+    try {
+      if (built) localStorage.setItem(LS_CHARACTER_BUILT, '1');
+      else localStorage.removeItem(LS_CHARACTER_BUILT);
+    } catch {
+      // ignore
+    }
+    set({ characterBuilt: built });
+  },
 
   initSocketListeners: () => {
     if (listenersBound) return;
@@ -3187,10 +3211,11 @@ export const useVttStore = create<VttStore>((set, get) => ({
         },
         (res: { ok: boolean; error?: string; state?: ClientRoomState }) => {
           if (res?.ok && res.state) {
+            const needBuild = role === 'PL' && !get().characterBuilt;
             set({
               nickname,
               role,
-              activeTab: 'map',
+              activeTab: needBuild ? 'character' : 'map',
               lastPasscodes: {
                 roomPasscode: opts?.roomPasscode,
                 dmPasscode: opts?.dmPasscode,
@@ -3200,7 +3225,9 @@ export const useVttStore = create<VttStore>((set, get) => ({
             const url = new URL(window.location.href);
             url.searchParams.set('room', res.state.roomCode);
             window.history.replaceState({}, '', url.toString());
-            get().syncCharacterSummary();
+            if (!needBuild) {
+              get().syncCharacterSummary();
+            }
             resolve({ ok: true });
           } else {
             resolve({ ok: false, error: res?.error || '创建房间失败' });
@@ -3234,10 +3261,11 @@ export const useVttStore = create<VttStore>((set, get) => ({
           state?: ClientRoomState;
         }) => {
           if (res?.ok && res.state) {
+            const needBuild = role === 'PL' && !get().characterBuilt;
             set({
               nickname,
               role,
-              activeTab: 'map',
+              activeTab: needBuild ? 'character' : 'map',
               lastPasscodes: {
                 roomPasscode: opts?.roomPasscode,
                 dmPasscode: opts?.dmPasscode,
@@ -3247,7 +3275,9 @@ export const useVttStore = create<VttStore>((set, get) => ({
             const url = new URL(window.location.href);
             url.searchParams.set('room', res.state.roomCode);
             window.history.replaceState({}, '', url.toString());
-            get().syncCharacterSummary();
+            if (!needBuild) {
+              get().syncCharacterSummary();
+            }
             resolve({ ok: true });
           } else {
             resolve({
@@ -3392,16 +3422,18 @@ export const useVttStore = create<VttStore>((set, get) => ({
     const stamped = { ...next, updatedAt: Date.now() };
     try {
       localStorage.setItem(LS_CHARACTER, JSON.stringify(stamped));
+      localStorage.setItem(LS_CHARACTER_BUILT, '1');
     } catch {
       // ignore
     }
-    set({ character: stamped });
+    set({ character: stamped, characterBuilt: true });
     get().syncCharacterSummary();
   },
 
   syncCharacterSummary: () => {
-    const { roomCode, character } = get();
+    const { roomCode, role, characterBuilt, character } = get();
     if (!roomCode) return;
+    if (role === 'PL' && !characterBuilt) return;
     const initBonus = getCharacterInitBonus5e(character);
     const condSet = new Set<string>(character.conditions || []);
     if (character.concentrating) condSet.add('专注');

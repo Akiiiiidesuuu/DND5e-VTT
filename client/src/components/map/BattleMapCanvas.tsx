@@ -23,6 +23,7 @@ import {
   calcTokenDistanceFt,
   calcTokenMoveCostFt,
   createDefaultTurnEconomy,
+  evaluateCompanionEligibility5e,
   FACTION_META,
   findCombatantForToken,
   findSrdMonsterById,
@@ -72,6 +73,9 @@ export const BattleMapCanvas: React.FC = () => {
     clientId,
     members,
     character,
+    characterBuilt,
+    canPlFreeEdit,
+    setActiveTab,
     selectedTargetIds,
     toggleSelectedTarget,
     clearSelectedTargets,
@@ -998,6 +1002,11 @@ export const BattleMapCanvas: React.FC = () => {
       : undefined;
 
   const handleQuickAddMyPcToken = () => {
+    if (role === 'PL' && !characterBuilt) {
+      pushToast('🧙 请先通过「引导车卡向导」创建你的人物卡再放置棋子！', 'warn');
+      setActiveTab('character');
+      return;
+    }
     if (myExistingPcToken) {
       const rect = viewportRef.current?.getBoundingClientRect();
       if (rect) {
@@ -1317,18 +1326,28 @@ export const BattleMapCanvas: React.FC = () => {
                 const myCompanions = (battleMap?.tokens || []).filter(
                   (t) => t.kind === 'Companion' && t.ownerClientId === clientId
                 );
+                const myPcCombatant = combat.combatants.find(
+                  (c) => c.type === 'pc' && c.ownerClientId === clientId
+                );
+                const companionElig = evaluateCompanionEligibility5e(
+                  characterBuilt ? character : null,
+                  myPcCombatant,
+                  canPlFreeEdit()
+                );
+                const anyAllowed = Object.values(companionElig).some((v) => v.allowed);
+                if (!anyAllowed && myCompanions.length === 0) return null;
                 return (
                   <div ref={companionMenuRef} className="relative">
                     <button
                       type="button"
                       onClick={() => setCompanionMenuOpen((v) => !v)}
-                      title="召唤与管理魔宠、坐骑、召唤兽或灵体武器独立棋子（每人最多 4 枚）"
+                      title="管理与放置符合 5e 规则前置条件的魔宠、坐骑、召唤兽或灵体武器（每人最多 4 枚）"
                       className="inline-flex items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-500/15 px-2 py-1 font-semibold text-purple-200 hover:bg-purple-500/25"
                     >
                       🦉 从属 ({myCompanions.length}/4) ▾
                     </button>
                     {companionMenuOpen && (
-                      <div className="absolute left-0 top-8 z-40 w-56 rounded-xl border border-purple-500/40 bg-obsidian-950 p-2 text-xs shadow-2xl space-y-1.5">
+                      <div className="absolute left-0 top-8 z-40 w-64 rounded-xl border border-purple-500/40 bg-obsidian-950 p-2 text-xs shadow-2xl space-y-1.5">
                         {myCompanions.length > 0 && (
                           <div className="space-y-1 border-b border-obsidian-800 pb-1.5">
                             <div className="text-[10px] font-bold text-purple-300">
@@ -1365,7 +1384,9 @@ export const BattleMapCanvas: React.FC = () => {
                             ))}
                           </div>
                         )}
-                        <div className="text-[10px] font-bold text-slate-400">召唤新从属棋子</div>
+                        <div className="text-[10px] font-bold text-slate-400">
+                          可放置从属棋子（按 5e 法术/特性/物品校验）
+                        </div>
                         {(
                           [
                             ['familiar', '🦉 魔宠（猫头鹰等）', '#a855f7', 1],
@@ -1373,42 +1394,50 @@ export const BattleMapCanvas: React.FC = () => {
                             ['summon', '🐺 召唤野兽/元素', '#10b981', 1],
                             ['spiritual_weapon', '⚔️ 灵体武器', '#38bdf8', 1],
                           ] as const
-                        ).map(([kind, label, color, sz]) => (
-                          <button
-                            key={kind}
-                            type="button"
-                            disabled={myCompanions.length >= 4}
-                            onClick={() => {
-                              const baseX = myExistingPcToken ? myExistingPcToken.x + gridSize : 256;
-                              const baseY = myExistingPcToken ? myExistingPcToken.y : 256;
-                              socket.emit(
-                                'token:add',
-                                {
-                                  token: {
-                                    name: `${character.name}·${label.replace(/^[^\s]+\s/, '')}`,
-                                    kind: 'Companion',
-                                    companionKind: kind,
-                                    ownerClientId: clientId,
-                                    x: baseX,
-                                    y: baseY,
-                                    sizeInCells: sz,
-                                    color,
-                                    isHidden: false,
-                                    label: label.slice(0, 2),
+                        ).map(([kind, label, color, sz]) => {
+                          const elig = companionElig[kind];
+                          const disabled = myCompanions.length >= 4 || !elig.allowed;
+                          return (
+                            <button
+                              key={kind}
+                              type="button"
+                              disabled={disabled}
+                              title={!elig.allowed ? elig.reason : `放置${label}`}
+                              onClick={() => {
+                                const baseX = myExistingPcToken ? myExistingPcToken.x + gridSize : 256;
+                                const baseY = myExistingPcToken ? myExistingPcToken.y : 256;
+                                socket.emit(
+                                  'token:add',
+                                  {
+                                    token: {
+                                      name: `${character.name}·${label.replace(/^[^\s]+\s/, '')}`,
+                                      kind: 'Companion',
+                                      companionKind: kind,
+                                      ownerClientId: clientId,
+                                      x: baseX,
+                                      y: baseY,
+                                      sizeInCells: sz,
+                                      color,
+                                      isHidden: false,
+                                      label: label.slice(0, 2),
+                                    },
                                   },
-                                },
-                                (res: { ok: boolean; error?: string }) => {
-                                  if (res?.ok) pushToast(`已放置从属棋子：${label}`, 'gold');
-                                  else if (res?.error) pushToast(res.error, 'error');
-                                }
-                              );
-                              setCompanionMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800 disabled:opacity-40"
-                          >
-                            {label}
-                          </button>
-                        ))}
+                                  (res: { ok: boolean; error?: string }) => {
+                                    if (res?.ok) pushToast(`已放置从属棋子：${label}`, 'gold');
+                                    else if (res?.error) pushToast(res.error, 'error');
+                                  }
+                                );
+                                setCompanionMenuOpen(false);
+                              }}
+                              className="flex w-full flex-col items-start rounded-lg px-2 py-1.5 text-left text-slate-200 hover:bg-obsidian-800 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <span>{label}</span>
+                              {!elig.allowed && elig.reason && (
+                                <span className="text-[9px] text-slate-400">{elig.reason}</span>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

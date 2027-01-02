@@ -25,6 +25,8 @@ export const FloatingPortalMenu: React.FC<FloatingPortalMenuProps> = ({
   children,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [pos, setPos] = useState<{ top: number; left: number; ready: boolean }>({
     top: -9999,
     left: -9999,
@@ -69,10 +71,10 @@ export const FloatingPortalMenu: React.FC<FloatingPortalMenuProps> = ({
       if (!target) return;
       if (menuRef.current?.contains(target)) return;
       if (anchorEl?.contains(target)) return;
-      onClose();
+      onCloseRef.current();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     const handleRepositionOrClose = (e: Event) => {
       const rawTarget = e.target;
@@ -84,7 +86,7 @@ export const FloatingPortalMenu: React.FC<FloatingPortalMenuProps> = ({
           return;
         }
       }
-      onClose();
+      onCloseRef.current();
     };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -96,7 +98,7 @@ export const FloatingPortalMenu: React.FC<FloatingPortalMenuProps> = ({
       window.removeEventListener('resize', handleRepositionOrClose);
       window.removeEventListener('scroll', handleRepositionOrClose, true);
     };
-  }, [open, anchorEl, onClose]);
+  }, [open, anchorEl]);
 
   if (!open || !anchorEl || typeof document === 'undefined') return null;
 

@@ -4,6 +4,7 @@ import {
   calcTokenMoveCostFt,
   canCreatureSeeTarget5e,
   createDefaultTurnEconomy,
+  evaluateCompanionEligibility5e,
   evaluateTokenPathOccupancy5e,
   findBlockingWall5e,
   findCombatantForToken,
@@ -71,7 +72,7 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
 
       const isDm = session.role === 'DM';
 
-      // V20+V26 Rule: Each PL may place at most 1 PC token, plus up to 4 Companion/Summon/Familiar/Mount tokens!
+      // V20+V26+v1.0.1 Rule: Each PL may place at most 1 PC token, plus up to 4 rule-authorized Companion tokens!
       const isPlCompanion = !isDm && payload.token.kind === 'Companion';
       if (!isDm) {
         if (isPlCompanion) {
@@ -80,6 +81,27 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
           ).length;
           if (companionCount >= 4) {
             const msg = '每名玩家最多同时在地图上操控 4 枚从属/召唤棋子（魔宠/坐骑/召唤兽/灵体武器）';
+            socket.emit('error:toast', { message: msg });
+            ack?.({ ok: false, error: msg });
+            return;
+          }
+          const member = room.members[session.clientId];
+          const pcCombatant = room.combat.combatants.find(
+            (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+          );
+          const isPlDiy = Boolean(
+            room.houseRules?.allowAllPlDiy ||
+              (room.houseRules?.plDiyAllowedClientIds || []).includes(session.clientId)
+          );
+          const eligMap = evaluateCompanionEligibility5e(
+            member?.characterSheet,
+            pcCombatant,
+            isPlDiy
+          );
+          const reqKind = payload.token.companionKind || 'summon';
+          const elig = eligMap[reqKind];
+          if (elig && !elig.allowed) {
+            const msg = `🚫 无法召唤该从属棋子：${elig.reason || '未满足 5e 规则前置条件'}`;
             socket.emit('error:toast', { message: msg });
             ack?.({ ok: false, error: msg });
             return;

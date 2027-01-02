@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { BookOpen, Check, ChevronLeft, ChevronRight, Dices, Flame, Sparkles, Wand2, X } from 'lucide-react';
 import { RichTooltip } from '../common/RichTooltip';
 import {
@@ -42,17 +42,24 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onComplete: (sheet: CharacterSheet) => void;
+  defaultName?: string;
 }
 
 type GenMode = 'standard' | 'pointbuy' | 'roll4d6';
 
 const ABILITY_KEYS: AbilityKey[] = ['str', 'dex', 'con', 'int', 'wis', 'cha'];
 
-export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComplete }) => {
+export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComplete, defaultName }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Step 1: Identity, Race, Subrace, Dragonborn Ancestry, Class, Background, Alignment
-  const [name, setName] = useState('艾尔文·晨星');
+  const [name, setName] = useState(defaultName?.trim() || '艾尔文·晨星');
+
+  useEffect(() => {
+    if (open && defaultName?.trim()) {
+      setName((prev) => (prev === '艾尔文·晨星' || !prev.trim() ? defaultName.trim() : prev));
+    }
+  }, [open, defaultName]);
   const [raceId, setRaceId] = useState(SRD_RACES[0].id);
   const [subraceId, setSubraceId] = useState('human-standard');
   const [dragonAncestryId, setDragonAncestryId] = useState(DRAGONBORN_ANCESTRIES[0].id);

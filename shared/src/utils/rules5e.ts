@@ -4220,3 +4220,54 @@ export function hasMonsterSunlightPenalty5e(statBlock?: MonsterStatBlock): boole
     )
   );
 }
+
+export type CompanionKind5e = 'familiar' | 'mount' | 'summon' | 'spiritual_weapon';
+
+/**
+ * 5e Companion Token Spawning Eligibility (prevents PLs from arbitrarily spawning companions without
+ * owning the corresponding spell, class feature, mount item, or DM DIY authorization).
+ */
+export function evaluateCompanionEligibility5e(
+  character?: Pick<CharacterSheet, 'className' | 'subclass' | 'knownSpells' | 'featuresAndNotes' | 'inventory'> | null,
+  combatant?: Pick<Combatant, 'spiritualWeaponActive'> | null,
+  allowDiy = false
+): Record<CompanionKind5e, { allowed: boolean; reason?: string }> {
+  if (allowDiy) {
+    return {
+      familiar: { allowed: true },
+      mount: { allowed: true },
+      summon: { allowed: true },
+      spiritual_weapon: { allowed: true },
+    };
+  }
+  const spellsText = (character?.knownSpells || []).map((s) => `${s.id} ${s.name}`).join(' ');
+  const notesText = `${character?.className || ''} ${character?.subclass || ''} ${character?.featuresAndNotes || ''}`;
+  const invItems = (character?.inventory || []).filter((i) => i.quantity > 0);
+
+  const canFamiliar =
+    /sp-find-familiar|寻获魔宠|魔宠|find\s*familiar|锁链魔契|pact\s*of\s*the\s*chain/i.test(
+      `${spellsText} ${notesText}`
+    );
+  const canMount =
+    /sp-find-steed|寻获坐骑|find\s*steed/i.test(`${spellsText} ${notesText}`) ||
+    invItems.some((i) => /战马|骑乘马|坐骑|骡|骆驼|狮鹫|马匹|steed|horse|pony|mount/i.test(i.name));
+  const canSummon =
+    /sp-conjure-animals|召唤|conjure|summon/i.test(spellsText) ||
+    /驯兽师|beast\s*master/i.test(notesText);
+  const canSpiritualWeapon = Boolean(combatant?.spiritualWeaponActive);
+
+  return {
+    familiar: canFamiliar
+      ? { allowed: true }
+      : { allowed: false, reason: '需习得【寻获魔宠】或邪术师【锁链魔契】（或由 DM 授权）' },
+    mount: canMount
+      ? { allowed: true }
+      : { allowed: false, reason: '需拥有坐骑物品（如战马/骑乘马）或习得【寻获坐骑】' },
+    summon: canSummon
+      ? { allowed: true }
+      : { allowed: false, reason: '需习得召唤系法术（如【动物召唤术】）或游侠【驯兽师】子职' },
+    spiritual_weapon: canSpiritualWeapon
+      ? { allowed: true }
+      : { allowed: false, reason: '需先施放【灵体武器】法术并在持续回合内' },
+  };
+}

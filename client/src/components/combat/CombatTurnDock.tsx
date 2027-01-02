@@ -118,6 +118,7 @@ export const CombatTurnDock: React.FC = () => {
     nickname,
     character,
     updateCharacter,
+    characterBuilt,
     consumeInventoryItem,
     setDmOverrideTargetId,
     rollDice,
@@ -3617,6 +3618,32 @@ export const CombatTurnDock: React.FC = () => {
           castLevel: chosenLevel,
           damageExpr: meta5e.scaledDamageExpr || '1d8',
         });
+        if (
+          battleMap &&
+          !battleMap.tokens.some(
+            (t) =>
+              t.kind === 'Companion' &&
+              t.companionKind === 'spiritual_weapon' &&
+              t.ownerClientId === clientId
+          )
+        ) {
+          const myTok = findTokenForCombatant(myPcCombatant, battleMap.tokens);
+          const gs = battleMap.gridSize || 64;
+          socket.emit('token:add', {
+            token: {
+              name: `${character.name}·灵体武器`,
+              kind: 'Companion',
+              companionKind: 'spiritual_weapon',
+              ownerClientId: clientId,
+              x: myTok ? myTok.x + gs : gs * 4,
+              y: myTok ? myTok.y : gs * 4,
+              sizeInCells: 1,
+              color: '#38bdf8',
+              isHidden: false,
+              label: '⚔️',
+            },
+          });
+        }
       }
 
       // V25: Persistent Map Hazard Zone creation for Spirit Guardians, Web, Grease, Silence, Darkness, Wall of Fire, Hunger of Hadar!
@@ -4389,6 +4416,9 @@ export const CombatTurnDock: React.FC = () => {
   const handleUseClassResource = async (res: ClassResource) => {
     await triggerClassResource(res);
   };
+
+  // Hide PL combat dock until brand-new PL finishes Character Builder Wizard
+  if (role === 'PL' && !characterBuilt) return null;
 
   return (
     <div

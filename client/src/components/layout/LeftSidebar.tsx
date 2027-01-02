@@ -229,13 +229,15 @@ export const LeftSidebar: React.FC = () => {
                           <div className="relative" data-member-menu-root>
                             <button
                               type="button"
-                              onClick={(e) =>
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const anchorEl = e.currentTarget;
                                 setMemberMenuState((prev) =>
                                   prev?.clientId === m.clientId
                                     ? null
-                                    : { clientId: m.clientId, anchorEl: e.currentTarget }
-                                )
-                              }
+                                    : { clientId: m.clientId, anchorEl }
+                                );
+                              }}
                               title="更多玩家操作（锁定/Buff/升级/踢出）"
                               className={`rounded p-1 transition ${
                                 memberMenuState?.clientId === m.clientId

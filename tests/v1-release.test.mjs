@@ -220,6 +220,25 @@ try {
     });
     assert.equal(parryRes.deflected, true);
 
+    // Plain Fighter PL without spells/mount cannot arbitrarily spawn companion tokens!
+    const badComp = await emitAck(plSock, 'token:add', {
+      token: { name: '偷渡魔宠', kind: 'Companion', companionKind: 'familiar', x: 128, y: 128, sizeInCells: 1, color: '#a855f7', isHidden: false },
+    });
+    assert.equal(badComp.ok, false, 'PL without Find Familiar / Pact of the Chain cannot spawn familiar');
+    const badMount = await emitAck(plSock, 'token:add', {
+      token: { name: '白嫖战马', kind: 'Companion', companionKind: 'mount', x: 128, y: 128, sizeInCells: 2, color: '#d97706', isHidden: false },
+    });
+    assert.equal(badMount.ok, false, 'PL without mount item or Find Steed cannot spawn mount');
+
+    // Grant PL a Warhorse in inventory -> now spawning a mount succeeds!
+    hero.inventory.push({ id: 'horse-1', name: '战马（坐骑）', kind: 'gear', quantity: 1, weightLb: 0, equipped: false, summary: '' });
+    plSock.emit('character:sync-sheet', { sheet: hero });
+    await sleep(100);
+    const okMount = await emitAck(plSock, 'token:add', {
+      token: { name: '盾战英雄·战马', kind: 'Companion', companionKind: 'mount', x: 192, y: 128, sizeInCells: 2, color: '#d97706', isHidden: false },
+    });
+    assert.equal(okMount.ok, true, 'PL owning Warhorse item CAN spawn mount token');
+
     // Add persistent wall for restart recovery test
     await emitAck(dmSock, 'map:add-wall', { x1: 128, y1: 128, x2: 256, y2: 128, kind: 'door' });
     // Wait for debounced disk write (1200ms)

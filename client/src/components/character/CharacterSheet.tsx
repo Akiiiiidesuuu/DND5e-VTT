@@ -100,7 +100,10 @@ function profBadge(level: ProficiencyLevel): { text: string; cls: string } {
 
 export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const {
+    role,
+    nickname,
     character,
+    characterBuilt,
     members,
     clientId,
     houseRules,
@@ -842,6 +845,66 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       pushToast('人物卡 JSON 解析失败', 'error');
     }
   };
+
+  // Gate new PLs behind the Guided Character Builder (or JSON import) until they create their hero!
+  if (role === 'PL' && !characterBuilt) {
+    return (
+      <div className="flex h-full items-center justify-center overflow-y-auto bg-obsidian-950 p-6 text-xs">
+        <div className="fantasy-panel w-full max-w-lg rounded-2xl border border-gold-500/40 bg-obsidian-900/95 p-7 text-center shadow-2xl">
+          <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-gold-400/45 bg-gold-500/15 text-gold-300 shadow-gold">
+            <Wand2 className="h-7 w-7" />
+          </div>
+          <h2 className="font-fantasy text-xl font-bold tracking-wide text-gold-300">
+            创建你的 D&amp;D 5e 冒险者
+          </h2>
+          <p className="mt-2 leading-relaxed text-slate-300">
+            欢迎加入秘境桌台{nickname ? `，${nickname}` : ''}！请先通过
+            <strong className="text-gold-200">「引导车卡向导」</strong>
+            选择种族、职业、属性分配与初始法术装备，完成后即可解锁完整交互人物卡并同步至当前房间。
+          </p>
+          <div className="mt-6 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
+            <button
+              type="button"
+              onClick={() => setBuilderOpen(true)}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-gold-600 via-gold-500 to-gold-600 px-5 py-3 text-sm font-extrabold text-obsidian-950 shadow-gold transition hover:brightness-110"
+            >
+              <Wand2 className="h-4 w-4" />
+              启动 5e 引导车卡向导
+            </button>
+            <button
+              type="button"
+              onClick={() => importRef.current?.click()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-obsidian-700 bg-obsidian-950 px-4 py-3 text-xs font-semibold text-slate-200 transition hover:border-gold-500/50 hover:text-gold-200"
+            >
+              <Upload className="h-4 w-4" />
+              导入已有 JSON 人物卡
+            </button>
+          </div>
+          <input
+            ref={importRef}
+            type="file"
+            accept="application/json,.json"
+            onChange={handleImportSheet}
+            className="hidden"
+          />
+          <p className="mt-4 text-[11px] text-slate-500">
+            人物卡创建后会自动保存在本地浏览器，下次进房无需重复建卡。
+          </p>
+        </div>
+
+        <CharacterBuilderModal
+          open={builderOpen}
+          defaultName={nickname}
+          onClose={() => setBuilderOpen(false)}
+          onComplete={(sheet) => {
+            replaceCharacter(sheet);
+            setBuilderOpen(false);
+            pushToast(`🎉 角色【${sheet.name}】创建完成并已同步到房间！`, 'gold');
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="h-full overflow-y-auto bg-obsidian-950 p-4 text-xs">
@@ -3302,9 +3365,11 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       {/* Modals */}
       <CharacterBuilderModal
         open={builderOpen}
+        defaultName={nickname}
         onClose={() => setBuilderOpen(false)}
         onComplete={(sheet) => {
           replaceCharacter(sheet);
+          setBuilderOpen(false);
           pushToast(`角色【${sheet.name}】创建完成并已同步到房间！`, 'gold');
         }}
       />

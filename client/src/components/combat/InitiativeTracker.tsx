@@ -42,6 +42,8 @@ export const InitiativeTracker: React.FC = () => {
     role,
     clientId,
     character,
+    characterBuilt,
+    setActiveTab,
     inspectedMonsterId,
     setInspectedMonsterId,
     selectedTargetIds,
@@ -87,6 +89,11 @@ export const InitiativeTracker: React.FC = () => {
   );
 
   const handleJoinAsPc = () => {
+    if (role === 'PL' && !characterBuilt) {
+      pushToast('🧙 请先通过「引导车卡向导」创建你的人物卡后再加入战斗！', 'warn');
+      setActiveTab('character');
+      return;
+    }
     const initBonus = getCharacterInitBonus5e(character);
     socket.emit('combat:add-combatant', {
       name: character.name,
@@ -555,13 +562,15 @@ export const InitiativeTracker: React.FC = () => {
                     <div className="relative" data-init-action-menu>
                       <button
                         type="button"
-                        onClick={(e) =>
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const anchorEl = e.currentTarget;
                           setActionMenuState((prev) =>
                             prev?.combatantId === c.id
                               ? null
-                              : { combatantId: c.id, anchorEl: e.currentTarget }
-                          )
-                        }
+                              : { combatantId: c.id, anchorEl }
+                          );
+                        }}
                         title="更多 DM 场控操作（隐身/受惊/Buff/裁决/怪物卡/移除）"
                         className={`rounded p-1 transition ${
                           actionMenuState?.combatantId === c.id

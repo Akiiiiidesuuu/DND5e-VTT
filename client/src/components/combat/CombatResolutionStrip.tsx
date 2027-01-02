@@ -248,6 +248,7 @@ export const PendingActionStrip: React.FC = () => {
     setActiveStrikeQueue,
     activeCombatBuffs,
     setActiveCombatBuffs,
+    absorbElementsCharge,
     setAbsorbElementsCharge,
     setCritAttack,
     sneakAttackUsedThisTurn,
@@ -277,7 +278,6 @@ export const PendingActionStrip: React.FC = () => {
   const hasKi = Boolean(kiRes && kiRes.current > 0);
   const luckyRes = character.resources.find((r) => r.name.includes('幸运点'));
   const hasLuckyPoint = Boolean(luckyRes && luckyRes.current > 0);
-  const { absorbElementsCharge } = useVttStore();
   const hasFeature = (id: string) => (character.featureActions || []).some((f) => f.id === id);
 
   const myPcCombatant =

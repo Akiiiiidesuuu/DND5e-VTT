@@ -788,6 +788,20 @@ export const SRD_EQUIPMENT_CATALOG: Array<Omit<InventoryItem, 'id' | 'equipped' 
     },
     summary: '需同调 · 10 充能（黎明/长休回复 1d6+4）：消耗 1 充能施放【疗伤术】恢复盟友生命。',
   },
+  {
+    name: '骑乘马（坐骑）',
+    kind: 'gear',
+    quantity: 1,
+    weightLb: 0,
+    summary: '大型坐骑（速度 60 尺）：持有后可在战棋地图放置坐骑棋子并右键上马骑乘。',
+  },
+  {
+    name: '战马（坐骑）',
+    kind: 'gear',
+    quantity: 1,
+    weightLb: 0,
+    summary: '受训大型战马（速度 60 尺，冲锋践踏）：持有后可在战棋地图放置战马棋子并右键上马骑乘。',
+  },
 ];
 
 export function createStarterInventory(): InventoryItem[] {
