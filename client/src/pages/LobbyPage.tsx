@@ -1,15 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Crown, Dices, Shield, Sparkles, Swords, Users } from 'lucide-react';
+import { ChevronDown, ChevronUp, Crown, Dices, Lock, PlayCircle, Shield, Sparkles, Swords, Users } from 'lucide-react';
 import type { MemberRole } from '@dnd-vtt/shared';
 import { useVttStore } from '../stores/useVttStore';
 
 export const LobbyPage: React.FC = () => {
-  const { createRoom, joinRoom, connected, nickname: savedName, role: savedRole } = useVttStore();
+  const {
+    createRoom,
+    joinRoom,
+    startDemoSession,
+    connected,
+    nickname: savedName,
+    role: savedRole,
+  } = useVttStore();
 
   const [mode, setMode] = useState<'create' | 'join'>('create');
   const [roomCode, setRoomCode] = useState('');
   const [nickname, setNickname] = useState(savedName || '');
   const [role, setRole] = useState<MemberRole>(savedRole || 'DM');
+  const [showSecurity, setShowSecurity] = useState(false);
+  const [roomPasscode, setRoomPasscode] = useState('');
+  const [dmPasscode, setDmPasscode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -37,14 +47,34 @@ export const LobbyPage: React.FC = () => {
     }
 
     setLoading(true);
+    const opts = {
+      roomPasscode: roomPasscode.trim() || undefined,
+      dmPasscode: dmPasscode.trim() || undefined,
+    };
     const res =
       mode === 'create'
-        ? await createRoom(trimmedName, role)
-        : await joinRoom(roomCode, trimmedName, role);
+        ? await createRoom(trimmedName, role, opts)
+        : await joinRoom(roomCode, trimmedName, role, opts);
     setLoading(false);
 
     if (!res.ok) {
+      if (
+        ('needRoomPasscode' in res && res.needRoomPasscode) ||
+        ('needDmPasscode' in res && res.needDmPasscode)
+      ) {
+        setShowSecurity(true);
+      }
       setError(res.error || '连接房间失败');
+    }
+  };
+
+  const handleDemo = async () => {
+    setError('');
+    setLoading(true);
+    const res = await startDemoSession();
+    setLoading(false);
+    if (!res.ok) {
+      setError(res.error || '启动示例团失败');
     }
   };
 
@@ -58,10 +88,10 @@ export const LobbyPage: React.FC = () => {
 
       <div className="relative z-10 w-full max-w-xl">
         {/* Header */}
-        <div className="mb-8 text-center">
+        <div className="mb-7 text-center">
           <div className="mx-auto mb-3 inline-flex items-center gap-2 rounded-full border border-gold-500/30 bg-gold-500/10 px-4 py-1 text-xs font-medium tracking-widest text-gold-300">
             <Sparkles className="h-3.5 w-3.5" />
-            D&amp;D 5E · PC 端轻量级实时联机跑团桌台
+            D&amp;D 5E (SRD) · PC 端轻量级实时联机跑团桌台 v1.0
           </div>
           <h1 className="font-fantasy text-4xl font-bold tracking-wider text-gold-300 drop-shadow">
             秘境桌台 · ARCANE TABLE
@@ -74,7 +104,7 @@ export const LobbyPage: React.FC = () => {
         {/* Main Card */}
         <div className="fantasy-panel rounded-2xl p-6 shadow-2xl">
           {/* Mode Tabs */}
-          <div className="mb-6 grid grid-cols-2 gap-2 rounded-xl bg-obsidian-950/80 p-1.5 border border-obsidian-700/60">
+          <div className="mb-6 grid grid-cols-2 gap-2 rounded-xl border border-obsidian-700/60 bg-obsidian-950/80 p-1.5">
             <button
               type="button"
               onClick={() => {
@@ -84,7 +114,7 @@ export const LobbyPage: React.FC = () => {
               }}
               className={`flex items-center justify-center gap-2 rounded-lg py-2.5 text-sm font-semibold transition ${
                 mode === 'create'
-                  ? 'bg-gold-500/20 text-gold-300 border border-gold-500/40 shadow-gold'
+                  ? 'border border-gold-500/40 bg-gold-500/20 text-gold-300 shadow-gold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -100,7 +130,7 @@ export const LobbyPage: React.FC = () => {
               }}
               className={`flex items-center justify-center gap-2 rounded-lg py-2.5 text-sm font-semibold transition ${
                 mode === 'join'
-                  ? 'bg-gold-500/20 text-gold-300 border border-gold-500/40 shadow-gold'
+                  ? 'border border-gold-500/40 bg-gold-500/20 text-gold-300 shadow-gold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -109,7 +139,7 @@ export const LobbyPage: React.FC = () => {
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-5">
+          <form onSubmit={handleSubmit} className="space-y-4">
             {mode === 'join' && (
               <div>
                 <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-gold-400/90">
@@ -182,6 +212,57 @@ export const LobbyPage: React.FC = () => {
               </div>
             </div>
 
+            {/* Optional Room / Co-DM Passcode Collapsible */}
+            <div className="rounded-xl border border-obsidian-800 bg-obsidian-950/60 px-3.5 py-2">
+              <button
+                type="button"
+                onClick={() => setShowSecurity((v) => !v)}
+                className="flex w-full items-center justify-between text-xs font-medium text-slate-400 hover:text-gold-300"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 text-gold-400/80" />
+                  {mode === 'create'
+                    ? '房间密码与联席 DM 口令（可选 · 默认已锁定房主 DM 防剧透）'
+                    : '输入房间密码 / 联席 DM 口令（如房间已设密）'}
+                </span>
+                {showSecurity ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {showSecurity && (
+                <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">房间密码（可选）</label>
+                    <input
+                      type="password"
+                      value={roomPasscode}
+                      onChange={(e) => setRoomPasscode(e.target.value)}
+                      placeholder={mode === 'create' ? '留空则凭房间号加入' : '若房间有密码请填写'}
+                      maxLength={32}
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:border-gold-500 focus:outline-none"
+                    />
+                  </div>
+                  {(mode === 'create' || role === 'DM') && (
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">
+                        联席 DM 口令（可选）
+                      </label>
+                      <input
+                        type="password"
+                        value={dmPasscode}
+                        onChange={(e) => setDmPasscode(e.target.value)}
+                        placeholder={mode === 'create' ? '留空则仅房主可做 DM' : '以联席 DM 身份进入'}
+                        maxLength={32}
+                        className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:border-gold-500 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {error && (
               <div className="rounded-lg border border-crimson-500/50 bg-crimson-900/30 px-3.5 py-2.5 text-sm text-rose-300">
                 {error}
@@ -202,18 +283,30 @@ export const LobbyPage: React.FC = () => {
                     ? '生成 6 位房间号并开团'
                     : '立即加入房间'}
             </button>
+
+            {mode === 'create' && (
+              <button
+                type="button"
+                disabled={loading || !connected}
+                onClick={handleDemo}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-gold-500/40 bg-obsidian-900/90 py-2.5 text-xs font-semibold text-gold-300 transition hover:border-gold-400 hover:bg-gold-500/10 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <PlayCircle className="h-4 w-4" />
+                单人快速体验示例团（自动载入《翡翠林道伏击战》地图与示例英雄）
+              </button>
+            )}
           </form>
 
           <div className="mt-5 flex items-center justify-between border-t border-obsidian-700/60 pt-4 text-xs text-slate-500">
             <span className="flex items-center gap-1.5">
               <span
-                className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'}`}
+                className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-400' : 'animate-pulse bg-amber-400'}`}
               />
               {connected ? '实时联机服务已就绪' : '等待服务端连接'}
             </span>
             <span className="flex items-center gap-1 text-slate-400">
               <Dices className="h-3.5 w-3.5 text-gold-400" />
-              本地自动保存人物卡与模组进度
+              服务端自动落盘 · 本地备份人物卡
             </span>
           </div>
         </div>

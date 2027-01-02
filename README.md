@@ -1,12 +1,23 @@
-# 秘境桌台 · D&D 5e 轻量级联机跑团辅助 (PC Web VTT)
+# 秘境桌台 · Arcane Table (D&D 5e 轻量级联机跑团 VTT)
+
+[![CI](https://github.com/Akiiiiidesuuu/DND5e-VTT/actions/workflows/ci.yml/badge.svg)](https://github.com/Akiiiiidesuuu/DND5e-VTT/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-gold.svg)](LICENSE)
+[![SRD 5.1: CC-BY-4.0](https://img.shields.io/badge/D%26D%205e%20SRD%205.1-CC--BY--4.0-blue.svg)](SRD_LICENSE.md)
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933.svg)](https://nodejs.org/)
 
 浏览器打开即玩、无需注册登录、通过 6 位房间号实时联机的 **D&D 5e (SRD)** 轻量级桌面 VTT，专为电脑大屏三栏工作台与 **DM 智能模组一键场控** 设计。
+
+> 📄 查看版本更新记录：[CHANGELOG.md](CHANGELOG.md) ｜ 🤖 AI 解析模组指南：[docs/AI_MODULE_PROMPT.md](docs/AI_MODULE_PROMPT.md)
 
 ---
 
 ## 核心特性
 
-1. **零门槛房间联机与防剧透隔离**：创建房间自动生成 6 位房间号与一键邀请 URL（`?room=XXXXXX`），填写昵称并选择 DM / PL 即可进入，刷新自动重连。服务端对玩家视角自动脱敏怪物精确 HP、AC、完整属性卡与 DM 模组机密。
+1. **零门槛房间联机、DM 防剧透锁与自动落盘**：
+   - 创建房间自动生成 6 位房间号与一键邀请 URL（`?room=XXXXXX`），支持 **一键单人快速体验示例团**（自动载入《翡翠林道伏击战》与示例英雄）；
+   - **房主 DM 身份默认锁定防误入剧透**，支持可选的 **房间加入密码** 与 **联席 DM 口令**（DM 可在「⚙️ 房间设置」随时修改）；
+   - 服务端默认将活跃房间原子落盘至 `data/rooms/<房间号>.json`（重启自动恢复、空房按 TTL 自动回收），客户端内置 **断线自动重连同步提示条** 与 **崩溃保护边界（ErrorBoundary + 一键导出本地备份）**；
+   - 服务端对玩家视角严格脱敏怪物精确 HP、AC、完整属性卡、隐藏陷阱、暗门、房间密码与 DM 模组机密。
 2. **PC 端三栏可拖拽/折叠桌面工作台（清爽高效布局）**：
    - **左侧栏**：房间信息复制、**可折叠的在线成员栏**（DM 点击 `👁️` 打开 **【DM 角色管理与赏赐台】**，次要操作收纳于自适应悬浮菜单 `⋯`）、**⚙️ 房间设置弹窗入口**（统一收纳整房存/读档、DM 房规开关、全员升级配额发放与 PL DIY 权限名单）、**先攻与战斗追踪器**（备战态 → **「⚡ 受惊 ▾」批量突袭配置** → 一键开始战斗、自动排序、下一回合计数、状态/掩体/力竭/受惊/缓慢/放逐/被吞咽/击昏/自定义 Buff 角标、前后端双锁禁止 PL 直接在先攻栏改血、DM 隐身/显形与地图双向同步、0 HP 阵亡怪物自动跳过、全灭提示及一键「清理尸体 / 结束战斗」）。
    - **中间画布**：响应式顶栏 Tab 切换 **2D 战棋地图**（工具折叠收纳至「战术工具 ▾」「🗺️ 图层 ▾」「视图 ▾」） / **完整人物卡**（分区切换与独立浮窗抽屉） / **DM 模组控制台**（仅 DM 可见），顶栏右侧提供 **「工具箱 / 5e速查」**、**「冒险百宝箱（商店/任务/人物志/战报）」**、氛围音与本地 SFX 音效静音、以及点名检定入口；画布顶部配有**全局反应法术悬浮条（`ReactionOverlayBanner`）**，底部内置 **博德之门 3 风格战斗回合操作栏（Combat Turn Dock）**（低频标准动作折叠至「更多动作 ▾」，术士超魔法压缩为单行下拉）。
@@ -76,26 +87,44 @@
 
 ## 快速一键启动
 
-前置要求：Node.js 18+（推荐 Node 20/22/24）。
+前置要求：Node.js 18+（推荐 Node 20/22 LTS）或 Docker。
 
-### 1. 安装依赖
+### 方式 A：Windows 双击一键启动（推荐新手 DM）
+下载或克隆本项目后，直接双击根目录的 **`start-vtt.bat`**：
+- 自动检测 Node.js、首次自动安装依赖与构建生产包；
+- 自动启动 `http://localhost:3001` 并为你打开浏览器，首页点击 **「单人快速体验示例团」** 即可立刻上手。
+
+### 方式 B：命令行启动
 ```bash
 npm install
-```
 
-### 2. 开发模式一键并发启动前后端
-```bash
+# 开发模式（热更新，前端 5173 + 后端 3001）
 npm run dev
-```
-- 前端工作台地址：`http://localhost:5173`（Vite 已自动将 `/socket.io` 和 `/api` 代理至后端 3001 端口）
-- 后端实时服务端口：`http://localhost:3001`
 
-### 3. 生产单端口启动（推荐异地联机使用，最稳定）
-```bash
+# 生产单端口启动（推荐异地联机与服务器部署，单端口 3001）
 npm run build
 npm run start
+
+# 运行内置自动化测试与类型检查
+npm run typecheck
+npm test
 ```
-构建后服务端将在单端口 `http://localhost:3001` 同时托管前端静态资源与 Socket.io WebSocket 服务。
+
+### 方式 C：Docker / Docker Compose 一键部署（推荐云服务器常驻）
+```bash
+docker compose up -d --build
+```
+服务将在 `http://<服务器IP>:3001` 启动，活跃房间自动持久化挂载至宿主机 `./data/rooms`，并内置 `/api/health` 健康检查。
+
+### 可选环境变量（详见 `.env.example`）
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | `3001` | HTTP 与 Socket.io 监听端口 |
+| `CORS_ORIGIN` | `*` | 允许的跨域来源（公网部署建议设为你的域名） |
+| `VTT_PERSIST` | `1` | 设为 `1` 开启房间自动落盘，设为 `0` 仅内存运行 |
+| `VTT_DATA_DIR` | `./data/rooms` | 房间 JSON 持久化存储目录 |
+| `VTT_ROOM_TTL_HOURS` | `72` | 无人在线的空房自动过期清理时间（小时） |
+| `VTT_RATE_LIMIT_PER_SEC` | `90` | 单连接每秒最大 Socket 事件数防刷限流 |
 
 ---
 
@@ -134,4 +163,11 @@ cloudflared tunnel --url http://localhost:5173
 2. 点击左侧栏的 **「邀请链接」** 按钮复制带 `?room=XXXXXX` 的完整链接发给异地朋友。
 3. 朋友点开链接，填好昵称选择 **PL 冒险玩家** 即可实时同屏跑团！
 
-> **提示**：跑团结束关闭终端前，建议 DM 点击左侧栏 **「存房」** 导出整房 JSON 存档，玩家的人物卡会自动保存在各自浏览器 `LocalStorage` 中（亦可随时点击人物卡顶部「导出」备份）。
+> **提示**：服务端已自动落盘活跃房间（重启可恢复），跑团结束后仍建议 DM 点击「⚙️ 房间设置 → 导出整房 JSON」永久备份；玩家人物卡会自动保存在各自浏览器 `LocalStorage` 中（亦可随时点击人物卡顶部「导出」备份）。
+
+---
+
+## 开源协议与版权声明
+
+- 本项目源代码基于 **[MIT License](LICENSE)** 开源。
+- 项目内置的 D&D 5e 规则数据（职业、种族、法术、怪物与装备）源自 Wizards of the Coast LLC 发布的 **System Reference Document 5.1 ("SRD 5.1")**，遵循 **CC-BY-4.0** 协议，完整归属声明详见 **[SRD_LICENSE.md](SRD_LICENSE.md)**。

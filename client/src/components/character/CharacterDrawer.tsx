@@ -1,7 +1,10 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { UserCheck, X } from 'lucide-react';
 import { useVttStore } from '../../stores/useVttStore';
-import { CharacterSheetView } from './CharacterSheet';
+
+const CharacterSheetView = lazy(() =>
+  import('./CharacterSheet').then((m) => ({ default: m.CharacterSheetView }))
+);
 
 export const CharacterDrawer: React.FC = () => {
   const { characterDrawerOpen, setCharacterDrawerOpen, character } = useVttStore();
@@ -34,7 +37,15 @@ export const CharacterDrawer: React.FC = () => {
         </div>
 
         <div className="flex-1 min-h-0">
-          <CharacterSheetView compact />
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center text-xs text-gold-300/80">
+                正在载入人物卡...
+              </div>
+            }
+          >
+            <CharacterSheetView compact />
+          </Suspense>
         </div>
       </div>
     </div>

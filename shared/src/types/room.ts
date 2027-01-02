@@ -205,9 +205,26 @@ export interface SessionRecapStats {
   highlights: Array<{ timestamp: number; text: string }>;
 }
 
+export interface RoomSecurityView {
+  dmLocked: boolean;
+  hasRoomPasscode: boolean;
+  hasDmPasscode: boolean;
+  /** Visible to DM only; stripped from PL views */
+  roomPasscode?: string;
+  /** Visible to DM only; stripped from PL views */
+  dmPasscode?: string;
+}
+
 export interface ServerRoomState {
   roomCode: string;
   createdAt: number;
+  lastActiveAt?: number;
+  /** Primary DM creator clientId; prevents unauthorized DM spoofing */
+  dmClientId?: string;
+  /** Optional passcode required for new members to join the room */
+  roomPasscode?: string;
+  /** Optional passcode allowing a second user to join as co-DM */
+  dmPasscode?: string;
   members: Record<string, RoomMember>;
   battleMap: BattleMapState;
   combat: CombatState;
@@ -236,6 +253,7 @@ export interface ServerRoomState {
 export interface ClientRoomState {
   roomCode: string;
   createdAt: number;
+  security?: RoomSecurityView;
   members: RoomMember[];
   battleMap: BattleMapState;
   combat: CombatState;

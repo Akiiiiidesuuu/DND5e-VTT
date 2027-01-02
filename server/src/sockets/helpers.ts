@@ -86,6 +86,7 @@ export function appendLog(io: Server, room: ServerRoomState, entry: LogEntry): v
   if (room.logs.length > 300) {
     room.logs.splice(0, room.logs.length - 300);
   }
+  roomManager.markDirty(room.roomCode);
   if (entry.visibility === 'dm') {
     io.to(dmChannel(room.roomCode)).emit('log:append', { entry });
   } else {
@@ -94,6 +95,7 @@ export function appendLog(io: Server, room: ServerRoomState, entry: LogEntry): v
 }
 
 export function broadcastMap(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   io.to(dmChannel(room.roomCode)).emit('map:updated', {
     map: sanitizeMapForRole(room.battleMap, 'DM'),
   });
@@ -103,6 +105,7 @@ export function broadcastMap(io: Server, room: ServerRoomState): void {
 }
 
 export function broadcastCombat(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   io.to(dmChannel(room.roomCode)).emit('combat:updated', {
     combat: sanitizeCombatForRole(room.combat, 'DM'),
   });
@@ -112,6 +115,7 @@ export function broadcastCombat(io: Server, room: ServerRoomState): void {
 }
 
 export function broadcastMembers(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   const allMembers = Object.values(room.members);
   io.to(dmChannel(room.roomCode)).emit('room:members-updated', {
     members: sanitizeMembersForRole(allMembers, 'DM'),
@@ -122,6 +126,7 @@ export function broadcastMembers(io: Server, room: ServerRoomState): void {
 }
 
 export function broadcastFullState(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   io.to(dmChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'DM'));
   io.to(plChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'PL'));
 }

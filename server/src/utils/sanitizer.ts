@@ -123,6 +123,14 @@ export function sanitizeRoomForRole(room: ServerRoomState, role: MemberRole): Cl
   const base: ClientRoomState = {
     roomCode: room.roomCode,
     createdAt: room.createdAt,
+    security: {
+      dmLocked: Boolean(room.dmClientId),
+      hasRoomPasscode: Boolean(room.roomPasscode),
+      hasDmPasscode: Boolean(room.dmPasscode),
+      ...(role === 'DM'
+        ? { roomPasscode: room.roomPasscode, dmPasscode: room.dmPasscode }
+        : {}),
+    },
     members: sanitizeMembersForRole(Object.values(room.members), role),
     battleMap: sanitizeMapForRole(room.battleMap, role),
     combat: sanitizeCombatForRole(room.combat, role),

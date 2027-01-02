@@ -56,7 +56,13 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
   socket.on(
     'room:create',
     (
-      payload: { nickname: string; role: MemberRole; clientId: string },
+      payload: {
+        nickname: string;
+        role: MemberRole;
+        clientId: string;
+        roomPasscode?: string;
+        dmPasscode?: string;
+      },
       ack?: (res: { ok: boolean; error?: string; state?: unknown }) => void
     ) => {
       const nickname = (payload?.nickname || '').trim() || '地下城主';
@@ -64,6 +70,14 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       const clientId = (payload?.clientId || '').trim() || socket.id;
 
       const room = roomManager.createRoom();
+      if (role === 'DM') {
+        room.dmClientId = clientId;
+      }
+      const cleanRoomPass = (payload?.roomPasscode || '').trim().slice(0, 32);
+      const cleanDmPass = (payload?.dmPasscode || '').trim().slice(0, 32);
+      if (cleanRoomPass) room.roomPasscode = cleanRoomPass;
+      if (cleanDmPass) room.dmPasscode = cleanDmPass;
+
       room.members[clientId] = {
         clientId,
         socketId: socket.id,
@@ -73,6 +87,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       };
 
       joinSocketRoomChannels(socket, room.roomCode, role, clientId, nickname);
+      roomManager.markDirty(room.roomCode);
       const state = sanitizeRoomForRole(room, role);
       ack?.({ ok: true, state });
       broadcastMembers(io, room);
@@ -82,8 +97,21 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
   socket.on(
     'room:join',
     (
-      payload: { roomCode: string; nickname: string; role: MemberRole; clientId: string },
-      ack?: (res: { ok: boolean; error?: string; state?: unknown }) => void
+      payload: {
+        roomCode: string;
+        nickname: string;
+        role: MemberRole;
+        clientId: string;
+        roomPasscode?: string;
+        dmPasscode?: string;
+      },
+      ack?: (res: {
+        ok: boolean;
+        error?: string;
+        needRoomPasscode?: boolean;
+        needDmPasscode?: boolean;
+        state?: unknown;
+      }) => void
     ) => {
       const code = (payload?.roomCode || '').trim().toUpperCase();
       const nickname = (payload?.nickname || '').trim() || '冒险者';
@@ -97,16 +125,51 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
 
       const existing = room.members[clientId];
+
+      // Room passcode check for new members
+      if (room.roomPasscode && !existing) {
+        if ((payload?.roomPasscode || '').trim() !== room.roomPasscode) {
+          ack?.({
+            ok: false,
+            needRoomPasscode: true,
+            error: '该房间已设置加入密码，请输入正确的房间密码',
+          });
+          return;
+        }
+      }
+
+      // DM role lock check (prevents accidental/unauthorized DM spoiler access)
+      if (role === 'DM' && room.dmClientId && room.dmClientId !== clientId && existing?.role !== 'DM') {
+        const providedDmPass = (payload?.dmPasscode || '').trim();
+        if (!room.dmPasscode || providedDmPass !== room.dmPasscode) {
+          ack?.({
+            ok: false,
+            needDmPasscode: true,
+            error: room.dmPasscode
+              ? '该房间已锁定 DM 身份，请输入联席 DM 口令，或切换为「PL 冒险玩家」加入'
+              : '该房间已由房主锁定 DM 身份以防剧透，请选择「PL 冒险玩家」加入（房主可在房间设置中设置联席 DM 口令）',
+          });
+          return;
+        }
+      }
+
+      if (role === 'DM' && !room.dmClientId) {
+        room.dmClientId = clientId;
+      }
+
       room.members[clientId] = {
         clientId,
         socketId: socket.id,
         nickname,
         role,
         online: true,
+        levelUpQuota: existing?.levelUpQuota,
         characterSummary: existing?.characterSummary,
+        characterSheet: existing?.characterSheet,
       };
 
       joinSocketRoomChannels(socket, room.roomCode, role, clientId, nickname);
+      roomManager.markDirty(room.roomCode);
       const state = sanitizeRoomForRole(room, role);
       ack?.({ ok: true, state });
 
@@ -122,6 +185,51 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
           content: `${nickname}（${role}）加入了房间`,
         });
       }
+    }
+  );
+
+  // DM-only room security settings (toggle DM lock, set/clear room passcode & co-DM passcode)
+  socket.on(
+    'room:update-security',
+    (
+      payload: { dmLocked?: boolean; roomPasscode?: string; dmPasscode?: string },
+      ack?: (res: { ok: boolean; error?: string }) => void
+    ) => {
+      const ctx = requireDm(socket);
+      if (!ctx || !payload) {
+        ack?.({ ok: false, error: '仅 DM 可修改房间安全设置' });
+        return;
+      }
+      const { room, session } = ctx;
+      if (payload.dmLocked !== undefined) {
+        room.dmClientId = payload.dmLocked ? room.dmClientId || session.clientId : undefined;
+      }
+      if (payload.roomPasscode !== undefined) {
+        const clean = payload.roomPasscode.trim().slice(0, 32);
+        room.roomPasscode = clean || undefined;
+      }
+      if (payload.dmPasscode !== undefined) {
+        const clean = payload.dmPasscode.trim().slice(0, 32);
+        room.dmPasscode = clean || undefined;
+      }
+      roomManager.markDirty(room.roomCode);
+      io.to(dmChannel(room.roomCode)).emit('room:security-updated', {
+        security: {
+          dmLocked: Boolean(room.dmClientId),
+          hasRoomPasscode: Boolean(room.roomPasscode),
+          hasDmPasscode: Boolean(room.dmPasscode),
+          roomPasscode: room.roomPasscode,
+          dmPasscode: room.dmPasscode,
+        },
+      });
+      io.to(plChannel(room.roomCode)).emit('room:security-updated', {
+        security: {
+          dmLocked: Boolean(room.dmClientId),
+          hasRoomPasscode: Boolean(room.roomPasscode),
+          hasDmPasscode: Boolean(room.dmPasscode),
+        },
+      });
+      ack?.({ ok: true });
     }
   );
 

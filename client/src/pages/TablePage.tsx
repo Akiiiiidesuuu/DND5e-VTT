@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   BellRing,
   BookOpen,
@@ -13,6 +13,7 @@ import {
   UserCircle2,
   Volume2,
   VolumeX,
+  WifiOff,
 } from 'lucide-react';
 import { formatGameClock5e } from '@dnd-vtt/shared';
 import { useVttStore } from '../stores/useVttStore';
@@ -20,23 +21,46 @@ import { ambientAudioEngine } from '../utils/ambientAudioEngine';
 import { LeftSidebar } from '../components/layout/LeftSidebar';
 import { RightSidebar } from '../components/layout/RightSidebar';
 import { BattleMapCanvas } from '../components/map/BattleMapCanvas';
-import { CharacterSheetView } from '../components/character/CharacterSheet';
 import { CharacterDrawer } from '../components/character/CharacterDrawer';
 import { WildShapeModal } from '../components/character/WildShapeModal';
-import { DmConsole } from '../components/dm/DmConsole';
-import { BestiaryPickerModal } from '../components/dm/BestiaryPickerModal';
 import { DmBuffModal } from '../components/dm/DmBuffModal';
 import { DmOverrideModal } from '../components/dm/DmOverrideModal';
-import { DmPlayerSheetModal } from '../components/dm/DmPlayerSheetModal';
-import { DmToolboxModal } from '../components/dm/DmToolboxModal';
-import { PartyHubModal } from '../components/party/PartyHubModal';
-import { RoomSettingsModal } from '../components/dm/RoomSettingsModal';
 import { CombatTurnDock } from '../components/combat/CombatTurnDock';
 import { ReactionOverlayBanner } from '../components/combat/ReactionOverlayBanner';
 import { HandoutAndOverlays } from '../components/handout/HandoutModal';
 
+// Code-split heavy secondary views & modals to keep initial map boot snappy
+const CharacterSheetView = lazy(() =>
+  import('../components/character/CharacterSheet').then((m) => ({ default: m.CharacterSheetView }))
+);
+const DmConsole = lazy(() =>
+  import('../components/dm/DmConsole').then((m) => ({ default: m.DmConsole }))
+);
+const BestiaryPickerModal = lazy(() =>
+  import('../components/dm/BestiaryPickerModal').then((m) => ({ default: m.BestiaryPickerModal }))
+);
+const DmPlayerSheetModal = lazy(() =>
+  import('../components/dm/DmPlayerSheetModal').then((m) => ({ default: m.DmPlayerSheetModal }))
+);
+const DmToolboxModal = lazy(() =>
+  import('../components/dm/DmToolboxModal').then((m) => ({ default: m.DmToolboxModal }))
+);
+const PartyHubModal = lazy(() =>
+  import('../components/party/PartyHubModal').then((m) => ({ default: m.PartyHubModal }))
+);
+const RoomSettingsModal = lazy(() =>
+  import('../components/dm/RoomSettingsModal').then((m) => ({ default: m.RoomSettingsModal }))
+);
+
+const LazyFallback: React.FC = () => (
+  <div className="flex h-full w-full items-center justify-center bg-obsidian-950/80 text-xs text-gold-300/80">
+    正在载入模块...
+  </div>
+);
+
 export const TablePage: React.FC = () => {
   const {
+    connected,
     role,
     activeTab,
     setActiveTab,
@@ -44,6 +68,11 @@ export const TablePage: React.FC = () => {
     setRequestCheckModalOpen,
     setDmToolboxOpen,
     setPartyHubOpen,
+    bestiaryModalOpen,
+    inspectedPlayerClientId,
+    dmToolboxOpen,
+    partyHubOpen,
+    roomSettingsOpen,
     containers,
     gameClock,
     ambientAudio,
@@ -286,11 +315,27 @@ export const TablePage: React.FC = () => {
           </div>
         </header>
 
+        {/* Connection Drop Reconnect Banner */}
+        {!connected && (
+          <div className="flex shrink-0 items-center justify-center gap-2 border-b border-amber-500/40 bg-amber-950/90 px-3 py-1.5 text-xs font-bold text-amber-200">
+            <WifiOff className="h-3.5 w-3.5 animate-pulse text-amber-400" />
+            与桌台服务器连接暂时中断，正在自动重连并同步最新房间状态…
+          </div>
+        )}
+
         {/* Active Center View */}
         <div className="relative flex-1 min-h-0 overflow-hidden">
           {activeTab === 'map' && <BattleMapCanvas />}
-          {activeTab === 'character' && <CharacterSheetView />}
-          {activeTab === 'dm' && role === 'DM' && <DmConsole />}
+          {activeTab === 'character' && (
+            <Suspense fallback={<LazyFallback />}>
+              <CharacterSheetView />
+            </Suspense>
+          )}
+          {activeTab === 'dm' && role === 'DM' && (
+            <Suspense fallback={<LazyFallback />}>
+              <DmConsole />
+            </Suspense>
+          )}
         </div>
 
         {/* BG3-Style Bottom Tactical Combat Turn Dock (PL Turn & DM Monster Stat Block) */}
@@ -319,13 +364,15 @@ export const TablePage: React.FC = () => {
       <CharacterDrawer />
       <WildShapeModal />
       <HandoutAndOverlays />
-      <BestiaryPickerModal />
+      <Suspense fallback={null}>
+        {bestiaryModalOpen && <BestiaryPickerModal />}
+        {inspectedPlayerClientId && <DmPlayerSheetModal />}
+        {dmToolboxOpen && <DmToolboxModal />}
+        {partyHubOpen && <PartyHubModal />}
+        {roomSettingsOpen && <RoomSettingsModal />}
+      </Suspense>
       <DmOverrideModal />
       <DmBuffModal />
-      <DmPlayerSheetModal />
-      <DmToolboxModal />
-      <PartyHubModal />
-      <RoomSettingsModal />
     </div>
   );
 };

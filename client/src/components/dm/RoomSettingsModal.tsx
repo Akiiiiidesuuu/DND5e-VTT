@@ -1,5 +1,5 @@
-import React, { useRef } from 'react';
-import { ArrowUpCircle, Download, Lock, Settings, ShieldCheck, Unlock, Upload, Users, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowUpCircle, Download, KeyRound, Lock, Settings, ShieldCheck, Unlock, Upload, Users, X } from 'lucide-react';
 import type { RoomSnapshotExport } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
@@ -12,11 +12,20 @@ export const RoomSettingsModal: React.FC = () => {
     members,
     houseRules,
     updateHouseRules,
+    roomSecurity,
+    updateRoomSecurity,
     roomSettingsOpen,
     setRoomSettingsOpen,
     pushToast,
   } = useVttStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [roomPassInput, setRoomPassInput] = useState(roomSecurity?.roomPasscode || '');
+  const [dmPassInput, setDmPassInput] = useState(roomSecurity?.dmPasscode || '');
+
+  useEffect(() => {
+    setRoomPassInput(roomSecurity?.roomPasscode || '');
+    setDmPassInput(roomSecurity?.dmPasscode || '');
+  }, [roomSecurity?.roomPasscode, roomSecurity?.dmPasscode, roomSettingsOpen]);
 
   if (!roomSettingsOpen) return null;
 
@@ -101,6 +110,79 @@ export const RoomSettingsModal: React.FC = () => {
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+          {/* Section 0: Room Security & DM Lock */}
+          {isDm && (
+            <div className="space-y-2.5 rounded-xl border border-gold-500/35 bg-obsidian-900/70 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-bold text-gold-300">
+                  <KeyRound className="h-4 w-4" />
+                  房间安全与 DM 防剧透锁
+                </div>
+                <button
+                  type="button"
+                  onClick={() => updateRoomSecurity({ dmLocked: !roomSecurity?.dmLocked })}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                    roomSecurity?.dmLocked
+                      ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                      : 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                  }`}
+                >
+                  {roomSecurity?.dmLocked ? (
+                    <>
+                      <Lock className="h-3 w-3" /> DM 身份已锁定
+                    </>
+                  ) : (
+                    <>
+                      <Unlock className="h-3 w-3" /> DM 未锁定
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[10px] text-slate-400">
+                    房间加入密码（留空不设密）
+                  </label>
+                  <input
+                    type="text"
+                    value={roomPassInput}
+                    onChange={(e) => setRoomPassInput(e.target.value)}
+                    placeholder="新玩家加入时校验"
+                    maxLength={32}
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-gold-400 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-slate-400">
+                    联席 DM 口令（留空仅房主可做 DM）
+                  </label>
+                  <input
+                    type="text"
+                    value={dmPassInput}
+                    onChange={(e) => setDmPassInput(e.target.value)}
+                    placeholder="供协管 DM 加入"
+                    maxLength={32}
+                    className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-gold-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateRoomSecurity({
+                      roomPasscode: roomPassInput,
+                      dmPasscode: dmPassInput,
+                    })
+                  }
+                  className="rounded-lg bg-gold-500/20 px-3 py-1 text-[11px] font-bold text-gold-200 border border-gold-400/50 hover:bg-gold-500/30"
+                >
+                  保存安全口令
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Section 1: 5e House Rules */}
           <div className="space-y-2.5 rounded-xl border border-obsidian-800 bg-obsidian-900/70 p-3.5">
             <div className="flex items-center gap-1.5 font-bold text-gold-300">

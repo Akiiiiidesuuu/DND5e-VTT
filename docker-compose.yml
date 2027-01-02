@@ -1,0 +1,16 @@
+services:
+  arcane-table:
+    build: .
+    container_name: arcane-table-vtt
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3001}:3001"
+    environment:
+      - PORT=3001
+      - CORS_ORIGIN=${CORS_ORIGIN:-*}
+      - VTT_PERSIST=1
+      - VTT_DATA_DIR=/app/data/rooms
+      - VTT_ROOM_TTL_HOURS=${VTT_ROOM_TTL_HOURS:-72}
+      - VTT_RATE_LIMIT_PER_SEC=${VTT_RATE_LIMIT_PER_SEC:-90}
+    volumes:
+      - ./data/rooms:/app/data/rooms

@@ -10,6 +10,7 @@ client/dist/
 # Logs & runtime
 *.log
 npm-debug.log*
+data/
 
 # Environment & local secrets
 .env

@@ -31,6 +31,7 @@ import {
   isCombatantDead,
   isCombatantHostileToParty,
   isCombatantIncapacitated,
+  SAMPLE_GOBLIN_MODULE,
   validateAndApplyEquipHands5e,
   validateTargetDisposition5e,
   type AbilityKey,
@@ -63,6 +64,7 @@ import {
   type ParsedRange,
   type PublishedHandout,
   type QuestEntry,
+  type RoomSecurityView,
   type ReactionSpellWindow,
   type RoomContainer,
   type RoomContainerItem,
@@ -473,8 +475,21 @@ interface VttStore {
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
   dismissToast: (id: string) => void;
 
-  createRoom: (nickname: string, role: MemberRole) => Promise<{ ok: boolean; error?: string }>;
-  joinRoom: (roomCode: string, nickname: string, role: MemberRole) => Promise<{ ok: boolean; error?: string }>;
+  createRoom: (
+    nickname: string,
+    role: MemberRole,
+    opts?: { roomPasscode?: string; dmPasscode?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  joinRoom: (
+    roomCode: string,
+    nickname: string,
+    role: MemberRole,
+    opts?: { roomPasscode?: string; dmPasscode?: string }
+  ) => Promise<{ ok: boolean; error?: string; needRoomPasscode?: boolean; needDmPasscode?: boolean }>;
+  startDemoSession: () => Promise<{ ok: boolean; error?: string }>;
+  roomSecurity: RoomSecurityView | null;
+  lastPasscodes: { roomPasscode?: string; dmPasscode?: string };
+  updateRoomSecurity: (patch: { dmLocked?: boolean; roomPasscode?: string; dmPasscode?: string }) => Promise<boolean>;
   leaveRoom: () => void;
 
   updateCharacter: (updater: (prev: CharacterSheet) => CharacterSheet) => void;
@@ -500,6 +515,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
   nickname: initialProfile.nickname,
   role: initialProfile.role,
   roomCode: null,
+  roomSecurity: null,
+  lastPasscodes: {},
   members: [],
   battleMap: null,
   combat: { round: 1, activeTurnIndex: -1, combatants: [] },
@@ -586,15 +603,23 @@ export const useVttStore = create<VttStore>((set, get) => ({
     socket.on('connect', () => {
       set({ connected: true });
       // Auto-rejoin room if reconnecting after brief drop
-      const { roomCode, nickname, role, clientId } = get();
+      const { roomCode, nickname, role, clientId, lastPasscodes } = get();
       if (roomCode && nickname) {
         socket.emit(
           'room:join',
-          { roomCode, nickname, role, clientId },
+          {
+            roomCode,
+            nickname,
+            role,
+            clientId,
+            roomPasscode: lastPasscodes.roomPasscode,
+            dmPasscode: lastPasscodes.dmPasscode,
+          },
           (res: { ok: boolean; state?: ClientRoomState }) => {
             if (res?.ok && res.state) {
               applyRoomSnapshot(res.state, set);
               get().syncCharacterSummary();
+              get().pushToast('🔌 已重新连接并同步最新房间状态', 'gold');
             }
           }
         );
@@ -603,6 +628,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     socket.on('disconnect', () => {
       set({ connected: false });
+    });
+
+    socket.on('room:security-updated', ({ security }: { security: RoomSecurityView }) => {
+      set({ roomSecurity: security });
     });
 
     socket.on('room:state', (state: ClientRoomState) => {
@@ -3142,19 +3171,32 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-  createRoom: (nickname, role) => {
+  createRoom: (nickname, role, opts) => {
     return new Promise((resolve) => {
       const socket = getSocket();
       const { clientId } = get();
       localStorage.setItem(LS_PROFILE, JSON.stringify({ nickname, role }));
       socket.emit(
         'room:create',
-        { nickname, role, clientId },
+        {
+          nickname,
+          role,
+          clientId,
+          roomPasscode: opts?.roomPasscode,
+          dmPasscode: opts?.dmPasscode,
+        },
         (res: { ok: boolean; error?: string; state?: ClientRoomState }) => {
           if (res?.ok && res.state) {
-            set({ nickname, role, activeTab: 'map' });
+            set({
+              nickname,
+              role,
+              activeTab: 'map',
+              lastPasscodes: {
+                roomPasscode: opts?.roomPasscode,
+                dmPasscode: opts?.dmPasscode,
+              },
+            });
             applyRoomSnapshot(res.state, set);
-            // Update browser URL cleanly so DM can copy address directly too
             const url = new URL(window.location.href);
             url.searchParams.set('room', res.state.roomCode);
             window.history.replaceState({}, '', url.toString());
@@ -3168,7 +3210,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
     });
   },
 
-  joinRoom: (roomCode, nickname, role) => {
+  joinRoom: (roomCode, nickname, role, opts) => {
     return new Promise((resolve) => {
       const socket = getSocket();
       const { clientId } = get();
@@ -3176,10 +3218,31 @@ export const useVttStore = create<VttStore>((set, get) => ({
       localStorage.setItem(LS_PROFILE, JSON.stringify({ nickname, role }));
       socket.emit(
         'room:join',
-        { roomCode: normalizedCode, nickname, role, clientId },
-        (res: { ok: boolean; error?: string; state?: ClientRoomState }) => {
+        {
+          roomCode: normalizedCode,
+          nickname,
+          role,
+          clientId,
+          roomPasscode: opts?.roomPasscode,
+          dmPasscode: opts?.dmPasscode,
+        },
+        (res: {
+          ok: boolean;
+          error?: string;
+          needRoomPasscode?: boolean;
+          needDmPasscode?: boolean;
+          state?: ClientRoomState;
+        }) => {
           if (res?.ok && res.state) {
-            set({ nickname, role, activeTab: 'map' });
+            set({
+              nickname,
+              role,
+              activeTab: 'map',
+              lastPasscodes: {
+                roomPasscode: opts?.roomPasscode,
+                dmPasscode: opts?.dmPasscode,
+              },
+            });
             applyRoomSnapshot(res.state, set);
             const url = new URL(window.location.href);
             url.searchParams.set('room', res.state.roomCode);
@@ -3187,11 +3250,72 @@ export const useVttStore = create<VttStore>((set, get) => ({
             get().syncCharacterSummary();
             resolve({ ok: true });
           } else {
-            resolve({ ok: false, error: res?.error || '加入房间失败' });
+            resolve({
+              ok: false,
+              error: res?.error || '加入房间失败',
+              needRoomPasscode: res?.needRoomPasscode,
+              needDmPasscode: res?.needDmPasscode,
+            });
           }
         }
       );
     });
+  },
+
+  updateRoomSecurity: (patch) => {
+    return new Promise((resolve) => {
+      getSocket().emit('room:update-security', patch, (res: { ok: boolean; error?: string }) => {
+        if (res?.ok) {
+          get().pushToast('🔒 房间安全设置已更新', 'gold');
+          resolve(true);
+        } else {
+          get().pushToast(res?.error || '更新房间安全设置失败', 'error');
+          resolve(false);
+        }
+      });
+    });
+  },
+
+  startDemoSession: async () => {
+    const res = await get().createRoom('试玩地下城主', 'DM');
+    if (!res.ok) return res;
+    const socket = getSocket();
+    // Auto-load sample Goblin Ambush module, activate Scene 2 ambush map + tokens, and spawn a sample hero!
+    socket.emit('dm:module-set', {
+      module: SAMPLE_GOBLIN_MODULE,
+      activeSceneId: 'scene-2-goblin-ambush',
+    });
+    socket.emit('dm:scene-activate', {
+      sceneId: 'scene-2-goblin-ambush',
+      switchMap: true,
+      spawnPresetTokens: true,
+    });
+    socket.emit('token:add', {
+      token: {
+        name: '索林·橡木盾（示例战士）',
+        kind: 'PC',
+        faction: 'ally',
+        x: 320,
+        y: 416,
+        sizeInCells: 1,
+        color: '#38bdf8',
+        isHidden: false,
+      },
+    });
+    socket.emit('combat:add-combatant', {
+      name: '索林·橡木盾（示例战士）',
+      type: 'pc',
+      hp: 28,
+      maxHp: 28,
+      ac: 18,
+      initBonus: 2,
+      initiative: 16,
+    });
+    get().pushToast(
+      '✨ 已开启《翡翠林道伏击战》示例沙盒！可直接体验地图、掷骰、战斗栏或切到「DM 模组控制台」一键拉怪开战！',
+      'gold'
+    );
+    return { ok: true };
   },
 
   leaveRoom: () => {
@@ -3378,6 +3502,7 @@ function applyRoomSnapshot(
 ): void {
   set({
     roomCode: state.roomCode,
+    roomSecurity: state.security || null,
     members: state.members,
     battleMap: state.battleMap,
     combat: state.combat,
