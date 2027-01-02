@@ -47,7 +47,7 @@ export class ErrorBoundary extends React.Component<
       a.href = url;
       a.download = `arcane-table-backup-${Date.now()}.json`;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
       // ignore
     }

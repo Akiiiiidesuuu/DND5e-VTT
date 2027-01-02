@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   CheckCircle2,
   Crosshair,
@@ -54,7 +55,18 @@ export const TargetSelectorBar: React.FC<{
     toggleSelectedTarget,
     clearSelectedTargets,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      members: s.members,
+      combat: s.combat,
+      battleMap: s.battleMap,
+      selectedTargetIds: s.selectedTargetIds,
+      toggleSelectedTarget: s.toggleSelectedTarget,
+      clearSelectedTargets: s.clearSelectedTargets,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [smiteSlotKey, setSmiteSlotKey] = useState<string>('');
   const [nonLethalStrike, setNonLethalStrike] = useState(false);
@@ -254,7 +266,36 @@ export const PendingActionStrip: React.FC = () => {
     sneakAttackUsedThisTurn,
     setSneakAttackUsedThisTurn,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      clientId: s.clientId,
+      combat: s.combat,
+      battleMap: s.battleMap,
+      character: s.character,
+      defaultAdvantage: s.defaultAdvantage,
+      selectedTargetId: s.selectedTargetId,
+      selectedTargetIds: s.selectedTargetIds,
+      updateCharacter: s.updateCharacter,
+      rollDice: s.rollDice,
+      pendingHitAttack: s.pendingHitAttack,
+      setPendingHitAttack: s.setPendingHitAttack,
+      pendingShieldAlert: s.pendingShieldAlert,
+      setPendingShieldAlert: s.setPendingShieldAlert,
+      activeSaveBatch: s.activeSaveBatch,
+      setActiveSaveBatch: s.setActiveSaveBatch,
+      activeStrikeQueue: s.activeStrikeQueue,
+      setActiveStrikeQueue: s.setActiveStrikeQueue,
+      activeCombatBuffs: s.activeCombatBuffs,
+      setActiveCombatBuffs: s.setActiveCombatBuffs,
+      absorbElementsCharge: s.absorbElementsCharge,
+      setAbsorbElementsCharge: s.setAbsorbElementsCharge,
+      setCritAttack: s.setCritAttack,
+      sneakAttackUsedThisTurn: s.sneakAttackUsedThisTurn,
+      setSneakAttackUsedThisTurn: s.setSneakAttackUsedThisTurn,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [smiteSlotKey, setSmiteSlotKey] = useState<string>('');
   const [nonLethalStrike, setNonLethalStrike] = useState(false);
@@ -394,9 +435,14 @@ export const PendingActionStrip: React.FC = () => {
     }
 
     // Attack-roll strike (Two-Step Gated Hit -> Compare AC -> Unlock Damage!)
+    const sqBb = computeBlessBaneRollModifier5e(character.conditions);
+    const sqBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
     const extraAdv =
       (activeCombatBuffs.recklessAttackTurn && activeStrikeQueue.isMelee) ||
-      Boolean(primaryTarget && activeCombatBuffs.vowOfEnmityTargetId === primaryTarget.id);
+      Boolean(primaryTarget && activeCombatBuffs.vowOfEnmityTargetId === primaryTarget.id) ||
+      sqBuff.attackAdvantage === 'advantage';
+    const sqExhDis = (character.exhaustion || 0) >= 3;
+    const sqExtraDis = sqBuff.attackAdvantage === 'disadvantage';
     const condEval = computeAttackAdvantage5e({
       attackerConditions: character.conditions,
       targetConditions: primaryTarget?.conditions,
@@ -405,20 +451,20 @@ export const PendingActionStrip: React.FC = () => {
       isMelee: activeStrikeQueue.isMelee,
       distanceFt: rangeCheck.distanceFt,
       rangeDisadvantageReason:
-        rangeCheck.status === 'disadvantage' ? rangeCheck.reason : undefined,
+        [
+          rangeCheck.status === 'disadvantage' ? rangeCheck.reason : '',
+          sqExhDis ? '力竭 3+ 级攻击劣势' : '',
+          sqExtraDis ? '减益攻击劣势' : '',
+          defaultAdvantage === 'disadvantage' ? '手动劣势' : '',
+        ]
+          .filter(Boolean)
+          .join('；') || undefined,
       userOverride:
-        defaultAdvantage !== 'normal'
-          ? defaultAdvantage
-          : extraAdv
-            ? 'advantage'
-            : undefined,
+        defaultAdvantage === 'advantage' || extraAdv ? 'advantage' : undefined,
     });
 
-    const sqBb = computeBlessBaneRollModifier5e(character.conditions);
-    const sqBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
     const sqLabels = [sqBb.label || '', ...sqBuff.attackLabels].filter(Boolean);
-    const sqAdvMode =
-      condEval.mode !== 'normal' ? condEval.mode : sqBuff.attackAdvantage || 'normal';
+    const sqAdvMode = condEval.mode;
     const sqFeats = getCharacterFeatsAndInvocations5e(character);
     const entry = await rollDice({
       expression: `1d20${formatSigned(activeStrikeQueue.attackBonus)}${sqBb.exprSuffix}${sqBuff.attackExprSuffix}`,
@@ -469,13 +515,22 @@ export const PendingActionStrip: React.FC = () => {
       const baseRider = outcome !== 'miss' ? activeStrikeQueue.autoAttachRider : undefined;
       const riderLabels: string[] = [];
       const riderDiceList: string[] = [];
+      const typedRiders: Array<{ label: string; diceExpr: string; damageType: string }> = [];
       if (baseRider) {
         riderLabels.push(baseRider.label);
         riderDiceList.push(baseRider.extraDice);
       }
       if (markApplies && mark) {
-        riderLabels.push(mark.kind === 'hex' ? '脆弱诅咒' : '猎人印记');
-        riderDiceList.push(mark.extraDice);
+        if (mark.kind === 'hex') {
+          typedRiders.push({
+            label: '脆弱诅咒',
+            diceExpr: mark.extraDice,
+            damageType: mark.damageType || '暗蚀',
+          });
+        } else {
+          riderLabels.push('猎人印记');
+          riderDiceList.push(mark.extraDice);
+        }
       }
 
       setPendingHitAttack({
@@ -489,6 +544,7 @@ export const PendingActionStrip: React.FC = () => {
         targetName: primaryTarget?.name,
         outcome,
         rollTotal: entry.roll.total,
+        attackBonus: activeStrikeQueue.attackBonus,
         isCrit,
         isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
         damageExpr: activeStrikeQueue.damageExpr,
@@ -497,6 +553,7 @@ export const PendingActionStrip: React.FC = () => {
         isMelee: activeStrikeQueue.isMelee,
         riderLabel: riderLabels.length > 0 ? riderLabels.join('+') : undefined,
         riderExtraDice: riderDiceList.length > 0 ? riderDiceList.join('+') : undefined,
+        typedRiders: typedRiders.length > 0 ? typedRiders : undefined,
       });
 
       if (outcome === 'miss') {
@@ -607,6 +664,31 @@ export const PendingActionStrip: React.FC = () => {
         applyConditionOnFail: hasBatchFollowupSave ? undefined : failCond,
       },
     });
+
+    // Independent Typed Riders (e.g. Paladin Divine Smite Radiant, Warlock Hex Necrotic) — settle each with its OWN damageType!
+    if (pendingHitAttack.typedRiders && pendingHitAttack.typedRiders.length > 0) {
+      for (const tr of pendingHitAttack.typedRiders) {
+        const trExpr = effectiveCrit
+          ? doubleDamageDiceExpression(tr.diceExpr)
+          : tr.diceExpr;
+        await rollDice({
+          expression: trExpr,
+          label: `${pendingHitAttack.attackName} · ${tr.label} · ${effectiveCrit ? '重击' : ''}${tr.damageType}伤害`,
+          advantage: 'normal',
+          senderOverride: pendingHitAttack.actorName,
+          consumeInspiration: false,
+          meta: {
+            isCritDamage: effectiveCrit,
+            attackerCombatantId: pendingHitAttack.actorId,
+            targetCombatantId: pendingHitAttack.targetId,
+            applyEffect: pendingHitAttack.targetId ? 'damage' : undefined,
+            damageType: tr.damageType,
+            isMagicalOrSilvered: true,
+            nonLethal: Boolean(pendingHitAttack.isMelee && nonLethalStrike),
+          },
+        });
+      }
+    }
 
     // Dual-Type Compound Damage (e.g. Dragon Bite +1d6 Fire, Mimic +1d8 Acid, Balor +3d8 Lightning, Vampire +2d6 Necrotic Lifesteal!)
     if (pendingHitAttack.bonusDamageExpr && pendingHitAttack.bonusDamageType) {
@@ -828,6 +910,7 @@ export const PendingActionStrip: React.FC = () => {
   const attachHitRider = (opts: {
     label: string;
     extraDice?: string;
+    damageType?: string;
     spendSlot?: { kind: 'regular' | 'pact'; level: SpellLevel };
     spendSupDie?: boolean;
     isManeuver?: boolean;
@@ -895,25 +978,42 @@ export const PendingActionStrip: React.FC = () => {
         ),
       }));
     }
-    const prevDice = pendingHitAttack.riderExtraDice;
-    const prevLbl = pendingHitAttack.riderLabel;
-    setPendingHitAttack({
-      ...pendingHitAttack,
-      riderLabel: prevLbl ? `${prevLbl}+${opts.label}` : opts.label,
-      riderExtraDice: opts.extraDice
-        ? prevDice
-          ? `${prevDice}+${opts.extraDice}`
-          : opts.extraDice
-        : prevDice,
-      riderSaveAbility: opts.saveAbility || pendingHitAttack.riderSaveAbility,
-      riderSaveDc: opts.saveDc || pendingHitAttack.riderSaveDc,
-      riderFailCondition: opts.failCondition || pendingHitAttack.riderFailCondition,
-      forcedMoveFt: opts.forcedMoveFt ?? pendingHitAttack.forcedMoveFt,
-      maneuverUsed: opts.isManeuver ? true : pendingHitAttack.maneuverUsed,
-      maneuverName: opts.isManeuver ? opts.label : pendingHitAttack.maneuverName,
-    });
+    if (opts.damageType && opts.extraDice) {
+      const nextTyped = [
+        ...(pendingHitAttack.typedRiders || []),
+        { label: opts.label, diceExpr: opts.extraDice, damageType: opts.damageType },
+      ];
+      setPendingHitAttack({
+        ...pendingHitAttack,
+        typedRiders: nextTyped,
+        riderSaveAbility: opts.saveAbility || pendingHitAttack.riderSaveAbility,
+        riderSaveDc: opts.saveDc || pendingHitAttack.riderSaveDc,
+        riderFailCondition: opts.failCondition || pendingHitAttack.riderFailCondition,
+        forcedMoveFt: opts.forcedMoveFt ?? pendingHitAttack.forcedMoveFt,
+        maneuverUsed: opts.isManeuver ? true : pendingHitAttack.maneuverUsed,
+        maneuverName: opts.isManeuver ? opts.label : pendingHitAttack.maneuverName,
+      });
+    } else {
+      const prevDice = pendingHitAttack.riderExtraDice;
+      const prevLbl = pendingHitAttack.riderLabel;
+      setPendingHitAttack({
+        ...pendingHitAttack,
+        riderLabel: prevLbl ? `${prevLbl}+${opts.label}` : opts.label,
+        riderExtraDice: opts.extraDice
+          ? prevDice
+            ? `${prevDice}+${opts.extraDice}`
+            : opts.extraDice
+          : prevDice,
+        riderSaveAbility: opts.saveAbility || pendingHitAttack.riderSaveAbility,
+        riderSaveDc: opts.saveDc || pendingHitAttack.riderSaveDc,
+        riderFailCondition: opts.failCondition || pendingHitAttack.riderFailCondition,
+        forcedMoveFt: opts.forcedMoveFt ?? pendingHitAttack.forcedMoveFt,
+        maneuverUsed: opts.isManeuver ? true : pendingHitAttack.maneuverUsed,
+        maneuverName: opts.isManeuver ? opts.label : pendingHitAttack.maneuverName,
+      });
+    }
     pushToast(
-      `✨ 已挂载【${opts.label}】${opts.extraDice ? `(${opts.extraDice})` : ''}，点击「掷伤害」一并结算！`,
+      `✨ 已挂载【${opts.label}】${opts.extraDice ? `(${opts.extraDice}${opts.damageType ? ` ${opts.damageType}` : ''})` : ''}，点击「掷伤害」一并结算！`,
       'gold'
     );
   };
@@ -1076,9 +1176,18 @@ export const PendingActionStrip: React.FC = () => {
                 )}
                 {pendingHitAttack.riderLabel && (
                   <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
-                    已附加：{pendingHitAttack.riderLabel} (+{pendingHitAttack.riderExtraDice})
+                    已附加：{pendingHitAttack.riderLabel}
+                    {pendingHitAttack.riderExtraDice ? ` (+${pendingHitAttack.riderExtraDice})` : ''}
                   </span>
                 )}
+                {pendingHitAttack.typedRiders?.map((tr, i) => (
+                  <span
+                    key={`${tr.label}-${i}`}
+                    className="rounded bg-purple-500/25 px-1.5 py-0.5 text-[10px] font-bold text-purple-200"
+                  >
+                    已附加：{tr.label} (+{tr.diceExpr} {tr.damageType})
+                  </span>
+                ))}
                 {role === 'DM' &&
                   pendingShieldAlert &&
                   pendingShieldAlert.targetCombatantId === pendingHitAttack.targetId && (
@@ -1132,9 +1241,12 @@ export const PendingActionStrip: React.FC = () => {
                       consumeInspiration: false,
                     });
                     const d20Val = rerollEntry?.roll?.total || 1;
-                    // Estimate attack bonus delta or use new roll directly against target AC
-                    const bonusEst = Math.max(0, pendingHitAttack.rollTotal - 5);
-                    const newTotal = d20Val + bonusEst;
+                    // Use exact stored attackBonus (never guess with rollTotal - 5!)
+                    const exactBonus =
+                      typeof pendingHitAttack.attackBonus === 'number'
+                        ? pendingHitAttack.attackBonus
+                        : 0;
+                    const newTotal = d20Val + exactBonus;
                     if (pendingHitAttack.targetId) {
                       socket.emit(
                         'combat:recheck-attack-hit',
@@ -1183,7 +1295,10 @@ export const PendingActionStrip: React.FC = () => {
               pendingHitAttack.actorKind === 'pc' &&
               pendingHitAttack.isWeaponAttack && (
                 <>
-                  {smiteSlot && pendingHitAttack.isMelee && !pendingHitAttack.riderLabel?.includes('至圣斩') && (() => {
+                  {smiteSlot &&
+                    pendingHitAttack.isMelee &&
+                    !pendingHitAttack.riderLabel?.includes('至圣斩') &&
+                    !pendingHitAttack.typedRiders?.some((tr) => tr.label.includes('至圣斩')) && (() => {
                     const smiteTarget = pendingHitAttack.targetId
                       ? combat.combatants.find((c) => c.id === pendingHitAttack.targetId)
                       : undefined;
@@ -1212,12 +1327,13 @@ export const PendingActionStrip: React.FC = () => {
                             attachHitRider({
                               label: `至圣斩(${smiteSlot.level}环${vsUndeadFiend ? '·克制不死/邪魔' : ''})`,
                               extraDice: `${smiteDice}d8`,
+                              damageType: '光耀',
                               spendSlot: { kind: smiteSlot.kind, level: smiteSlot.level },
                             })
                           }
                           className="rounded-lg border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
                         >
-                          ✨ +至圣斩 ({smiteDice}d8{vsUndeadFiend ? ' ☀' : ''})
+                          ✨ +至圣斩 ({smiteDice}d8 光耀{vsUndeadFiend ? ' ☀' : ''})
                         </button>
                       </div>
                     );
@@ -1372,20 +1488,35 @@ export const PendingActionStrip: React.FC = () => {
                       </button>
                     )}
                   {hasFeature('rng-colossus-slayer') &&
-                    !pendingHitAttack.riderLabel?.includes('巨像杀手') && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          attachHitRider({
-                            label: '巨像杀手',
-                            extraDice: '1d8',
-                          })
-                        }
-                        className="rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/30"
-                      >
-                        🏹 +巨像杀手 (+1d8)
-                      </button>
-                    )}
+                    !useVttStore.getState().colossusSlayerUsedThisTurn &&
+                    !pendingHitAttack.riderLabel?.includes('巨像杀手') &&
+                    (() => {
+                      const tCmb = pendingHitAttack.targetId
+                        ? combat.combatants.find((c) => c.id === pendingHitAttack.targetId)
+                        : undefined;
+                      // PHB p.93 Colossus Slayer: target must be below its HP max (or injured/bloodied/critical if PL cannot see exact HP)
+                      const targetInjured = !tCmb
+                        ? true
+                        : tCmb.hp !== undefined && tCmb.maxHp !== undefined
+                          ? tCmb.hp < tCmb.maxHp
+                          : tCmb.healthTier !== 'healthy';
+                      if (!targetInjured) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            useVttStore.getState().setColossusSlayerUsedThisTurn(true);
+                            attachHitRider({
+                              label: '巨像杀手',
+                              extraDice: '1d8',
+                            });
+                          }}
+                          className="rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/30"
+                        >
+                          🏹 +巨像杀手 (+1d8·1/回合)
+                        </button>
+                      );
+                    })()}
                 </>
               )}
 
@@ -1402,7 +1533,25 @@ export const PendingActionStrip: React.FC = () => {
                 {pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
                   ? doubleDamageDiceExpression(pendingHitAttack.damageExpr)
                   : pendingHitAttack.damageExpr}
-                {pendingHitAttack.riderExtraDice ? `+${pendingHitAttack.riderExtraDice}` : ''}
+                {pendingHitAttack.riderExtraDice
+                  ? `+${
+                      pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
+                        ? doubleDamageDiceExpression(pendingHitAttack.riderExtraDice)
+                        : pendingHitAttack.riderExtraDice
+                    }`
+                  : ''}
+                {pendingHitAttack.typedRiders?.length
+                  ? pendingHitAttack.typedRiders
+                      .map(
+                        (tr) =>
+                          ` + ${
+                            pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit
+                              ? doubleDamageDiceExpression(tr.diceExpr)
+                              : tr.diceExpr
+                          }${tr.damageType}`
+                      )
+                      .join('')
+                  : ''}
                 {pendingHitAttack.bonusDamageExpr
                   ? ` + ${
                       pendingHitAttack.isCrit || pendingHitAttack.isAutoCrit

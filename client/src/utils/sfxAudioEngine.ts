@@ -16,6 +16,19 @@ export type SfxKind =
 class SfxAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private unlockBound = false;
+
+  private bindUnlock(): void {
+    if (this.unlockBound || typeof window === 'undefined') return;
+    this.unlockBound = true;
+    const unlock = () => {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+  }
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
@@ -23,6 +36,7 @@ class SfxAudioEngine {
 
   private ensureContext(): AudioContext | null {
     if (this.muted || typeof window === 'undefined') return null;
+    this.bindUnlock();
     try {
       const AudioCtx =
         window.AudioContext ||
@@ -31,8 +45,10 @@ class SfxAudioEngine {
       if (!this.ctx) {
         this.ctx = new AudioCtx();
       }
-      if (this.ctx.state === 'suspended') {
+      // Never schedule oscillators on a suspended AudioContext (prevents queued audio blast on first user click!)
+      if (this.ctx.state !== 'running') {
         void this.ctx.resume().catch(() => {});
+        return null;
       }
       return this.ctx;
     } catch {

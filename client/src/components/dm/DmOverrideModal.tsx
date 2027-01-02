@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Gift, Plus, Sliders, Sparkles, Trash2, X } from 'lucide-react';
 import {
   CONDITION_TAGS,
@@ -16,7 +17,16 @@ import { useVttStore } from '../../stores/useVttStore';
 
 export const DmOverrideModal: React.FC = () => {
   const { role, combat, dmOverrideTargetId, setDmOverrideTargetId, setDmBuffTarget, pushToast } =
-    useVttStore();
+    useVttStore(
+      useShallow((s) => ({
+        role: s.role,
+        combat: s.combat,
+        dmOverrideTargetId: s.dmOverrideTargetId,
+        setDmOverrideTargetId: s.setDmOverrideTargetId,
+        setDmBuffTarget: s.setDmBuffTarget,
+        pushToast: s.pushToast,
+      }))
+    );
   const target =
     role === 'DM' && dmOverrideTargetId
       ? combat.combatants.find((c) => c.id === dmOverrideTargetId)
@@ -49,41 +59,111 @@ export const DmOverrideModal: React.FC = () => {
   const [giftQty, setGiftQty] = useState(1);
   const [note, setNote] = useState('');
   const [customActions, setCustomActions] = useState<MonsterAction[]>([]);
+  const initialSnapRef = useRef<{
+    hp: number;
+    maxHp: number;
+    tempHp: number;
+    ac: number;
+    tempAcBonus: number;
+    initiative: number;
+    speed: number;
+    cover: CoverLevel;
+    exhaustion: number;
+    resistText: string;
+    immuneText: string;
+    vulnText: string;
+    conditionsKey: string;
+    actionsLeft: number;
+    bonusLeft: number;
+    reactLeft: number;
+    moveLeft: number;
+    legResCur: number;
+    legResMax: number;
+    legActCur: number;
+    legActMax: number;
+    customActionsJson: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!target) return;
-    setHp(target.hp ?? 10);
-    setMaxHp(target.maxHp ?? target.hp ?? 10);
-    setTempHp(target.tempHp ?? 0);
-    setAc(target.ac ?? target.statBlock?.ac ?? 12);
-    setTempAcBonus(target.tempAcBonus ?? 0);
-    setInitiative(target.initiative ?? 10);
-    setSpeed(target.turnEconomy?.maxMovement ?? target.statBlock?.speed ?? 30);
-    setCover(target.cover ?? 'none');
-    setExhaustion(target.exhaustion ?? 0);
-    setResistText((target.resistances || target.statBlock?.resistances || []).join('、'));
-    setImmuneText((target.immunities || target.statBlock?.immunities || []).join('、'));
-    setVulnText((target.vulnerabilities || target.statBlock?.vulnerabilities || []).join('、'));
-    setConditions([...target.conditions]);
-    setActionsLeft(target.turnEconomy?.actions ?? 1);
-    setBonusLeft(target.turnEconomy?.bonusActions ?? 1);
-    setReactLeft(target.turnEconomy?.reactions ?? 1);
-    setMoveLeft(target.turnEconomy?.movementRemaining ?? target.statBlock?.speed ?? 30);
-    setLegResCur(target.legendaryResistances?.current ?? 0);
-    setLegResMax(target.legendaryResistances?.max ?? 0);
-    setLegActCur(target.legendaryActions?.current ?? 0);
-    setLegActMax(target.legendaryActions?.max ?? 0);
+    const initHp = target.hp ?? 10;
+    const initMaxHp = target.maxHp ?? target.hp ?? 10;
+    const initTempHp = target.tempHp ?? 0;
+    const initAc = target.ac ?? target.statBlock?.ac ?? 12;
+    const initTempAcBonus = target.tempAcBonus ?? 0;
+    const initInitiative = target.initiative ?? 10;
+    const initSpeed = target.turnEconomy?.maxMovement ?? target.statBlock?.speed ?? 30;
+    const initCover = target.cover ?? 'none';
+    const initExhaustion = target.exhaustion ?? 0;
+    const initResistText = (target.resistances || target.statBlock?.resistances || []).join('、');
+    const initImmuneText = (target.immunities || target.statBlock?.immunities || []).join('、');
+    const initVulnText = (target.vulnerabilities || target.statBlock?.vulnerabilities || []).join('、');
+    const initConds = [...target.conditions];
+    const initActionsLeft = target.turnEconomy?.actions ?? 1;
+    const initBonusLeft = target.turnEconomy?.bonusActions ?? 1;
+    const initReactLeft = target.turnEconomy?.reactions ?? 1;
+    const initMoveLeft = target.turnEconomy?.movementRemaining ?? target.statBlock?.speed ?? 30;
+    const initLegResCur = target.legendaryResistances?.current ?? 0;
+    const initLegResMax = target.legendaryResistances?.max ?? 0;
+    const initLegActCur = target.legendaryActions?.current ?? 0;
+    const initLegActMax = target.legendaryActions?.max ?? 0;
+    const initCustomActions =
+      target.type === 'monster' || target.type === 'npc'
+        ? resolveMonsterStatBlock(target).actions.map((a) => ({ ...a }))
+        : [];
+
+    setHp(initHp);
+    setMaxHp(initMaxHp);
+    setTempHp(initTempHp);
+    setAc(initAc);
+    setTempAcBonus(initTempAcBonus);
+    setInitiative(initInitiative);
+    setSpeed(initSpeed);
+    setCover(initCover);
+    setExhaustion(initExhaustion);
+    setResistText(initResistText);
+    setImmuneText(initImmuneText);
+    setVulnText(initVulnText);
+    setConditions(initConds);
+    setActionsLeft(initActionsLeft);
+    setBonusLeft(initBonusLeft);
+    setReactLeft(initReactLeft);
+    setMoveLeft(initMoveLeft);
+    setLegResCur(initLegResCur);
+    setLegResMax(initLegResMax);
+    setLegActCur(initLegActCur);
+    setLegActMax(initLegActMax);
     setGrantInspiration(false);
     setGiftItemName('');
     setGiftScrollSpellId('');
     setGiftQty(1);
     setNote('');
-    if (target.type === 'monster' || target.type === 'npc') {
-      const sb = resolveMonsterStatBlock(target);
-      setCustomActions(sb.actions.map((a) => ({ ...a })));
-    } else {
-      setCustomActions([]);
-    }
+    setCustomActions(initCustomActions);
+
+    initialSnapRef.current = {
+      hp: initHp,
+      maxHp: initMaxHp,
+      tempHp: initTempHp,
+      ac: initAc,
+      tempAcBonus: initTempAcBonus,
+      initiative: initInitiative,
+      speed: initSpeed,
+      cover: initCover,
+      exhaustion: initExhaustion,
+      resistText: initResistText,
+      immuneText: initImmuneText,
+      vulnText: initVulnText,
+      conditionsKey: initConds.join('|'),
+      actionsLeft: initActionsLeft,
+      bonusLeft: initBonusLeft,
+      reactLeft: initReactLeft,
+      moveLeft: initMoveLeft,
+      legResCur: initLegResCur,
+      legResMax: initLegResMax,
+      legActCur: initLegActCur,
+      legActMax: initLegActMax,
+      customActionsJson: JSON.stringify(initCustomActions),
+    };
   }, [target?.id]);
 
   if (!target) return null;
@@ -104,36 +184,45 @@ export const DmOverrideModal: React.FC = () => {
         ? SRD_EQUIPMENT_CATALOG.find((x) => x.name === giftItemName)
         : undefined;
 
+    // Only include fields actually modified since modal opened so concurrent combat updates are preserved!
+    const init = initialSnapRef.current;
+    const patch: Record<string, unknown> = {};
+    if (!init || hp !== init.hp) patch.hp = hp;
+    if (!init || maxHp !== init.maxHp) patch.maxHp = maxHp;
+    if (!init || tempHp !== init.tempHp) patch.tempHp = tempHp;
+    if (!init || ac !== init.ac) patch.ac = ac;
+    if (!init || tempAcBonus !== init.tempAcBonus) patch.tempAcBonus = tempAcBonus;
+    if (!init || initiative !== init.initiative) patch.initiative = initiative;
+    if (!init || speed !== init.speed) patch.speed = speed;
+    if (!init || cover !== init.cover) patch.cover = cover;
+    if (!init || exhaustion !== init.exhaustion) patch.exhaustion = exhaustion;
+    if (!init || resistText !== init.resistText) patch.resistances = parseList(resistText);
+    if (!init || immuneText !== init.immuneText) patch.immunities = parseList(immuneText);
+    if (!init || vulnText !== init.vulnText) patch.vulnerabilities = parseList(vulnText);
+    if (!init || conditions.join('|') !== init.conditionsKey) patch.conditions = conditions;
+    if (!init || legResCur !== init.legResCur || legResMax !== init.legResMax) {
+      patch.legendaryResistances =
+        legResMax > 0 ? { current: Math.min(legResCur, legResMax), max: legResMax } : undefined;
+    }
+    if (!init || legActCur !== init.legActCur || legActMax !== init.legActMax) {
+      patch.legendaryActions =
+        legActMax > 0 ? { current: Math.min(legActCur, legActMax), max: legActMax } : undefined;
+    }
+    const turnPatch: Record<string, number> = {};
+    if (!init || actionsLeft !== init.actionsLeft) turnPatch.actions = actionsLeft;
+    if (!init || bonusLeft !== init.bonusLeft) turnPatch.bonusActions = bonusLeft;
+    if (!init || reactLeft !== init.reactLeft) turnPatch.reactions = reactLeft;
+    if (!init || moveLeft !== init.moveLeft) turnPatch.movementRemaining = moveLeft;
+    if (Object.keys(turnPatch).length > 0) patch.turnEconomy = turnPatch;
+    if (target.type !== 'pc' && (!init || JSON.stringify(customActions) !== init.customActionsJson)) {
+      patch.customActions = customActions;
+    }
+
     getSocket().emit(
       'combat:dm-override',
       {
         combatantId: target.id,
-        patch: {
-          hp,
-          maxHp,
-          tempHp,
-          ac,
-          tempAcBonus,
-          initiative,
-          speed,
-          cover,
-          exhaustion,
-          resistances: parseList(resistText),
-          immunities: parseList(immuneText),
-          vulnerabilities: parseList(vulnText),
-          conditions,
-          legendaryResistances:
-            legResMax > 0 ? { current: Math.min(legResCur, legResMax), max: legResMax } : undefined,
-          legendaryActions:
-            legActMax > 0 ? { current: Math.min(legActCur, legActMax), max: legActMax } : undefined,
-          turnEconomy: {
-            actions: actionsLeft,
-            bonusActions: bonusLeft,
-            reactions: reactLeft,
-            movementRemaining: moveLeft,
-          },
-          ...(target.type !== 'pc' ? { customActions } : {}),
-        },
+        patch,
         grantInspiration: target.type === 'pc' && grantInspiration ? true : undefined,
         giveItem:
           target.type === 'pc' && giftPreset
@@ -160,7 +249,7 @@ export const DmOverrideModal: React.FC = () => {
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => setDmOverrideTargetId(null)}
     >
       <div

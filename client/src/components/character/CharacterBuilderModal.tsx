@@ -8,6 +8,7 @@ import {
   buildSpellSlotsForClassLevel,
   buildStarterInventoryForClass,
   calcAbilityMod,
+  calcLevel1MaxHp5e,
   calcPointBuySpent,
   CLASS_SKILL_RULES,
   CLASS_SUBCLASSES,
@@ -66,6 +67,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
   const [freeAbilityPick1, setFreeAbilityPick1] = useState<AbilityKey>('str');
   const [freeAbilityPick2, setFreeAbilityPick2] = useState<AbilityKey>('con');
   const [variantHumanFeatId, setVariantHumanFeatId] = useState(SRD_FEATS[0].id);
+  const [variantHumanResilientAbility, setVariantHumanResilientAbility] = useState<AbilityKey>('con');
   const [variantHumanSkill, setVariantHumanSkill] = useState<SkillKey>('perception');
   const [highElfCantripId, setHighElfCantripId] = useState('sp-fire-bolt');
   const [classId, setClassId] = useState(SRD_CLASSES[4].id); // Fighter default
@@ -224,7 +226,11 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
     ? SRD_FEATS.find((f) => f.id === variantHumanFeatId)
     : undefined;
   const vHumanToughHp = vHumanFeat?.hpPerLevelAdd || 0;
-  const level1Hp = Math.max(1, selectedClass.hitDie + conMod + draconicLv1Hp + subraceLv1Hp + vHumanToughHp);
+  const level1Hp = calcLevel1MaxHp5e(
+    selectedClass.hitDie,
+    finalAbilities.con,
+    draconicLv1Hp + subraceLv1Hp + vHumanToughHp
+  );
   const effectiveRaceSpeed =
     (selectedSubrace?.speedOverride ?? selectedRace.speed) + (vHumanFeat?.speedBonusAdd || 0);
   const computedStartingAc =
@@ -363,14 +369,33 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       subclassName || undefined,
       finalAbilities
     );
-    const racialKit = buildRacialFeatureKit(selectedRace.name, 1);
+    const racialKit = buildRacialFeatureKit(
+      selectedRace.name,
+      1,
+      selectedRace.id === 'dragonborn' ? selectedDragonAncestry.damageType : undefined
+    );
+
+    // Apply Variant Human Lv.1 half-feat bonuses (Heavy Armor Master +1 STR, Resilient chosen ability +1 + save prof)
+    const effectiveFinalAbilities = { ...finalAbilities };
+    if (vHumanFeat?.id === 'heavy-armor-master') {
+      effectiveFinalAbilities.str = Math.min(20, effectiveFinalAbilities.str + 1);
+    } else if (vHumanFeat?.chooseSaveAbility) {
+      const resAb = variantHumanResilientAbility;
+      effectiveFinalAbilities[resAb] = Math.min(20, effectiveFinalAbilities[resAb] + 1);
+      savingThrows[resAb] = Math.max(1, savingThrows[resAb]) as 0 | 1 | 2;
+    }
 
     // Auto-populate and pre-equip authentic 5e PHB starting Armor, Shield, Weapons + Backpack supplies!
     const starterInventory = buildStarterInventoryForClass(selectedClass.name);
     const profText = `护甲与武器：${selectedClass.armorAndWeaponProficiencies}${
       selectedSubrace?.armorProficiencies ? `、${selectedSubrace.armorProficiencies}` : ''
     }\n语言：${selectedRace.languages}`;
-    const featNoteLine = vHumanFeat ? `\n• 专长：${vHumanFeat.name} — ${vHumanFeat.summary}` : '';
+    const resilientLabel = vHumanFeat?.chooseSaveAbility
+      ? `（${ABILITY_LIST.find((a) => a.key === variantHumanResilientAbility)?.label} +1 与豁免熟练）`
+      : '';
+    const featNoteLine = vHumanFeat
+      ? `\n• 专长：${vHumanFeat.name}${resilientLabel} — ${vHumanFeat.summary}`
+      : '';
     const dragonNoteLine =
       selectedRace.id === 'dragonborn'
         ? `\n龙族血统：${selectedDragonAncestry.label}`
@@ -380,7 +405,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       subclass: subclassName || undefined,
       race: selectedRace.name,
       subrace: selectedSubrace?.name,
-      abilities: finalAbilities,
+      abilities: effectiveFinalAbilities,
       featuresAndNotes: `${stylePreset ? `战斗风格：${stylePreset.name}（${stylePreset.summary}）` : ''}${featNoteLine}${dragonNoteLine}`,
       proficienciesText: profText,
       inventory: starterInventory,
@@ -421,7 +446,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
       initBonusOverride: null,
       proficiencyBonusOverride: null,
       spellcastingAbility: selectedClass.spellcastingAbility,
-      abilities: finalAbilities,
+      abilities: effectiveFinalAbilities,
       savingThrows,
       skills,
       spellSlots,
@@ -621,6 +646,19 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                           <option key={f.id} value={f.id}>{f.name}</option>
                         ))}
                       </select>
+                      {SRD_FEATS.find((f) => f.id === variantHumanFeatId)?.chooseSaveAbility && (
+                        <select
+                          value={variantHumanResilientAbility}
+                          onChange={(e) => setVariantHumanResilientAbility(e.target.value as AbilityKey)}
+                          className="w-full rounded bg-obsidian-900 px-2 py-1 text-[11px] text-amber-200"
+                        >
+                          {ABILITY_LIST.map((a) => (
+                            <option key={a.key} value={a.key}>
+                              强健身心属性 +1 与豁免熟练：{a.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <select
                         value={variantHumanSkill}
                         onChange={(e) => setVariantHumanSkill(e.target.value as SkillKey)}
@@ -885,7 +923,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                 {ABILITY_KEYS.map((key) => {
                   const meta = ABILITY_LIST.find((a) => a.key === key)!;
                   const base = getBaseScore(key);
-                  const racial = selectedRace.abilityBonuses[key] || 0;
+                  const racial = activeAbilityBonuses[key] || 0;
                   const total = base + racial;
                   const mod = calcAbilityMod(total);
                   const draggable = genMode !== 'pointbuy';
@@ -1202,8 +1240,8 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                     <div className="text-base font-extrabold text-emerald-400">{level1Hp}</div>
                   </div>
                   <div className="rounded-lg bg-obsidian-900 p-2">
-                    <div className="text-[10px] text-slate-400">基础 AC</div>
-                    <div className="text-base font-extrabold text-sky-300">{selectedClass.startingAc}</div>
+                    <div className="text-[10px] text-slate-400">初始 AC</div>
+                    <div className="text-base font-extrabold text-sky-300">{computedStartingAc}</div>
                   </div>
                   <div className="rounded-lg bg-obsidian-900 p-2">
                     <div className="text-[10px] text-slate-400">生命骰</div>
@@ -1211,7 +1249,7 @@ export const CharacterBuilderModal: React.FC<Props> = ({ open, onClose, onComple
                   </div>
                   <div className="rounded-lg bg-obsidian-900 p-2">
                     <div className="text-[10px] text-slate-400">移速</div>
-                    <div className="text-base font-extrabold text-gold-300">{selectedRace.speed} 尺</div>
+                    <div className="text-base font-extrabold text-gold-300">{effectiveRaceSpeed} 尺</div>
                   </div>
                 </div>
               </div>

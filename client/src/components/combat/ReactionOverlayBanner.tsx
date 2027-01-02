@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Shield, Sparkles, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   calcAbilityMod,
   formatSigned,
@@ -27,7 +28,22 @@ export const ReactionOverlayBanner: React.FC = () => {
     consumeInventoryItem,
     canAffordMyAction,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      combat: s.combat,
+      character: s.character,
+      reactionWindow: s.reactionWindow,
+      setReactionWindow: s.setReactionWindow,
+      setAbsorbElementsCharge: s.setAbsorbElementsCharge,
+      setActiveStrikeQueue: s.setActiveStrikeQueue,
+      setSelectedTargetId: s.setSelectedTargetId,
+      updateCharacter: s.updateCharacter,
+      consumeInventoryItem: s.consumeInventoryItem,
+      canAffordMyAction: s.canAffordMyAction,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [chosenCastLevels, setChosenCastLevels] = useState<Record<string, SpellLevel>>({});
 

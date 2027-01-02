@@ -8,6 +8,7 @@ import {
   getPaladinAuraBonus5e,
   INCAPACITATING_CONDITIONS,
   isTokenInsideHazardZone5e,
+  snapTokenCoordToGrid5e,
   type CharacterSheet,
   type Combatant,
   type ConditionTag,
@@ -18,9 +19,11 @@ import {
 } from '@dnd-vtt/shared';
 import {
   sanitizeCombatForRole,
+  sanitizeLogEntryForRole,
   sanitizeMapForRole,
   sanitizeMembersForRole,
   sanitizeRoomForRole,
+  sanitizeSessionStatsForRole,
 } from '../utils/sanitizer.js';
 import { roomManager } from '../store/roomManager.js';
 
@@ -89,9 +92,55 @@ export function appendLog(io: Server, room: ServerRoomState, entry: LogEntry): v
   roomManager.markDirty(room.roomCode);
   if (entry.visibility === 'dm') {
     io.to(dmChannel(room.roomCode)).emit('log:append', { entry });
+  } else if (entry.visibility === 'private') {
+    if (!entry.meta?.isBlindReceipt) {
+      io.to(dmChannel(room.roomCode)).emit('log:append', { entry });
+    }
+    const recipients = new Set(entry.visibleToClientIds || []);
+    const plEntry = sanitizeLogEntryForRole(entry, 'PL');
+    for (const cid of recipients) {
+      const m = room.members[cid];
+      if (m && m.role !== 'DM' && m.socketId) {
+        io.to(m.socketId).emit('log:append', { entry: plEntry });
+      }
+    }
   } else {
-    io.to(allChannel(room.roomCode)).emit('log:append', { entry });
+    io.to(dmChannel(room.roomCode)).emit('log:append', { entry });
+    io.to(plChannel(room.roomCode)).emit('log:append', {
+      entry: sanitizeLogEntryForRole(entry, 'PL'),
+    });
   }
+}
+
+export function canSessionControlCombatant(
+  session: SocketSessionData,
+  room: ServerRoomState,
+  combatantId?: string | null
+): boolean {
+  if (session.role === 'DM') return true;
+  if (!combatantId) return false;
+  const c = room.combat.combatants.find((x) => x.id === combatantId);
+  return Boolean(c && c.type === 'pc' && c.ownerClientId === session.clientId);
+}
+
+/**
+ * Broadcasts incremental BattleMap updates WITHOUT re-sending multi-MB base64 imageUrl!
+ * Falls back cleanly to sanitized per-role fields for fog/traps/walls/tokens/lighting/terrain/drawings/config.
+ */
+export function broadcastMapPatch(
+  io: Server,
+  room: ServerRoomState,
+  opts?: { includeTokens?: boolean }
+): void {
+  roomManager.markDirty(room.roomCode);
+  const dmMap = sanitizeMapForRole(room.battleMap, 'DM');
+  const plMap = sanitizeMapForRole(room.battleMap, 'PL');
+  const makePatch = (m: typeof dmMap) => {
+    const { imageUrl: _omit, tokens, ...rest } = m;
+    return opts?.includeTokens ? { ...rest, tokens } : rest;
+  };
+  io.to(dmChannel(room.roomCode)).emit('map:patched', { patch: makePatch(dmMap) });
+  io.to(plChannel(room.roomCode)).emit('map:patched', { patch: makePatch(plMap) });
 }
 
 export function broadcastMap(io: Server, room: ServerRoomState): void {
@@ -107,10 +156,10 @@ export function broadcastMap(io: Server, room: ServerRoomState): void {
 export function broadcastCombat(io: Server, room: ServerRoomState): void {
   roomManager.markDirty(room.roomCode);
   io.to(dmChannel(room.roomCode)).emit('combat:updated', {
-    combat: sanitizeCombatForRole(room.combat, 'DM'),
+    combat: sanitizeCombatForRole(room.combat, 'DM', room.battleMap),
   });
   io.to(plChannel(room.roomCode)).emit('combat:updated', {
-    combat: sanitizeCombatForRole(room.combat, 'PL'),
+    combat: sanitizeCombatForRole(room.combat, 'PL', room.battleMap),
   });
 }
 
@@ -128,7 +177,16 @@ export function broadcastMembers(io: Server, room: ServerRoomState): void {
 export function broadcastFullState(io: Server, room: ServerRoomState): void {
   roomManager.markDirty(room.roomCode);
   io.to(dmChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'DM'));
-  io.to(plChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'PL'));
+  const hasPrivateLogs = room.logs.some((l) => l.visibility === 'private');
+  if (!hasPrivateLogs) {
+    io.to(plChannel(room.roomCode)).emit('room:state', sanitizeRoomForRole(room, 'PL'));
+  } else {
+    for (const m of Object.values(room.members)) {
+      if (m.role !== 'DM' && m.socketId) {
+        io.to(m.socketId).emit('room:state', sanitizeRoomForRole(room, 'PL', m.clientId));
+      }
+    }
+  }
 }
 
 /**
@@ -225,13 +283,45 @@ export function clearConcentrationLinks(
       const before = (room.battleMap.walls || []).length;
       room.battleMap.walls = (room.battleMap.walls || []).filter((w) => !idSet.has(w.id));
       if (room.battleMap.walls.length !== before) {
-        broadcastMap(io, room);
+        broadcastMapPatch(io, room);
         clearedDescriptions.push('【力墙术】力场屏障消散');
+      }
+      continue;
+    }
+    // Summoned creatures linked to concentration (e.g. Conjure Animals) -> remove tokens from map!
+    if (link.condition === '召唤' && link.summonedTokenIds?.length) {
+      const idSet = new Set(link.summonedTokenIds);
+      const before = (room.battleMap.tokens || []).length;
+      room.battleMap.tokens = (room.battleMap.tokens || []).filter((t) => !idSet.has(t.id));
+      if (room.battleMap.tokens.length !== before) {
+        broadcastMapPatch(io, room, { includeTokens: true });
+        clearedDescriptions.push('【召唤生物】回归原位面消散');
       }
       continue;
     }
     const tgt = room.combat.combatants.find((c) => c.id === link.targetCombatantId);
     if (!tgt) continue;
+    // Fly spell concentration break -> strip Fly buff & warn if airborne!
+    if (link.condition === '飞行术') {
+      const before = (tgt.customBuffs || []).length;
+      tgt.customBuffs = (tgt.customBuffs || []).filter((b) => !/飞行术/.test(b.name));
+      const tok = findTokenForCombatant(tgt, room.battleMap.tokens);
+      const airborne = tok && (tok.elevationFt || 0) > 0;
+      if (tgt.customBuffs.length !== before || airborne) {
+        clearedDescriptions.push(
+          `${tgt.name}【飞行术结束${airborne ? `（当前高度 ${tok!.elevationFt} 尺，面临坠落！）` : ''}】`
+        );
+        if (tgt.type === 'pc' && tgt.ownerClientId) {
+          syncMemberFromCombatant(io, room, tgt, { broadcast: false });
+          membersTouched = true;
+          const m = room.members[tgt.ownerClientId];
+          if (m?.socketId) {
+            io.to(m.socketId).emit('character:buffs-synced', { customBuffs: tgt.customBuffs });
+          }
+        }
+      }
+      continue;
+    }
     // V28: Pass without Trace concentration break -> strip +10 Stealth buff!
     if (link.condition === '行动无踪') {
       const before = (tgt.customBuffs || []).length;
@@ -320,6 +410,9 @@ export function clearConcentrationLinks(
         const tok = findTokenForCombatant(tgt, room.battleMap.tokens);
         if (tok && tok.sizeInCells !== 1) {
           tok.sizeInCells = 1;
+          const g = Math.max(16, room.battleMap.gridSize || 64);
+          tok.x = snapTokenCoordToGrid5e(tok.x, 1, g);
+          tok.y = snapTokenCoordToGrid5e(tok.y, 1, g);
           broadcastMap(io, room);
         }
         clearedDescriptions.push(`${tgt.name}【解除变形术（${oldName}）】`);
@@ -633,8 +726,27 @@ export function resyncSilenceZones(io: Server, room: ServerRoomState): void {
   }
 }
 
+/**
+ * Starts a new concentration spell for `caster`, automatically clearing any previously held concentration links!
+ */
+export function startConcentration(
+  io: Server,
+  room: ServerRoomState,
+  caster: Combatant,
+  spellName: string
+): void {
+  if (caster.concentrationLinks && caster.concentrationLinks.length > 0) {
+    clearConcentrationLinks(io, room, caster, `改施新专注法术【${spellName}】`);
+  }
+  if (!caster.conditions.includes('专注')) {
+    caster.conditions = [...caster.conditions, '专注'];
+  }
+  caster.concentrationSpell = spellName;
+}
+
 /** V27: Broadcast role-filtered containers (shops/chests), quests, known NPCs, and session recap stats */
 export function broadcastContainers(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   const all = room.containers || [];
   io.to(dmChannel(room.roomCode)).emit('room:containers-updated', { containers: all });
   io.to(plChannel(room.roomCode)).emit('room:containers-updated', {
@@ -643,12 +755,14 @@ export function broadcastContainers(io: Server, room: ServerRoomState): void {
 }
 
 export function broadcastQuests(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   io.to(allChannel(room.roomCode)).emit('room:quests-updated', {
     quests: room.quests || [],
   });
 }
 
 export function broadcastKnownNpcs(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   const all = room.knownNpcs || [];
   io.to(dmChannel(room.roomCode)).emit('room:known-npcs-updated', { knownNpcs: all });
   io.to(plChannel(room.roomCode)).emit('room:known-npcs-updated', {
@@ -657,11 +771,15 @@ export function broadcastKnownNpcs(io: Server, room: ServerRoomState): void {
 }
 
 export function broadcastSessionStats(io: Server, room: ServerRoomState): void {
+  roomManager.markDirty(room.roomCode);
   if (!room.sessionStats) {
     room.sessionStats = { startedAt: Date.now(), byActor: {}, highlights: [] };
   }
-  io.to(allChannel(room.roomCode)).emit('room:stats-updated', {
+  io.to(dmChannel(room.roomCode)).emit('room:stats-updated', {
     sessionStats: room.sessionStats,
+  });
+  io.to(plChannel(room.roomCode)).emit('room:stats-updated', {
+    sessionStats: sanitizeSessionStatsForRole(room.sessionStats, 'PL'),
   });
 }
 
@@ -671,6 +789,7 @@ export function recordSessionStat(
   opts: {
     actorName?: string;
     isPc?: boolean;
+    hidden?: boolean;
     damageDealt?: number;
     damageTaken?: number;
     healingDone?: number;
@@ -708,7 +827,11 @@ export function recordSessionStat(
     if (opts.nat1s) row.nat1s += Math.max(0, Math.floor(opts.nat1s));
   }
   if (opts.highlight) {
-    room.sessionStats.highlights.push({ timestamp: Date.now(), text: opts.highlight });
+    room.sessionStats.highlights.push({
+      timestamp: Date.now(),
+      text: opts.highlight,
+      ...(opts.hidden ? { dmOnly: true } : {}),
+    });
     if (room.sessionStats.highlights.length > 80) {
       room.sessionStats.highlights = room.sessionStats.highlights.slice(-80);
     }

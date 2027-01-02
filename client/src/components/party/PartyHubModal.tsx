@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Compass,
   Download,
@@ -50,7 +51,22 @@ export const PartyHubModal: React.FC = () => {
     partyHubOpen,
     setPartyHubOpen,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      roomCode: s.roomCode,
+      module: s.module,
+      character: s.character,
+      containers: s.containers,
+      quests: s.quests,
+      knownNpcs: s.knownNpcs,
+      sessionStats: s.sessionStats,
+      logs: s.logs,
+      partyHubOpen: s.partyHubOpen,
+      setPartyHubOpen: s.setPartyHubOpen,
+      pushToast: s.pushToast,
+    }))
+  );
   const socket = getSocket();
 
   const [tab, setTab] = useState<HubTab>('containers');
@@ -215,7 +231,7 @@ export const PartyHubModal: React.FC = () => {
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => setPartyHubOpen(false)}
     >
       <div
@@ -310,7 +326,14 @@ export const PartyHubModal: React.FC = () => {
                       value={newContTitle}
                       onChange={(e) => setNewContTitle(e.target.value)}
                       placeholder="商店或宝箱名称"
-                      className="min-w-[160px] flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1 text-slate-100"
+                      className="min-w-[140px] flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1 text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={newContDesc}
+                      onChange={(e) => setNewContDesc(e.target.value)}
+                      placeholder="简介/店主描述（选填）"
+                      className="min-w-[150px] flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1 text-slate-100"
                     />
                     <button
                       type="button"
@@ -342,6 +365,9 @@ export const PartyHubModal: React.FC = () => {
                           <span className="text-sm font-bold text-gold-200">
                             {cont.kind === 'shop' ? '🏪' : '🎁'} {cont.title}
                           </span>
+                          {cont.description && (
+                            <span className="text-[11px] text-slate-400">— {cont.description}</span>
+                          )}
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
                               cont.openToPlayers
@@ -377,7 +403,15 @@ export const PartyHubModal: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={() => socket.emit('room:remove-container', { containerId: cont.id })}
+                              onClick={async () => {
+                                const ok = await useVttStore.getState().requestConfirm({
+                                  title: `删除「${cont.title}」？`,
+                                  message: '确定要删除此商店/宝箱及其中的所有物品吗？',
+                                  confirmLabel: '确认删除',
+                                  tone: 'danger',
+                                });
+                                if (ok) socket.emit('room:remove-container', { containerId: cont.id });
+                              }}
                               className="rounded p-1 text-slate-400 hover:text-rose-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -480,8 +514,9 @@ export const PartyHubModal: React.FC = () => {
                                 {!isDm ? (
                                   <button
                                     type="button"
+                                    disabled={cont.kind === 'shop' && (character.currency?.gp ?? 0) < item.priceGp}
                                     onClick={() => handleBuyOrTake(cont, item)}
-                                    className="rounded-lg bg-gold-500/25 border border-gold-400/60 px-2.5 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/40"
+                                    className="rounded-lg border border-gold-400/60 bg-gold-500/25 px-2.5 py-1 text-[11px] font-bold text-gold-200 hover:bg-gold-500/40 disabled:cursor-not-allowed disabled:opacity-40"
                                   >
                                     {cont.kind === 'shop' ? `买 ${item.priceGp} GP` : '拾取'}
                                   </button>
@@ -611,7 +646,15 @@ export const PartyHubModal: React.FC = () => {
                               </select>
                               <button
                                 type="button"
-                                onClick={() => socket.emit('room:remove-quest', { questId: q.id })}
+                                onClick={async () => {
+                                  const ok = await useVttStore.getState().requestConfirm({
+                                    title: `删除任务「${q.title}」？`,
+                                    message: '确定要从小队任务板中删除这条任务吗？',
+                                    confirmLabel: '删除',
+                                    tone: 'danger',
+                                  });
+                                  if (ok) socket.emit('room:remove-quest', { questId: q.id });
+                                }}
                                 className="text-slate-500 hover:text-rose-400"
                               >
                                 ×
@@ -745,7 +788,15 @@ export const PartyHubModal: React.FC = () => {
                                 </select>
                                 <button
                                   type="button"
-                                  onClick={() => socket.emit('room:remove-known-npc', { npcId: npc.id })}
+                                  onClick={async () => {
+                                    const ok = await useVttStore.getState().requestConfirm({
+                                      title: `移除 NPC「${npc.name}」？`,
+                                      message: '确定要从已知 NPC 档案中删除此条目吗？',
+                                      confirmLabel: '移除',
+                                      tone: 'danger',
+                                    });
+                                    if (ok) socket.emit('room:remove-known-npc', { npcId: npc.id });
+                                  }}
                                   className="text-slate-500 hover:text-rose-400"
                                 >
                                   ×
@@ -793,7 +844,14 @@ export const PartyHubModal: React.FC = () => {
                   {isDm && (
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={async () => {
+                        const ok = await useVttStore.getState().requestConfirm({
+                          title: '清零本场战报统计？',
+                          message: '将清空本场已记录的伤害、治疗、击杀与高光统计数据，不可恢复。',
+                          confirmLabel: '确认清零',
+                          tone: 'danger',
+                        });
+                        if (!ok) return;
                         socket.emit('room:reset-session-stats');
                         pushToast('已重置本场战报统计', 'info');
                       }}

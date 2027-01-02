@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   BookOpen,
   ChevronDown,
@@ -34,6 +35,7 @@ import {
   evaluateActionRange5e,
   evaluateArmorProficiencyPenalty5e,
   evaluateCustomBuffModifiers5e,
+  evaluateDeathSaveRoll5e,
   evaluateLightAndSight5e,
   evaluateMonsterSpecialBonusDamage5e,
   evaluateOpportunityAttack5e,
@@ -66,6 +68,7 @@ import {
   isAttackMagicalOrSilvered5e,
   isTargetFlanked5e,
   isCharacterProficientWithWeapon5e,
+  isClassRitualCaster5e,
   isCombatantDead,
   isCombatantIncapacitated,
   parseRangeStringFt,
@@ -82,6 +85,7 @@ import {
   validateTargetDisposition5e,
   WEAPON_PROPERTY_LABELS,
   type ActionCostType,
+  type AdvantageMode,
   type AoeTemplateGeometry,
   type CharacterAttack,
   type CharacterSpell,
@@ -163,7 +167,63 @@ export const CombatTurnDock: React.FC = () => {
     triggerFeatureAction,
     pushToast,
     setActiveTab,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      combat: s.combat,
+      battleMap: s.battleMap,
+      houseRules: s.houseRules,
+      role: s.role,
+      clientId: s.clientId,
+      nickname: s.nickname,
+      character: s.character,
+      updateCharacter: s.updateCharacter,
+      characterBuilt: s.characterBuilt,
+      consumeInventoryItem: s.consumeInventoryItem,
+      setDmOverrideTargetId: s.setDmOverrideTargetId,
+      rollDice: s.rollDice,
+      defaultAdvantage: s.defaultAdvantage,
+      critAttackIds: s.critAttackIds,
+      setCritAttack: s.setCritAttack,
+      inspectedMonsterId: s.inspectedMonsterId,
+      setInspectedMonsterId: s.setInspectedMonsterId,
+      selectedTargetId: s.selectedTargetId,
+      selectedTargetIds: s.selectedTargetIds,
+      pendingHitAttack: s.pendingHitAttack,
+      setPendingHitAttack: s.setPendingHitAttack,
+      setActiveStrikeQueue: s.setActiveStrikeQueue,
+      activeCombatBuffs: s.activeCombatBuffs,
+      setActiveCombatBuffs: s.setActiveCombatBuffs,
+      setAoePlacement: s.setAoePlacement,
+      setPendingTeleport: s.setPendingTeleport,
+      oaWindow: s.oaWindow,
+      setOaWindow: s.setOaWindow,
+      reactionWindow: s.reactionWindow,
+      setReactionWindow: s.setReactionWindow,
+      absorbElementsCharge: s.absorbElementsCharge,
+      setAbsorbElementsCharge: s.setAbsorbElementsCharge,
+      deathSaveRolledThisTurn: s.deathSaveRolledThisTurn,
+      setDeathSaveRolledThisTurn: s.setDeathSaveRolledThisTurn,
+      sneakAttackUsedThisTurn: s.sneakAttackUsedThisTurn,
+      usedLightMainhandAttackThisTurn: s.usedLightMainhandAttackThisTurn,
+      setUsedLightMainhandAttackThisTurn: s.setUsedLightMainhandAttackThisTurn,
+      toggleWeaponGrip: s.toggleWeaponGrip,
+      toggleFinesseAbility: s.toggleFinesseAbility,
+      revertWildShape: s.revertWildShape,
+      bardicInspirationDie: s.bardicInspirationDie,
+      bardicInspirationArmed: s.bardicInspirationArmed,
+      setBardicInspirationArmed: s.setBardicInspirationArmed,
+      standUpFromProne: s.standUpFromProne,
+      spendTurnEconomy: s.spendTurnEconomy,
+      extraAttacksRemaining: s.extraAttacksRemaining,
+      canAffordMyAction: s.canAffordMyAction,
+      tryConsumeMyAction: s.tryConsumeMyAction,
+      triggerClassResource: s.triggerClassResource,
+      canAffordFeatureAction: s.canAffordFeatureAction,
+      triggerFeatureAction: s.triggerFeatureAction,
+      pushToast: s.pushToast,
+      setActiveTab: s.setActiveTab,
+    }))
+  );
 
   const [collapsed, setCollapsed] = useState(false);
   const [plTab, setPlTab] = useState<'actions' | 'spells' | 'items' | 'resources'>('actions');
@@ -211,7 +271,17 @@ export const CombatTurnDock: React.FC = () => {
       (c) => c.type === 'pc' && (c.name === character.name || c.name === nickname)
     );
 
+  const activeSaveBatch = useVttStore((s) => s.activeSaveBatch);
+  const activeStrikeQueue = useVttStore((s) => s.activeStrikeQueue);
+
   if (!activeCombatant && !inspectedMonster) {
+    if (pendingHitAttack || activeSaveBatch || activeStrikeQueue) {
+      return (
+        <div className="shrink-0 border-t-2 border-gold-500/60 bg-obsidian-950 text-xs shadow-2xl">
+          <PendingActionStrip />
+        </div>
+      );
+    }
     return null;
   }
 
@@ -319,12 +389,25 @@ export const CombatTurnDock: React.FC = () => {
         targetName: targetCmb.name,
         outcome,
         rollTotal: entry.roll.total,
+        attackBonus: meleeAct.attackBonus,
         isCrit: Boolean(entry.roll.isCritSuccess),
         isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
         damageExpr: meleeAct.damageExpr,
         damageType: meleeAct.damageType || '物理',
+        bonusDamageExpr: meleeAct.bonusDamageExpr,
+        bonusDamageType: meleeAct.bonusDamageType,
+        lifesteal: meleeAct.lifesteal,
+        reduceMaxHpOnFail: meleeAct.reduceMaxHpOnFail,
+        forcedMoveFt: meleeAct.forcedMoveFt,
         isWeaponAttack: true,
         isMelee: true,
+        saveAbility: meleeAct.saveAbility,
+        saveDc: meleeAct.saveDc,
+        saveHalfOnSuccess: meleeAct.saveHalfOnSuccess,
+        applyConditionOnFail: meleeAct.applyConditionOnFail as ConditionTag | undefined,
+        autoApplyConditionOnHit: meleeAct.autoApplyConditionOnHit as ConditionTag | undefined,
+        extraSaveDamageExpr: meleeAct.extraSaveDamageExpr,
+        extraSaveDamageType: meleeAct.extraSaveDamageType,
       });
       if (outcome === 'miss') {
         pushToast(`❌ 【${monster.name}】借机攻击未命中【${targetCmb.name}】AC`, 'info');
@@ -580,9 +663,69 @@ export const CombatTurnDock: React.FC = () => {
         )
       : [];
 
+  const dmLairAction =
+    role === 'DM' && combat.activeTurnIndex >= 0 && combat.lairAction?.enabled
+      ? combat.lairAction
+      : null;
+
   const dmReadyAndLegendaryBanner =
-    role === 'DM' && (dmReadiedMonsters.length > 0 || dmLegendaryBosses.length > 0) ? (
+    role === 'DM' && (dmReadiedMonsters.length > 0 || dmLegendaryBosses.length > 0 || dmLairAction) ? (
       <div className="flex flex-wrap items-center gap-2 border-b border-gold-500/40 bg-amber-950/45 px-4 py-1.5 text-xs">
+        {dmLairAction && (
+          <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-950/70 px-2 py-1">
+            <span className="font-bold text-amber-200">
+              🌋 巢穴动作 · {dmLairAction.name}
+            </span>
+            {dmLairAction.saveAbility && dmLairAction.saveDc ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const targets =
+                    selectedTargetIds.length > 0
+                      ? selectedTargetIds
+                      : combat.combatants
+                          .filter((c) => c.type === 'pc' && (c.hp ?? 0) > 0)
+                          .map((c) => c.id);
+                  if (targets.length === 0) {
+                    pushToast('请先锁定目标或拉入在线 PL 到先攻表', 'warn');
+                    return;
+                  }
+                  socket.emit('combat:initiate-save', {
+                    sourceName: `巢穴 · ${dmLairAction.name}`,
+                    effectName: dmLairAction.name,
+                    targetCombatantIds: targets,
+                    saveAbility: dmLairAction.saveAbility,
+                    saveDc: dmLairAction.saveDc,
+                    damageExpr: dmLairAction.damageExpr,
+                    damageType: dmLairAction.damageType || '火焰',
+                    saveHalfOnSuccess: dmLairAction.saveHalfOnSuccess !== false,
+                    applyConditionOnFail: dmLairAction.applyConditionOnFail,
+                  });
+                  pushToast(`🌋 已对 ${targets.length} 个目标触发巢穴动作【${dmLairAction.name}】！`, 'gold');
+                }}
+                title={dmLairAction.description || '点击对当前锁定目标（或全体存活 PC）发起巢穴豁免'}
+                className="rounded-md bg-gradient-to-r from-amber-500 to-orange-500 px-2 py-0.5 text-[11px] font-extrabold text-obsidian-950 hover:brightness-110"
+              >
+                ⚡ 触发豁免 (DC {dmLairAction.saveDc}
+                {dmLairAction.damageExpr ? ` · ${dmLairAction.damageExpr}` : ''})
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  socket.emit('log:system-note', {
+                    title: `🌋 巢穴动作 · ${dmLairAction.name}`,
+                    content: dmLairAction.description || `首领触发了巢穴动作【${dmLairAction.name}】！`,
+                  });
+                  pushToast(`🌋 已播报巢穴动作【${dmLairAction.name}】`, 'gold');
+                }}
+                className="rounded-md border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold text-amber-100 hover:bg-amber-500/35"
+              >
+                📢 播报发动
+              </button>
+            )}
+          </div>
+        )}
         {dmReadiedMonsters.map((m) => {
           const msb = resolveMonsterStatBlock(m);
           const atkList = msb.actions.filter((a) => a.attackBonus !== undefined || (a.saveAbility && a.saveDc));
@@ -756,6 +899,22 @@ export const CombatTurnDock: React.FC = () => {
       return true;
     };
 
+    // Resolve lowest available spell slot level >= minLevel (5e allows casting lower-level spells using higher-level slots!)
+    const findMonsterAvailableSlotLevel = (minLevel?: number): number | null => {
+      if (!minLevel || minLevel < 1) return null;
+      const slots = targetMonster.monsterSpellSlots;
+      if (!slots || Object.keys(slots).length === 0) return minLevel;
+      const levels = Object.keys(slots)
+        .map(Number)
+        .filter((lv) => lv >= minLevel)
+        .sort((a, b) => a - b);
+      for (const lv of levels) {
+        const sl = slots[lv];
+        if (sl && sl.used < sl.max) return lv;
+      }
+      return null;
+    };
+
     const handleMonsterAttackHit = async (act: MonsterAction, forceMapAoe = false) => {
       const lockedCombatants = selectedTargetIds
         .map((id) => combat.combatants.find((c) => c.id === id))
@@ -770,22 +929,29 @@ export const CombatTurnDock: React.FC = () => {
         return;
       }
 
-      // 2) Spell slot availability check for leveled monster/NPC spells
-      if (act.spellLevel && act.spellLevel >= 1) {
-        const slot = targetMonster.monsterSpellSlots?.[act.spellLevel];
-        if (slot && slot.used >= slot.max) {
-          pushToast(`🚫 ${targetMonster.name} 的 ${act.spellLevel} 环法术位已耗尽！`, 'error');
-          return;
-        }
+      // 2) Spell slot availability check (supports using a higher-level slot when base level is exhausted!)
+      const hasMonsterSlotPool = Boolean(
+        targetMonster.monsterSpellSlots && Object.keys(targetMonster.monsterSpellSlots).length > 0
+      );
+      const resolvedSlotLevel =
+        act.spellLevel && act.spellLevel >= 1
+          ? findMonsterAvailableSlotLevel(act.spellLevel)
+          : null;
+      if (act.spellLevel && act.spellLevel >= 1 && hasMonsterSlotPool && resolvedSlotLevel === null) {
+        pushToast(`🚫 ${targetMonster.name} 的 ${act.spellLevel} 环及更高环法术位均已耗尽！`, 'error');
+        return;
       }
 
       const consumeMonsterSlotAndRecharge = () => {
-        if (act.spellLevel && act.spellLevel >= 1 && targetMonster.monsterSpellSlots?.[act.spellLevel]) {
+        if (resolvedSlotLevel && targetMonster.monsterSpellSlots?.[resolvedSlotLevel]) {
           socket.emit('combat:monster-spend-slot', {
             combatantId: targetMonster.id,
-            level: act.spellLevel,
+            level: resolvedSlotLevel,
             delta: 1,
           });
+          if (act.spellLevel && resolvedSlotLevel > act.spellLevel) {
+            pushToast(`✨ ${act.spellLevel} 环槽位已空，已自动消耗 ${resolvedSlotLevel} 环法术位施放【${act.name}】`, 'gold');
+          }
         }
         if (act.rechargeMin) {
           socket.emit('combat:monster-use-recharge', {
@@ -1761,11 +1927,20 @@ export const CombatTurnDock: React.FC = () => {
                     const isRecharging = Boolean(
                       act.rechargeMin && targetMonster.rechargingActions?.[act.id]
                     );
-                    const slotInfo =
+                    const hasSlotPool = Boolean(
+                      targetMonster.monsterSpellSlots &&
+                        Object.keys(targetMonster.monsterSpellSlots).length > 0
+                    );
+                    const availSlotLvl =
                       act.spellLevel && act.spellLevel >= 1
-                        ? targetMonster.monsterSpellSlots?.[act.spellLevel]
-                        : undefined;
-                    const slotEmpty = Boolean(slotInfo && slotInfo.used >= slotInfo.max);
+                        ? findMonsterAvailableSlotLevel(act.spellLevel)
+                        : null;
+                    const slotEmpty = Boolean(
+                      act.spellLevel && act.spellLevel >= 1 && hasSlotPool && availSlotLvl === null
+                    );
+                    const usingHigherSlot = Boolean(
+                      act.spellLevel && availSlotLvl && availSlotLvl > act.spellLevel
+                    );
                     const isMultiBtn = inferMultiattackCount(act) > 0 && act.attackBonus === undefined;
                     const isPendingHitForThis =
                       pendingHitAttack?.actorId === targetMonster.id &&
@@ -1788,8 +1963,19 @@ export const CombatTurnDock: React.FC = () => {
                             <span className="truncate font-bold text-slate-100">{act.name}</span>
                             <div className="flex shrink-0 items-center gap-1">
                               {act.spellLevel !== undefined && act.spellLevel >= 1 && (
-                                <span className="rounded border border-purple-400/50 bg-purple-900/50 px-1 py-0.5 font-mono text-[9px] font-bold text-purple-200">
-                                  {act.spellLevel}环
+                                <span
+                                  title={
+                                    usingHigherSlot
+                                      ? `${act.spellLevel}环已空，施放时将自动消耗 ${availSlotLvl} 环法术位`
+                                      : `${act.spellLevel} 环法术`
+                                  }
+                                  className={`rounded border px-1 py-0.5 font-mono text-[9px] font-bold ${
+                                    usingHigherSlot
+                                      ? 'border-amber-400/60 bg-amber-900/50 text-amber-200'
+                                      : 'border-purple-400/50 bg-purple-900/50 text-purple-200'
+                                  }`}
+                                >
+                                  {usingHigherSlot ? `用${availSlotLvl}环位` : `${act.spellLevel}环`}
                                 </span>
                               )}
                               {act.rechargeMin && (
@@ -2533,6 +2719,17 @@ export const CombatTurnDock: React.FC = () => {
       weaponName: atk.name,
       hasSwimSpeed: /游泳|swim/i.test(`${character.race} ${character.subrace || ''} ${character.featuresAndNotes}`),
     });
+    const plBb = computeBlessBaneRollModifier5e(activeConditions);
+    const plBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
+    const anyExtraAdv =
+      defaultAdvantage === 'advantage' ||
+      recklessAdv ||
+      vowAdv ||
+      plFlank.flanked ||
+      helpAdv ||
+      hiddenAdv ||
+      targetRecklessAdv ||
+      plBuff.attackAdvantage === 'advantage';
     const condEval = computeAttackAdvantage5e({
       attackerConditions: activeConditions,
       targetConditions: primaryTarget?.conditions,
@@ -2551,20 +2748,15 @@ export const CombatTurnDock: React.FC = () => {
           myPcCombatant?.nextAttackDisadvantage ? '恶意嘲讽下击劣势' : '',
           plLightEval?.effectivelyBlindedAgainstTarget ? '黑暗无视觉劣势' : '',
           plLightEval?.sunlightDisadvantage ? '卓尔日光敏感劣势' : '',
+          defaultAdvantage === 'disadvantage' ? '手动劣势' : '',
+          plBuff.attackAdvantage === 'disadvantage' ? '减益攻击劣势' : '',
         ]
           .filter(Boolean)
           .join('；') || undefined,
-      userOverride:
-        defaultAdvantage !== 'normal'
-          ? defaultAdvantage
-          : recklessAdv || vowAdv || plFlank.flanked || helpAdv || hiddenAdv || targetRecklessAdv
-            ? 'advantage'
-            : undefined,
+      userOverride: anyExtraAdv ? 'advantage' : undefined,
     });
 
     const bonus = getAttackBonus(atk);
-    const plBb = computeBlessBaneRollModifier5e(activeConditions);
-    const plBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
     const gripTag = weaponProfile.isVersatile
       ? weaponProfile.gripMode === 'two-handed'
         ? '双手'
@@ -2576,8 +2768,7 @@ export const CombatTurnDock: React.FC = () => {
       plBb.label || '',
       ...plBuff.attackLabels,
     ].filter(Boolean);
-    const plEffectiveAdv =
-      condEval.mode !== 'normal' ? condEval.mode : plBuff.attackAdvantage || 'normal';
+    const plEffectiveAdv = condEval.mode;
     const entry = await rollDice({
       expression: `1d20${formatSigned(bonus)}${plBb.exprSuffix}${plBuff.attackExprSuffix}`,
       label: `${atk.name} · 命中检定${plBonusLabels.length ? ` (${plBonusLabels.join(' / ')})` : ''}`,
@@ -2640,9 +2831,18 @@ export const CombatTurnDock: React.FC = () => {
 
       const riderLabels: string[] = [];
       const riderDiceParts: string[] = [];
+      const typedRiders: Array<{ label: string; diceExpr: string; damageType: string }> = [];
       if (markApplies && mark) {
-        riderLabels.push(mark.kind === 'hex' ? '脆弱诅咒' : '猎人印记');
-        riderDiceParts.push(mark.extraDice);
+        if (mark.kind === 'hex') {
+          typedRiders.push({
+            label: '脆弱诅咒',
+            diceExpr: mark.extraDice,
+            damageType: mark.damageType || '暗蚀',
+          });
+        } else {
+          riderLabels.push('猎人印记');
+          riderDiceParts.push(mark.extraDice);
+        }
       }
       if (sneakEval.eligible) {
         riderLabels.push('偷袭');
@@ -2660,6 +2860,7 @@ export const CombatTurnDock: React.FC = () => {
         targetName: primaryTarget?.name,
         outcome: hitOutcome,
         rollTotal: entry.roll.total,
+        attackBonus: bonus,
         isCrit,
         isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
         damageExpr: getAttackDamage(atk, false),
@@ -2669,6 +2870,7 @@ export const CombatTurnDock: React.FC = () => {
         gwfEligible: weaponProfile.gwfEligible,
         riderLabel: riderLabels.length > 0 ? riderLabels.join('+') : undefined,
         riderExtraDice: riderDiceParts.length > 0 ? riderDiceParts.join('+') : undefined,
+        typedRiders: typedRiders.length > 0 ? typedRiders : undefined,
       });
 
       if (hitOutcome === 'hit' && (isCrit || condEval.autoCritOnHit)) {
@@ -2902,6 +3104,15 @@ export const CombatTurnDock: React.FC = () => {
       return;
     }
 
+    // PHB p.201 Ritual Casting class eligibility validation
+    if (isRitualCast) {
+      const ritualCheck = isClassRitualCaster5e(character);
+      if (!ritualCheck.allowed && !useVttStore.getState().canPlFreeEdit()) {
+        pushToast(`🚫 ${ritualCheck.reason}`, 'error');
+        return;
+      }
+    }
+
     // V25: Sorcerer Metamagic effective action cost & sorcery point validation
     const sorcRes = (character.resources || []).find((r) => r.name.includes('术法点'));
     const mmKind = !scrollOverride && !isRitualCast ? activeMetamagic : null;
@@ -3033,6 +3244,10 @@ export const CombatTurnDock: React.FC = () => {
       let spentPactSlot = false;
       if (isRitualCast) {
         // Ritual casting spends +10 minutes out of combat, 0 spell slots!
+        socket.emit('log:system-note', {
+          title: `仪式施法 · ${spell.name}`,
+          content: `🕯️【${character.name}】耗时 10 分钟以【仪式施法】施放了【${spell.name}】（不消耗法术位）！`,
+        });
       } else if (scrollOverride) {
         if (!scrollOverride.isWandCharge) {
           consumeInventoryItem(scrollOverride.itemId);
@@ -3087,6 +3302,15 @@ export const CombatTurnDock: React.FC = () => {
           };
         });
         if (prevConcSpell && prevConcSpell !== spell.name) {
+          // Proactively clear any previous server-side concentration links (fields, force walls, buffs, summons)
+          if (myPcCombatant) {
+            socket.emit('combat:apply-target-effect', {
+              targetCombatantId: myPcCombatant.id,
+              kind: 'remove_condition',
+              condition: '专注',
+              effectName: `切换专注→${spell.name}`,
+            });
+          }
           socket.emit('log:system-note', {
             title: '专注切换',
             content: `${character.name} 开始专注【${spell.name}】，原专注法术【${prevConcSpell}】已自动终止！`,
@@ -3353,13 +3577,42 @@ export const CombatTurnDock: React.FC = () => {
       // ---- C. ICONIC NUMERIC BUFF SPELLS ----
       if (spell.id === 'sp-mage-armor' || spell.id === 'sp-armor-of-shadows') {
         if (!targetId || targetId === myPcCombatant?.id) {
-          const targetAc = 13 + calcAbilityMod(character.abilities.dex);
-          if (targetAc > character.ac) {
-            updateCharacter((prev) => ({ ...prev, ac: targetAc }));
-            pushToast(`🛡️ 法师护甲生效：你的基础 AC 自动提升至 ${targetAc}！`, 'gold');
+          const wearingArmor = (character.inventory || []).some((i) => i.equipped && i.kind === 'armor');
+          if (wearingArmor) {
+            pushToast('⚠️ 你当前穿着护甲，【法师护甲】仅对未着甲生物生效！', 'warn');
+          } else {
+            const targetAc = 13 + calcAbilityMod(character.abilities.dex);
+            const delta = Math.max(0, targetAc - character.ac);
+            if (myPcCombatant && delta > 0) {
+              socket.emit('combat:manage-buff', {
+                action: 'add',
+                combatantId: myPcCombatant.id,
+                buff: {
+                  name: '法师护甲 (8小时)',
+                  polarity: 'buff',
+                  acBonus: delta,
+                  durationMode: 'permanent',
+                  note: `未着甲基础 AC = 13 + 敏捷 (${targetAc})，长休或穿甲后结束`,
+                },
+              });
+            } else if (delta > 0) {
+              updateCharacter((prev) => ({ ...prev, ac: targetAc }));
+            }
+            pushToast(`🛡️ 法师护甲生效：基础 AC 提升至 ${targetAc}（持续 8 小时）！`, 'gold');
           }
         } else if (targetCmb) {
-          pushToast(`🛡️ 已对盟友【${targetCmb.name}】施放法师护甲（未着甲 AC = 13 + 敏捷调整值）`, 'gold');
+          socket.emit('combat:manage-buff', {
+            action: 'add',
+            combatantId: targetCmb.id,
+            buff: {
+              name: '法师护甲 (8小时)',
+              polarity: 'buff',
+              acBonus: 3,
+              durationMode: 'permanent',
+              note: '未着甲基础 AC = 13 + 敏捷调整值（+3 基础 AC 增益）',
+            },
+          });
+          pushToast(`🛡️ 已为盟友【${targetCmb.name}】施加法师护甲 Buff（+3 AC，持续 8 小时）！`, 'gold');
         }
       } else if (spell.id === 'sp-shield') {
         updateCharacter((prev) => ({ ...prev, tempAcBonus: 5 }));
@@ -3550,33 +3803,63 @@ export const CombatTurnDock: React.FC = () => {
         const gs = battleMap?.gridSize || 64;
         const baseX = myTok ? myTok.x : gs * 4;
         const baseY = myTok ? myTok.y : gs * 4;
+        // PHB p.225 upcasting: 3rd = 2 wolves (CR1/2..1), 5th = 4, 7th = 6, 9th = 8
+        const wolfCount = chosenLevel >= 9 ? 8 : chosenLevel >= 7 ? 6 : chosenLevel >= 5 ? 4 : 2;
         if (battleMap) {
           const offsets = [
             { dx: gs, dy: 0 },
             { dx: 0, dy: gs },
-          ];
-          offsets.forEach((off, idx) => {
-            socket.emit('token:add', {
-              token: {
-                name: `${character.name}·召唤狼 #${idx + 1}`,
-                kind: 'Companion',
-                companionKind: 'summon',
-                ownerClientId: clientId,
-                x: Math.max(gs / 2, Math.round(baseX + off.dx)),
-                y: Math.max(gs / 2, Math.round(baseY + off.dy)),
-                sizeInCells: 1,
-                color: '#10b981',
-                isHidden: false,
-                label: `狼${idx + 1}`,
-              },
+            { dx: -gs, dy: 0 },
+            { dx: 0, dy: -gs },
+            { dx: gs, dy: gs },
+            { dx: -gs, dy: gs },
+            { dx: gs, dy: -gs },
+            { dx: -gs, dy: -gs },
+          ].slice(0, wolfCount);
+          const createdIds: string[] = [];
+          await Promise.all(
+            offsets.map(
+              (off, idx) =>
+                new Promise<void>((res) => {
+                  socket.emit(
+                    'token:add',
+                    {
+                      token: {
+                        name: `${character.name}·召唤狼 #${idx + 1}`,
+                        kind: 'Companion',
+                        companionKind: 'summon',
+                        ownerClientId: clientId,
+                        x: Math.max(gs / 2, Math.round(baseX + off.dx)),
+                        y: Math.max(gs / 2, Math.round(baseY + off.dy)),
+                        sizeInCells: 1,
+                        color: '#10b981',
+                        isHidden: false,
+                        label: `狼${idx + 1}`,
+                      },
+                    },
+                    (ack: { ok?: boolean; tokenId?: string }) => {
+                      if (ack?.ok && ack.tokenId) createdIds.push(ack.tokenId);
+                      res();
+                    }
+                  );
+                })
+            )
+          );
+          if (myPcCombatant && createdIds.length > 0) {
+            socket.emit('combat:apply-target-effect', {
+              targetCombatantId: myPcCombatant.id,
+              casterCombatantId: myPcCombatant.id,
+              kind: 'summon_link',
+              effectName: `动物召唤术${castTag}`,
+              summonedTokenIds: createdIds,
             });
-          });
+          }
         }
         socket.emit('log:system-note', {
           title: `施放法术 · 动物召唤术${castTag}`,
-          content: `🐺【${character.name}】专注施放【动物召唤术${castTag}】，已在战棋地图旁召唤 2 只受控从属棋子（可在地图直接拖拽操控）！`,
+          content: `🐺【${character.name}】专注施放【动物召唤术${castTag}】，已在战棋地图旁召唤 ${wolfCount} 只受控从属棋子（专注中断自动消散）！`,
         });
-        pushToast('🐺 动物召唤术：已在地图旁生成 2 只召唤从属棋子！', 'gold');
+        pushToast(`🐺 动物召唤术：已在地图旁生成 ${wolfCount} 只召唤从属棋子！`, 'gold');
         return;
       } else if (spell.id === 'sp-polymorph') {
         const polyTarget = targetCmb || myPcCombatant;
@@ -3646,7 +3929,7 @@ export const CombatTurnDock: React.FC = () => {
         }
       }
 
-      // V25: Persistent Map Hazard Zone creation for Spirit Guardians, Web, Grease, Silence, Darkness, Wall of Fire, Hunger of Hadar!
+      // V25: Persistent Map Hazard Zone creation for Spirit Guardians, Web, Grease, Silence, Darkness, Wall of Fire, Hunger of Hadar, Moonbeam!
       if (
         [
           'sp-spirit-guardians',
@@ -3656,6 +3939,7 @@ export const CombatTurnDock: React.FC = () => {
           'sp-darkness',
           'sp-wall-of-fire',
           'sp-hunger-of-hadar',
+          'sp-moonbeam',
         ].includes(spell.id)
       ) {
         const hzKind =
@@ -3671,7 +3955,9 @@ export const CombatTurnDock: React.FC = () => {
                     ? 'darkness'
                     : spell.id === 'sp-wall-of-fire'
                       ? 'wall_of_fire'
-                      : 'hunger_of_hadar';
+                      : spell.id === 'sp-hunger-of-hadar'
+                        ? 'hunger_of_hadar'
+                        : 'custom';
         const fallbackAnchorTok =
           battleMap &&
           (hzKind === 'spirit_guardians'
@@ -3707,7 +3993,9 @@ export const CombatTurnDock: React.FC = () => {
                     ? '#0f172a'
                     : hzKind === 'wall_of_fire'
                       ? '#ef4444'
-                      : '#7e22ce';
+                      : spell.id === 'sp-moonbeam'
+                        ? '#e0f2fe'
+                        : '#7e22ce';
         if (effGeom) {
           socket.emit('map:add-hazard-zone', {
             linkConcentration: Boolean(spell.concentration),
@@ -3727,9 +4015,10 @@ export const CombatTurnDock: React.FC = () => {
               color: hzColor,
               saveAbility: spell.saveAbility,
               saveDc: spell.saveAbility ? effectiveSpellSaveDc : undefined,
-              damageExpr: meta5e.scaledDamageExpr,
-              damageType: spell.damageType,
-              saveHalfOnSuccess: spell.saveHalfOnSuccess,
+              damageExpr: hzKind === 'hunger_of_hadar' ? '2d6' : meta5e.scaledDamageExpr,
+              damageType: hzKind === 'hunger_of_hadar' ? '寒冷' : spell.damageType,
+              saveHalfOnSuccess:
+                hzKind === 'hunger_of_hadar' ? false : spell.saveHalfOnSuccess,
               applyConditionOnFail: spell.applyConditionOnFail,
               difficultTerrain:
                 hzKind === 'web' ||
@@ -3741,14 +4030,15 @@ export const CombatTurnDock: React.FC = () => {
             },
           });
         }
-        // Per 5e PHB: Spirit Guardians, Web, Hunger of Hadar, Silence, Darkness trigger on turn-start / entry (NOT an extra immediate cast save)!
+        // Per 5e PHB: Spirit Guardians, Web, Hunger of Hadar, Silence, Darkness, Moonbeam trigger on turn-start / entry (NOT an extra immediate cast save)!
         // Grease & Wall of Fire DO force an immediate save on cast, so those two fall through to Section F.
         if (
           hzKind === 'spirit_guardians' ||
           hzKind === 'web' ||
           hzKind === 'hunger_of_hadar' ||
           hzKind === 'silence' ||
-          hzKind === 'darkness'
+          hzKind === 'darkness' ||
+          spell.id === 'sp-moonbeam'
         ) {
           pushToast(`🌀 已在地图部署持续场地【${spell.name}${castTag}】！`, 'gold');
           return;
@@ -3758,6 +4048,31 @@ export const CombatTurnDock: React.FC = () => {
       // ---- D. SINGLE-BEAM SPELL ATTACK -> Two-Step Gated Hit -> Damage Flow! ----
       if (spell.attackType === 'spell') {
         const parsed = parseRangeStringFt(spell.range, 'ranged');
+        // Twinned Spell on single-target spell attack with 2 targets -> launch 2-strike queue so BOTH targets are attacked!
+        if (mmKind === 'twin' && finalTargetIds.length >= 2 && effectiveDmgExpr) {
+          const shouldAddSpellMod =
+            meta5e.addSpellModToDamage || (isEldritchBlast && charFeats.agonizingBlast);
+          const finalDmgExpr =
+            shouldAddSpellMod && spellMod !== 0
+              ? `${effectiveDmgExpr}${formatSigned(spellMod)}`
+              : effectiveDmgExpr;
+          setActiveStrikeQueue({
+            id: `sq-twin-${Date.now()}`,
+            kind: 'spell_beam',
+            label: `孪生 · ${spell.name}${castTag}`,
+            total: 2,
+            remaining: 2,
+            isAutoHit: false,
+            isWeaponAttack: false,
+            isMelee: parsed.kind === 'melee',
+            attackBonus: effectiveSpellAtkBonus,
+            damageExpr: finalDmgExpr,
+            damageType: spell.damageType || '魔法',
+            range: parsed,
+          });
+          pushToast(`✨ 【孪生法术】已就绪：请依次对 2 名目标发动【${spell.name}】攻击！`, 'gold');
+          return;
+        }
         const rc = targetCmb
           ? evaluateActionRange5e({
               attacker: myPcCombatant,
@@ -3768,7 +4083,12 @@ export const CombatTurnDock: React.FC = () => {
               isAttackRoll: true,
             })
           : { status: 'no_tokens' as const };
+        const spBb = computeBlessBaneRollModifier5e(activeConditions);
+        const spBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
         const vowAdv = Boolean(targetCmb && activeCombatBuffs.vowOfEnmityTargetId === targetCmb.id);
+        const spExhDis = (character.exhaustion || 0) >= 3;
+        const spHasAdv =
+          defaultAdvantage === 'advantage' || vowAdv || spBuff.attackAdvantage === 'advantage';
         const condEval = computeAttackAdvantage5e({
           attackerConditions: activeConditions,
           targetConditions: targetCmb?.conditions,
@@ -3776,16 +4096,20 @@ export const CombatTurnDock: React.FC = () => {
           targetSensesText: targetCmb?.statBlock?.senses,
           isMelee: parsed.kind === 'melee',
           distanceFt: rc.distanceFt,
-          rangeDisadvantageReason: rc.status === 'disadvantage' ? rc.reason : undefined,
-          userOverride:
-            defaultAdvantage !== 'normal' ? defaultAdvantage : vowAdv ? 'advantage' : undefined,
+          rangeDisadvantageReason:
+            [
+              rc.status === 'disadvantage' ? rc.reason : '',
+              spExhDis ? '力竭 3+ 级攻击劣势' : '',
+              defaultAdvantage === 'disadvantage' ? '手动劣势' : '',
+              spBuff.attackAdvantage === 'disadvantage' ? '减益攻击劣势' : '',
+            ]
+              .filter(Boolean)
+              .join('；') || undefined,
+          userOverride: spHasAdv ? 'advantage' : undefined,
         });
 
-        const spBb = computeBlessBaneRollModifier5e(activeConditions);
-        const spBuff = evaluateCustomBuffModifiers5e(myPcCombatant?.customBuffs || character.customBuffs);
-        const spBonusLabels = [spBb.label || '', ...spBuff.attackLabels].filter(Boolean);
-        const spEffectiveAdv =
-          condEval.mode !== 'normal' ? condEval.mode : spBuff.attackAdvantage || 'normal';
+        const spBonusLabels = [spBb.label || '', ...spBuff.attackLabels, mmKind === 'empowered' ? '强效重掷低骰' : ''].filter(Boolean);
+        const spEffectiveAdv = condEval.mode;
         const hitEntry = await rollDice({
           expression: `1d20${formatSigned(effectiveSpellAtkBonus)}${spBb.exprSuffix}${spBuff.attackExprSuffix}`,
           label: `施放【${spell.name}${castTag}${scrollOverride ? ' · 卷轴' : ''}】· 法术攻击${spBonusLabels.length ? ` (${spBonusLabels.join(' / ')})` : ''}`,
@@ -3830,14 +4154,24 @@ export const CombatTurnDock: React.FC = () => {
             targetName: targetCmb?.name,
             outcome: hitOutcome,
             rollTotal: hitEntry.roll.total,
+            attackBonus: effectiveSpellAtkBonus,
             isCrit: Boolean(hitEntry.roll.isCritSuccess),
             isAutoCrit: hitOutcome === 'hit' && condEval.autoCritOnHit,
             damageExpr: finalDmgExpr,
             damageType: spell.damageType || '魔法',
             isWeaponAttack: false,
             isMelee: parsed.kind === 'melee',
-            riderLabel: hexApplies ? '脆弱诅咒' : undefined,
-            riderExtraDice: hexApplies && mark ? mark.extraDice : undefined,
+            gwfEligible: mmKind === 'empowered',
+            typedRiders:
+              hexApplies && mark
+                ? [
+                    {
+                      label: '脆弱诅咒',
+                      diceExpr: mark.extraDice,
+                      damageType: mark.damageType || '暗蚀',
+                    },
+                  ]
+                : undefined,
           });
           if (hitOutcome === 'miss') {
             pushToast(`❌ 【${spell.name}】法术攻击未命中，伤害已锁定`, 'info');
@@ -3851,15 +4185,16 @@ export const CombatTurnDock: React.FC = () => {
         const lifeDomainBonus =
           character.subclass === '生命领域' && chosenLevel >= 1 ? 2 + chosenLevel : 0;
         const lifeTag = lifeDomainBonus > 0 ? `（含生命门徒 +${lifeDomainBonus}）` : '';
+        const isFixedHealSpell = spell.id === 'sp-heal';
+        const fixedHealBase = isFixedHealSpell ? 70 + Math.max(0, chosenLevel - 6) * 10 : 0;
         const totalHealMod = spellMod + lifeDomainBonus;
-        const healExpr =
-          effectiveDmgExpr === '70'
-            ? String(70 + lifeDomainBonus)
-            : totalHealMod === 0
-              ? effectiveDmgExpr
-              : `${effectiveDmgExpr}${formatSigned(totalHealMod)}`;
-        if (effectiveDmgExpr === '70') {
-          const fixedHeal = 70 + lifeDomainBonus;
+        const healExpr = isFixedHealSpell
+          ? String(fixedHealBase + lifeDomainBonus)
+          : totalHealMod === 0
+            ? effectiveDmgExpr
+            : `${effectiveDmgExpr}${formatSigned(totalHealMod)}`;
+        if (isFixedHealSpell) {
+          const fixedHeal = fixedHealBase + lifeDomainBonus;
           if (targetId) {
             socket.emit('combat:apply-target-effect', {
               targetCombatantId: targetId,
@@ -3939,6 +4274,13 @@ export const CombatTurnDock: React.FC = () => {
               ? '灾祸'
               : undefined);
         if (finalTargetIds.length > 0 || aoeGeom) {
+          const carefulProtectedIds =
+            mmKind === 'careful'
+              ? combat.combatants
+                  .filter((c) => c.type === 'pc' || c.faction === 'ally')
+                  .slice(0, Math.max(1, calcAbilityMod(character.abilities.cha)))
+                  .map((c) => c.id)
+              : undefined;
           socket.emit(
             'combat:initiate-save',
             {
@@ -3955,6 +4297,7 @@ export const CombatTurnDock: React.FC = () => {
               aoeExcludeCasterId:
                 meta5e.spec.targetDisposition !== 'ally' ? myPcCombatant?.id : undefined,
               aoeDispositionFilter: meta5e.spec.targetDisposition,
+              carefulProtectedIds,
             },
             (res: { ok: boolean; hiddenCaughtCount?: number }) => {
               if (res?.ok) {
@@ -4160,9 +4503,22 @@ export const CombatTurnDock: React.FC = () => {
         : shoveMode === 'push'
           ? '推撞击退 5尺 (运动对抗)'
           : '推撞倒地 (运动对抗)';
+    const hasStrAdv = activeConditions.includes('狂暴') || defaultAdvantage === 'advantage';
+    const hasStrDisadv =
+      (character.exhaustion ?? 0) >= 1 ||
+      activeConditions.includes('中毒') ||
+      activeConditions.includes('恐慌') ||
+      defaultAdvantage === 'disadvantage';
+    const contestedAdv: AdvantageMode =
+      hasStrAdv && !hasStrDisadv
+        ? 'advantage'
+        : hasStrDisadv && !hasStrAdv
+          ? 'disadvantage'
+          : 'normal';
     const entry = await rollDice({
       expression: `1d20${formatSigned(athBonus)}`,
       label,
+      advantage: contestedAdv,
       senderOverride: character.name,
     });
     if (entry?.roll && primaryTarget) {
@@ -4259,6 +4615,46 @@ export const CombatTurnDock: React.FC = () => {
     if (entry?.roll) {
       const outcome: 'hit' | 'miss' = entry.meta?.attackHit ? 'hit' : 'miss';
       const isCrit = Boolean(entry.roll.isCritSuccess);
+      const oaProfile = melee ? resolveWeaponAttackProfile5e(character, melee) : null;
+
+      // Auto-attach active Hex (Necrotic typedRider) & Hunter's Mark on OA hit!
+      const mark = activeCombatBuffs.markedTarget;
+      const markApplies = outcome !== 'miss' && mark && mark.targetId === targetCmb.id;
+      const oaRiderLabels: string[] = [];
+      const oaRiderDice: string[] = [];
+      const oaTypedRiders: Array<{ label: string; diceExpr: string; damageType: string }> = [];
+      if (markApplies && mark) {
+        if (mark.kind === 'hex') {
+          oaTypedRiders.push({
+            label: '脆弱诅咒',
+            diceExpr: mark.extraDice,
+            damageType: mark.damageType || '暗蚀',
+          });
+        } else {
+          oaRiderLabels.push('猎人印记');
+          oaRiderDice.push(mark.extraDice);
+        }
+      }
+
+      // 5e PHB p.96: Sneak Attack is once per TURN (including reaction OA during an enemy's turn!)
+      const oaSneakEval =
+        outcome !== 'miss' && melee
+          ? evaluateSneakAttack5e({
+              character,
+              attack: melee,
+              attackAdvMode: condEval.mode,
+              alreadyUsedThisTurn: isMyPcTurn ? sneakAttackUsedThisTurn : false,
+              attacker: myPcCombatant,
+              target: targetCmb,
+              battleMap,
+              combatants: combat.combatants,
+            })
+          : { eligible: false, diceCount: 1, diceExpr: '1d6' };
+      if (oaSneakEval.eligible) {
+        oaRiderLabels.push('偷袭');
+        oaRiderDice.push(oaSneakEval.diceExpr);
+      }
+
       setPendingHitAttack({
         id: `ph-oa-${Date.now()}`,
         actorKind: 'pc',
@@ -4270,12 +4666,17 @@ export const CombatTurnDock: React.FC = () => {
         targetName: targetCmb.name,
         outcome,
         rollTotal: entry.roll.total,
+        attackBonus: oaBonus,
         isCrit,
         isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
         damageExpr: oaDmgExpr,
         damageType: oaDmgType,
         isWeaponAttack: true,
         isMelee: true,
+        gwfEligible: oaProfile?.gwfEligible,
+        riderLabel: oaRiderLabels.length > 0 ? oaRiderLabels.join('+') : undefined,
+        riderExtraDice: oaRiderDice.length > 0 ? oaRiderDice.join('+') : undefined,
+        typedRiders: oaTypedRiders.length > 0 ? oaTypedRiders : undefined,
       });
       if (outcome === 'miss') {
         pushToast(`❌ 借机攻击未穿透【${targetCmb.name}】AC`, 'info');
@@ -4328,25 +4729,36 @@ export const CombatTurnDock: React.FC = () => {
     const d20Term = entry.roll.terms.find((t) => t.sides === 20);
     const nat = d20Term?.kept?.[0] ?? (entry.roll.isCritSuccess ? 20 : entry.roll.isCritFail ? 1 : entry.roll.total);
     const total = entry.roll.total;
-    if (nat === 20) {
+    const dsEval = evaluateDeathSaveRoll5e(character.deathSaves, nat, {
+      totalRoll: total,
+      threeSuccessHealHouseRule: houseRules.deathSaveThreeSuccessHeal,
+    });
+    if (dsEval.hpRestored > 0) {
       updateCharacter((prev) => {
         const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
         if (!nextConds.includes('倒地')) nextConds.push('倒地');
         return {
           ...prev,
-          hp: { ...prev.hp, current: 1 },
+          hp: { ...prev.hp, current: dsEval.hpRestored },
           conditions: nextConds,
-          deathSaves: { successes: 0, failures: 0, stable: false },
+          deathSaves: dsEval.deathSaves,
         };
       });
       socket.emit('combat:death-save-wake', {
         combatantId: myPcCombatant?.id,
-        reason: '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒',
+        reason:
+          nat === 20
+            ? '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒'
+            : '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
       });
-      pushToast('🌟 NAT 20 奇迹生还！恢复 1 HP 并苏醒（可消耗半速起身并正常行动）！', 'gold');
-    } else if (nat === 1) {
-      const nextFails = Math.min(3, character.deathSaves.failures + 2);
-      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
+      pushToast(
+        nat === 20
+          ? '🌟 NAT 20 奇迹生还！恢复 1 HP 并苏醒（可消耗半速起身并正常行动）！'
+          : '✨ 累计 3 次成功（房规生效）！恢复 1 HP 并苏醒（可消耗半速起身）！',
+        'gold'
+      );
+    } else if (!dsEval.noRollNeeded) {
+      const nextDs = dsEval.deathSaves;
       updateCharacter((prev) => ({
         ...prev,
         deathSaves: nextDs,
@@ -4355,60 +4767,24 @@ export const CombatTurnDock: React.FC = () => {
         combatantId: myPcCombatant?.id,
         deathSaves: nextDs,
         naturalRoll: nat,
-        outcome: nextFails >= 3 ? 'dead' : 'crit_fail',
+        outcome: dsEval.outcome === 'none' ? undefined : dsEval.outcome,
       });
-      pushToast(nextFails >= 3 ? '☠️ NAT 1 大失败！累计 3 次失败，角色阵亡……' : '💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
-    } else if (total >= 10) {
-      const nextSucc = Math.min(3, character.deathSaves.successes + 1);
-      if (nextSucc >= 3 && houseRules.deathSaveThreeSuccessHeal) {
-        updateCharacter((prev) => {
-          const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
-          if (!nextConds.includes('倒地')) nextConds.push('倒地');
-          return {
-            ...prev,
-            hp: { ...prev.hp, current: 1 },
-            conditions: nextConds,
-            deathSaves: { successes: 0, failures: 0, stable: false },
-          };
-        });
-        socket.emit('combat:death-save-wake', {
-          combatantId: myPcCombatant?.id,
-          reason: '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
-        });
-        pushToast('✨ 累计 3 次成功（房规生效）！恢复 1 HP 并苏醒（可消耗半速起身）！', 'gold');
-      } else {
-        const nextDs = { ...character.deathSaves, successes: nextSucc, stable: nextSucc >= 3 };
-        updateCharacter((prev) => ({
-          ...prev,
-          deathSaves: nextDs,
-        }));
-        socket.emit('combat:record-death-save', {
-          combatantId: myPcCombatant?.id,
-          deathSaves: nextDs,
-          naturalRoll: nat,
-          outcome: nextSucc >= 3 ? 'stable' : 'success',
-        });
+      if (dsEval.outcome === 'dead') {
         pushToast(
-          nextSucc >= 3
-            ? '🩹 累计 3 次成功，伤势已稳定（5e 标准规则保持 0 HP 昏迷，等待治疗或休整苏醒）！'
-            : `✅ 死亡豁免成功 (${total} ≥ 10 · ${nextSucc}/3)！`,
-          'gold'
+          nat === 1
+            ? '☠️ NAT 1 大失败！累计 3 次失败，角色阵亡……'
+            : '☠️ 累计 3 次死亡豁免失败，角色阵亡……',
+          'error'
         );
+      } else if (dsEval.outcome === 'crit_fail') {
+        pushToast('💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
+      } else if (dsEval.outcome === 'stable') {
+        pushToast('🩹 累计 3 次成功，伤势已稳定（5e 标准规则保持 0 HP 昏迷，等待治疗或休整苏醒）！', 'gold');
+      } else if (dsEval.outcome === 'success') {
+        pushToast(`✅ 死亡豁免成功 (${total} ≥ 10 · ${nextDs.successes}/3)！`, 'gold');
+      } else {
+        pushToast(`❌ 死亡豁免失败 (${total} < 10 · ${nextDs.failures}/3)`, 'error');
       }
-    } else {
-      const nextFails = Math.min(3, character.deathSaves.failures + 1);
-      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
-      updateCharacter((prev) => ({
-        ...prev,
-        deathSaves: nextDs,
-      }));
-      socket.emit('combat:record-death-save', {
-        combatantId: myPcCombatant?.id,
-        deathSaves: nextDs,
-        naturalRoll: nat,
-        outcome: nextFails >= 3 ? 'dead' : 'fail',
-      });
-      pushToast(nextFails >= 3 ? '☠️ 累计 3 次死亡豁免失败，角色阵亡……' : `❌ 死亡豁免失败 (${total} < 10 · ${nextFails}/3)`, 'error');
     }
   };
 
@@ -5507,10 +5883,13 @@ export const CombatTurnDock: React.FC = () => {
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
                     if (!tryConsumeMyAction('action')) return;
-                    spendTurnEconomy(myPcCombatant?.id, 'movement', eco.maxMovement, { isDash: true });
+                    const exhHalf = (character.exhaustion || 0) >= 2 ? 0.5 : 1;
+                    const slowHalf = myPcCombatant?.slowedActive ? 0.5 : 1;
+                    const dashBonus = Math.max(5, Math.floor(eco.maxMovement * exhHalf * slowHalf));
+                    spendTurnEconomy(myPcCombatant?.id, 'movement', dashBonus, { isDash: true });
                     socket.emit('log:system-note', {
                       title: '疾走 (Dash)',
-                      content: `${character.name} 消耗 1 动作疾走，额外获得 +${eco.maxMovement} 尺移动力！`,
+                      content: `${character.name} 消耗 1 动作疾走，额外获得 +${dashBonus} 尺移动力！`,
                     });
                   }}
                   className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-900/50 disabled:cursor-not-allowed disabled:opacity-35"
@@ -5598,12 +5977,19 @@ export const CombatTurnDock: React.FC = () => {
                   disabled={!canAffordMyAction('action')}
                   onClick={() => {
                     if (!tryConsumeMyAction('action')) return;
-                    const stealthAdv =
-                      hasCloakOfElvenkind && !eqDerivedStats.stealthDisadvantage
+                    const hasStealthAdv = hasCloakOfElvenkind || defaultAdvantage === 'advantage';
+                    const hasStealthDisadv =
+                      eqDerivedStats.stealthDisadvantage ||
+                      (character.exhaustion ?? 0) >= 1 ||
+                      activeConditions.includes('中毒') ||
+                      activeConditions.includes('恐慌') ||
+                      defaultAdvantage === 'disadvantage';
+                    const stealthAdv: AdvantageMode =
+                      hasStealthAdv && !hasStealthDisadv
                         ? 'advantage'
-                        : eqDerivedStats.stealthDisadvantage && !hasCloakOfElvenkind
+                        : hasStealthDisadv && !hasStealthAdv
                           ? 'disadvantage'
-                          : defaultAdvantage;
+                          : 'normal';
                     if (myPcCombatant) {
                       const reliableMin =
                         hasReliableTalent5e(character) && (character.skills.stealth ?? 0) >= 1
@@ -6242,18 +6628,21 @@ export const CombatTurnDock: React.FC = () => {
                     : '本回合已用标准动作施放环阶法术，同回合不可再使用附赠动作施法！'}
                 </div>
               )}
-              {/* V25: Sorcerer Metamagic Compact Selector */}
-              {character.className.includes('术士') && (() => {
+              {/* V25: Sorcerer Metamagic Compact Selector (filtered by actually learned Metamagics!) */}
+              {character.className.includes('术士') && character.level >= 3 && (() => {
                 const sorcRes = (character.resources || []).find((r) => r.name.includes('术法点'));
                 if (!sorcRes) return null;
-                const mmList: Array<{ id: 'quicken' | 'twin' | 'distant' | 'empowered' | 'careful' | 'subtle'; label: string; cost: string }> = [
-                  { id: 'quicken', label: '瞬发(动→附)', cost: '2点' },
-                  { id: 'twin', label: '孪生(+1目标)', cost: '环阶点' },
-                  { id: 'distant', label: '远距(射程×2)', cost: '1点' },
-                  { id: 'empowered', label: '强效(伤骰优)', cost: '1点' },
-                  { id: 'careful', label: '谨慎(护队友)', cost: '1点' },
-                  { id: 'subtle', label: '精妙(免反/沉默)', cost: '1点' },
+                const allMm: Array<{ id: 'quicken' | 'twin' | 'distant' | 'empowered' | 'careful' | 'subtle'; match: RegExp; label: string; cost: string }> = [
+                  { id: 'quicken', match: /mm-quickened|瞬发/i, label: '瞬发(动→附)', cost: '2点' },
+                  { id: 'twin', match: /mm-twinned|孪生/i, label: '孪生(+1目标)', cost: '环阶点' },
+                  { id: 'distant', match: /mm-distant|远距/i, label: '远距(射程×2)', cost: '1点' },
+                  { id: 'empowered', match: /mm-empowered|强效/i, label: '强效(伤骰优)', cost: '1点' },
+                  { id: 'careful', match: /mm-careful|谨慎/i, label: '谨慎(护队友)', cost: '1点' },
+                  { id: 'subtle', match: /mm-subtle|精妙/i, label: '精妙(免反/沉默)', cost: '1点' },
                 ];
+                const learnedHay = `${character.featuresAndNotes || ''} ${(character.featureActions || []).map((f) => `${f.id} ${f.name}`).join(' ')}`;
+                const learnedMm = allMm.filter((m) => m.match.test(learnedHay));
+                const mmList = learnedMm.length > 0 && !useVttStore.getState().canPlFreeEdit() ? learnedMm : allMm;
                 const curMm = mmList.find((m) => m.id === activeMetamagic);
                 return (
                   <div className="flex items-center gap-2 text-[11px]">
@@ -6323,7 +6712,13 @@ export const CombatTurnDock: React.FC = () => {
                   </div>
                 ) : (
                   (character.knownSpells || [])
-                    .filter((sp) => !getPreparedSpellRule5e(character).isPreparedCaster || sp.level === 0 || sp.prepared !== false)
+                    .filter((sp) => {
+                      if (!getPreparedSpellRule5e(character).isPreparedCaster || sp.level === 0 || sp.prepared !== false) {
+                        return true;
+                      }
+                      // Wizard / Book Ritual Caster can cast unprepared ritual spells out of combat!
+                      return Boolean(sp.ritual && isClassRitualCaster5e(character).canCastUnprepared && combat.activeTurnIndex < 0);
+                    })
                     .map((sp) => {
                     const badge = actionCostBadge(sp.actionCost);
                     const availLevels = getAvailableCastLevels(sp);

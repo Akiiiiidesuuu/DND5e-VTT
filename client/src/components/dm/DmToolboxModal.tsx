@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   BookOpen,
   Clock,
@@ -43,10 +44,34 @@ export const DmToolboxModal: React.FC = () => {
     localAudioMuted,
     setLocalAudioMuted,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      members: s.members,
+      combat: s.combat,
+      gameClock: s.gameClock,
+      ambientAudio: s.ambientAudio,
+      activeGroupCheck: s.activeGroupCheck,
+      dmToolboxOpen: s.dmToolboxOpen,
+      setDmToolboxOpen: s.setDmToolboxOpen,
+      localAudioMuted: s.localAudioMuted,
+      setLocalAudioMuted: s.setLocalAudioMuted,
+      pushToast: s.pushToast,
+    }))
+  );
   const socket = getSocket();
 
   const [tab, setTab] = useState<ToolboxTab>(role === 'DM' ? 'encounter' : 'screen');
+  const [localVolPct, setLocalVolPct] = useState<number>(Math.round((ambientAudio.volume ?? 0.35) * 100));
+  const audioVolTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    setLocalVolPct(Math.round((ambientAudio.volume ?? 0.35) * 100));
+  }, [ambientAudio.volume]);
+  useEffect(() => {
+    return () => {
+      if (audioVolTimerRef.current) window.clearTimeout(audioVolTimerRef.current);
+    };
+  }, []);
 
   // Tab 1: Encounter Calculator & Loot Distributor
   const [extraCrs, setExtraCrs] = useState<string[]>([]);
@@ -82,6 +107,12 @@ export const DmToolboxModal: React.FC = () => {
   const [lairDesc, setLairDesc] = useState(
     combat.lairAction?.description || '先攻 20 触发：岩浆喷发或落石冲击，区域内生物需敏捷豁免 DC 15'
   );
+  const [lairSaveAbility, setLairSaveAbility] = useState<AbilityKey | ''>(
+    combat.lairAction?.saveAbility || 'dex'
+  );
+  const [lairSaveDc, setLairSaveDc] = useState<number>(combat.lairAction?.saveDc || 15);
+  const [lairDamageExpr, setLairDamageExpr] = useState<string>(combat.lairAction?.damageExpr || '3d6');
+  const [lairDamageType, setLairDamageType] = useState<string>(combat.lairAction?.damageType || '火焰');
   const [swallowerId, setSwallowerId] = useState('');
   const [swallowVictimId, setSwallowVictimId] = useState('');
   const [swallowAcid, setSwallowAcid] = useState('3d6');
@@ -100,7 +131,20 @@ export const DmToolboxModal: React.FC = () => {
     setLairEnabled(Boolean(combat.lairAction?.enabled));
     if (combat.lairAction?.name) setLairName(combat.lairAction.name);
     if (combat.lairAction?.description) setLairDesc(combat.lairAction.description);
-  }, [dmToolboxOpen, combat.lairAction?.enabled, combat.lairAction?.name, combat.lairAction?.description]);
+    if (combat.lairAction?.saveAbility !== undefined) setLairSaveAbility(combat.lairAction.saveAbility);
+    if (combat.lairAction?.saveDc !== undefined) setLairSaveDc(combat.lairAction.saveDc);
+    if (combat.lairAction?.damageExpr !== undefined) setLairDamageExpr(combat.lairAction.damageExpr);
+    if (combat.lairAction?.damageType !== undefined) setLairDamageType(combat.lairAction.damageType);
+  }, [
+    dmToolboxOpen,
+    combat.lairAction?.enabled,
+    combat.lairAction?.name,
+    combat.lairAction?.description,
+    combat.lairAction?.saveAbility,
+    combat.lairAction?.saveDc,
+    combat.lairAction?.damageExpr,
+    combat.lairAction?.damageType,
+  ]);
 
   useEffect(() => {
     if (role !== 'DM' && tab !== 'clock' && tab !== 'screen') {
@@ -166,7 +210,7 @@ export const DmToolboxModal: React.FC = () => {
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => setDmToolboxOpen(false)}
     >
       <div
@@ -410,12 +454,14 @@ export const DmToolboxModal: React.FC = () => {
                     socket.emit(
                       'room:distribute-loot',
                       { totalXp, totalGp: lootGp, totalSp: lootSp, note: lootNote },
-                      (res: { ok: boolean; recipients?: number; xpEach?: number; gpEach?: number }) => {
+                      (res: { ok: boolean; recipients?: number; xpEach?: number; gpEach?: number; error?: string }) => {
                         if (res?.ok) {
                           pushToast(
                             `💰 已向 ${res.recipients || 0} 名在线玩家发放奖励（每人 ${res.xpEach} XP / ${res.gpEach} GP）`,
                             'gold'
                           );
+                        } else {
+                          pushToast(res?.error || '奖励发放失败（请检查是否有在线玩家）', 'error');
                         }
                       }
                     );
@@ -761,14 +807,24 @@ export const DmToolboxModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() =>
-                    socket.emit('check:contested', {
-                      actorName: ctActorName,
-                      actorSkillLabel: ctActorSkill,
-                      actorBonus: ctActorBonus,
-                      opponentName: ctOppName,
-                      opponentSkillLabel: ctOppSkill,
-                      opponentBonus: ctOppBonus,
-                    })
+                    socket.emit(
+                      'check:contested',
+                      {
+                        actorName: ctActorName,
+                        actorSkillLabel: ctActorSkill,
+                        actorBonus: ctActorBonus,
+                        opponentName: ctOppName,
+                        opponentSkillLabel: ctOppSkill,
+                        opponentBonus: ctOppBonus,
+                      },
+                      (res?: { ok?: boolean; error?: string }) => {
+                        if (res && res.ok === false) {
+                          pushToast(res.error || '对抗检定发起失败', 'error');
+                        } else {
+                          pushToast(`🎲 已结算【${ctActorName}】vs【${ctOppName}】对抗检定，请查看日志`, 'gold');
+                        }
+                      }
+                    )
                   }
                   className="rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-obsidian-950 hover:bg-amber-400"
                 >
@@ -808,11 +864,76 @@ export const DmToolboxModal: React.FC = () => {
                   placeholder="巢穴动作效果说明"
                   className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-slate-200"
                 />
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-400">豁免属性（可选）</span>
+                    <select
+                      value={lairSaveAbility}
+                      onChange={(e) => setLairSaveAbility(e.target.value as AbilityKey | '')}
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-100"
+                    >
+                      <option value="">纯文本提醒</option>
+                      <option value="str">力量豁免</option>
+                      <option value="dex">敏捷豁免</option>
+                      <option value="con">体质豁免</option>
+                      <option value="int">智力豁免</option>
+                      <option value="wis">感知豁免</option>
+                      <option value="cha">魅力豁免</option>
+                    </select>
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-400">豁免 DC</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={30}
+                      disabled={!lairSaveAbility}
+                      value={lairSaveDc}
+                      onChange={(e) => setLairSaveDc(Number(e.target.value) || 15)}
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-gold-300 disabled:opacity-40"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-400">伤害公式</span>
+                    <input
+                      type="text"
+                      disabled={!lairSaveAbility}
+                      value={lairDamageExpr}
+                      onChange={(e) => setLairDamageExpr(e.target.value)}
+                      placeholder="如 3d6"
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 font-mono text-rose-200 disabled:opacity-40"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-400">伤害类型</span>
+                    <input
+                      type="text"
+                      disabled={!lairSaveAbility}
+                      value={lairDamageType}
+                      onChange={(e) => setLairDamageType(e.target.value)}
+                      placeholder="火焰/钝击/毒素"
+                      className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-slate-200 disabled:opacity-40"
+                    />
+                  </label>
+                </div>
                 <button
                   type="button"
                   onClick={() => {
                     socket.emit('combat:set-lair-action', {
-                      lairAction: { enabled: lairEnabled, name: lairName, description: lairDesc },
+                      lairAction: {
+                        enabled: lairEnabled,
+                        name: lairName,
+                        description: lairDesc,
+                        ...(lairSaveAbility
+                          ? {
+                              saveAbility: lairSaveAbility,
+                              saveDc: lairSaveDc,
+                              damageExpr: lairDamageExpr.trim() || undefined,
+                              damageType: lairDamageType.trim() || '火焰',
+                              saveHalfOnSuccess: true,
+                            }
+                          : {}),
+                      },
                     });
                     pushToast(lairEnabled ? `🌋 已启用巢穴动作【${lairName}】` : '已关闭巢穴动作', 'gold');
                   }}
@@ -1011,18 +1132,23 @@ export const DmToolboxModal: React.FC = () => {
                       min={5}
                       max={100}
                       step={5}
-                      value={Math.round((ambientAudio.volume ?? 0.35) * 100)}
-                      onChange={(e) =>
-                        socket.emit('room:update-audio', {
-                          presetId: ambientAudio.presetId,
-                          playing: ambientAudio.playing,
-                          volume: Number(e.target.value) / 100,
-                        })
-                      }
+                      value={localVolPct}
+                      onChange={(e) => {
+                        const pct = Number(e.target.value);
+                        setLocalVolPct(pct);
+                        if (audioVolTimerRef.current) window.clearTimeout(audioVolTimerRef.current);
+                        audioVolTimerRef.current = window.setTimeout(() => {
+                          socket.emit('room:update-audio', {
+                            presetId: ambientAudio.presetId,
+                            playing: ambientAudio.playing,
+                            volume: pct / 100,
+                          });
+                        }, 150);
+                      }}
                       className="flex-1 accent-purple-400"
                     />
                     <span className="w-10 text-right font-mono text-purple-200">
-                      {Math.round((ambientAudio.volume ?? 0.35) * 100)}%
+                      {localVolPct}%
                     </span>
                   </div>
                 )}

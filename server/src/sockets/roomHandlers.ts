@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import {
   calcAbilityMod,
+  calcPassivePerception5e,
   calcProficiencyBonus,
   computeConcentrationDc,
   computeEquipmentDerivedStats5e,
@@ -16,11 +18,12 @@ import {
   type RoomHouseRules,
   type RoomSnapshotExport,
 } from '@dnd-vtt/shared';
-import { roomManager } from '../store/roomManager.js';
+import { MAX_ACTIVE_ROOMS, MAX_MEMBERS_PER_ROOM, roomManager } from '../store/roomManager.js';
 import { sanitizeMembersForRole, sanitizeRoomForRole } from '../utils/sanitizer.js';
 import {
   allChannel,
   appendLog,
+  applyExhaustionLevelEffects,
   broadcastCombat,
   broadcastFullState,
   broadcastMap,
@@ -33,6 +36,15 @@ import {
   syncCombatantSheetTraits,
   type SocketSessionData,
 } from './helpers.js';
+
+function issueMemberSessionToken(room: { memberTokens?: Record<string, string> }, clientId: string): string {
+  if (!room.memberTokens) room.memberTokens = {};
+  const existing = room.memberTokens[clientId];
+  if (existing) return existing;
+  const tok = crypto.randomBytes(24).toString('hex');
+  room.memberTokens[clientId] = tok;
+  return tok;
+}
 
 function joinSocketRoomChannels(
   socket: Socket,
@@ -52,6 +64,9 @@ function joinSocketRoomChannels(
   socket.data = { roomCode, clientId, nickname, role } satisfies SocketSessionData;
 }
 
+// Tracks recent PL level-up quota consumption (10-min TTL) so 1-time Undo can safely refund 1 quota without abuse
+const recentLevelUpConsumes = new Map<string, number>();
+
 export function registerRoomHandlers(io: Server, socket: Socket): void {
   socket.on(
     'room:create',
@@ -63,11 +78,19 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         roomPasscode?: string;
         dmPasscode?: string;
       },
-      ack?: (res: { ok: boolean; error?: string; state?: unknown }) => void
+      ack?: (res: { ok: boolean; error?: string; state?: unknown; sessionToken?: string }) => void
     ) => {
       const nickname = (payload?.nickname || '').trim() || '地下城主';
       const role: MemberRole = payload?.role === 'PL' ? 'PL' : 'DM';
       const clientId = (payload?.clientId || '').trim() || socket.id;
+
+      if (!roomManager.canCreateRoom()) {
+        ack?.({
+          ok: false,
+          error: `当前服务器活跃房间已达上限（${MAX_ACTIVE_ROOMS}），请稍后再试或加入已有房间`,
+        });
+        return;
+      }
 
       const room = roomManager.createRoom();
       if (role === 'DM') {
@@ -78,6 +101,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       if (cleanRoomPass) room.roomPasscode = cleanRoomPass;
       if (cleanDmPass) room.dmPasscode = cleanDmPass;
 
+      const sessionToken = issueMemberSessionToken(room, clientId);
       room.members[clientId] = {
         clientId,
         socketId: socket.id,
@@ -88,8 +112,8 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
       joinSocketRoomChannels(socket, room.roomCode, role, clientId, nickname);
       roomManager.markDirty(room.roomCode);
-      const state = sanitizeRoomForRole(room, role);
-      ack?.({ ok: true, state });
+      const state = sanitizeRoomForRole(room, role, clientId);
+      ack?.({ ok: true, state, sessionToken });
       broadcastMembers(io, room);
     }
   );
@@ -102,6 +126,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         nickname: string;
         role: MemberRole;
         clientId: string;
+        sessionToken?: string;
         roomPasscode?: string;
         dmPasscode?: string;
       },
@@ -111,6 +136,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         needRoomPasscode?: boolean;
         needDmPasscode?: boolean;
         state?: unknown;
+        sessionToken?: string;
       }) => void
     ) => {
       const code = (payload?.roomCode || '').trim().toUpperCase();
@@ -125,10 +151,36 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
 
       const existing = room.members[clientId];
+      const expectedToken = room.memberTokens?.[clientId];
+      const providedToken = (payload?.sessionToken || '').trim();
+      const hasValidToken = Boolean(expectedToken && providedToken && providedToken === expectedToken);
+      const providedRoomPass = (payload?.roomPasscode || '').trim();
+      const providedDmPass = (payload?.dmPasscode || '').trim();
 
-      // Room passcode check for new members
-      if (room.roomPasscode && !existing) {
-        if ((payload?.roomPasscode || '').trim() !== room.roomPasscode) {
+      // Prevent spoofing an existing member's clientId to bypass roomPasscode or hijack DM session!
+      if (existing && expectedToken && !hasValidToken) {
+        if (role === 'DM' || existing.role === 'DM') {
+          if (!room.dmPasscode || providedDmPass !== room.dmPasscode) {
+            ack?.({
+              ok: false,
+              needDmPasscode: true,
+              error: 'DM 会话凭证校验失败（防止冒充 DM），请输入联席 DM 口令或以「PL 冒险玩家」身份加入',
+            });
+            return;
+          }
+        } else if (room.roomPasscode && providedRoomPass !== room.roomPasscode) {
+          ack?.({
+            ok: false,
+            needRoomPasscode: true,
+            error: '该房间已设置加入密码，请输入正确的房间密码',
+          });
+          return;
+        }
+      }
+
+      // Room passcode check for new members (or unauthenticated rejoins)
+      if (room.roomPasscode && !hasValidToken) {
+        if (providedRoomPass !== room.roomPasscode) {
           ack?.({
             ok: false,
             needRoomPasscode: true,
@@ -139,8 +191,9 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
 
       // DM role lock check (prevents accidental/unauthorized DM spoiler access)
-      if (role === 'DM' && room.dmClientId && room.dmClientId !== clientId && existing?.role !== 'DM') {
-        const providedDmPass = (payload?.dmPasscode || '').trim();
+      const isAuthorizedReturningDm =
+        hasValidToken && (room.dmClientId === clientId || existing?.role === 'DM');
+      if (role === 'DM' && room.dmClientId && !isAuthorizedReturningDm) {
         if (!room.dmPasscode || providedDmPass !== room.dmPasscode) {
           ack?.({
             ok: false,
@@ -157,6 +210,32 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         room.dmClientId = clientId;
       }
 
+      // Enforce max members per room for brand-new members (returning members may always rejoin!)
+      if (!existing && Object.keys(room.members).length >= MAX_MEMBERS_PER_ROOM) {
+        ack?.({
+          ok: false,
+          error: `该房间人数已达上限（最多 ${MAX_MEMBERS_PER_ROOM} 人），无法加入`,
+        });
+        return;
+      }
+
+      // Multi-tab takeover guard: cleanly detach any older open socket using the same clientId
+      if (existing?.socketId && existing.socketId !== socket.id) {
+        const oldSock = io.sockets?.sockets?.get(existing.socketId);
+        if (oldSock) {
+          oldSock.emit('room:replaced', {
+            reason: '你已在另一标签页重新进入该房间，当前标签页已安全断开同步。',
+          });
+          oldSock.leave(allChannel(room.roomCode));
+          oldSock.leave(plChannel(room.roomCode));
+          oldSock.leave(dmChannel(room.roomCode));
+          const oldData = oldSock.data as SocketSessionData;
+          oldData.roomCode = undefined;
+        }
+      }
+
+      const sessionToken = issueMemberSessionToken(room, clientId);
+
       room.members[clientId] = {
         clientId,
         socketId: socket.id,
@@ -170,8 +249,8 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
       joinSocketRoomChannels(socket, room.roomCode, role, clientId, nickname);
       roomManager.markDirty(room.roomCode);
-      const state = sanitizeRoomForRole(room, role);
-      ack?.({ ok: true, state });
+      const state = sanitizeRoomForRole(room, role, clientId);
+      ack?.({ ok: true, state, sessionToken });
 
       broadcastMembers(io, room);
       if (!existing) {
@@ -187,6 +266,24 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
     }
   );
+
+  socket.on('room:leave', () => {
+    const data = socket.data as SocketSessionData;
+    if (!data?.roomCode || !data?.clientId) return;
+    const room = roomManager.getRoom(data.roomCode);
+    socket.leave(allChannel(data.roomCode));
+    socket.leave(dmChannel(data.roomCode));
+    socket.leave(plChannel(data.roomCode));
+    if (room) {
+      const member = room.members[data.clientId];
+      if (member && member.socketId === socket.id) {
+        member.online = false;
+        member.socketId = '';
+        broadcastMembers(io, room);
+      }
+    }
+    socket.data = {};
+  });
 
   // DM-only room security settings (toggle DM lock, set/clear room passcode & co-DM passcode)
   socket.on(
@@ -241,8 +338,13 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     if (!member) return;
 
     const prevHp = member.characterSummary?.hp;
+    const diyAllowed =
+      session.role === 'DM' ||
+      Boolean(room.houseRules?.allowAllPlDiy) ||
+      (room.houseRules?.plDiyAllowedClientIds || []).includes(session.clientId);
+    const inActiveCombat = room.combat.activeTurnIndex >= 0;
+
     member.characterSummary = summary;
-    broadcastMembers(io, room);
 
     // Sync matching PC combatant in initiative tracker if present
     let combatChanged = false;
@@ -250,61 +352,92 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       if (c.ownerClientId === session.clientId && c.type === 'pc') {
         const oldHp = c.hp ?? prevHp;
         c.name = summary.name || member.nickname;
-        c.hp = summary.hp;
-        c.maxHp = summary.maxHp;
-        c.tempHp = summary.tempHp;
+        // During active combat (when not in DIY free-edit mode), server combatant HP/TempHP/DeathSaves/Conditions
+        // are authoritative so stale client packets (e.g. spending a slot or reconnecting after taking damage) NEVER revert HP!
+        if (!inActiveCombat || diyAllowed) {
+          c.hp = summary.hp;
+          c.maxHp = summary.maxHp;
+          c.tempHp = summary.tempHp;
+          if (summary.exhaustion !== undefined && summary.exhaustion !== (c.exhaustion ?? 0)) {
+            applyExhaustionLevelEffects(io, room, c, summary.exhaustion);
+          }
+          if (summary.deathSaves !== undefined) c.deathSaves = { ...summary.deathSaves };
+        } else {
+          // Keep member.characterSummary mirrored to server-authoritative combatant HP/TempHP/DeathSaves
+          if (c.hp !== undefined) member.characterSummary.hp = c.hp;
+          if (c.maxHp !== undefined) member.characterSummary.maxHp = c.maxHp;
+          if (c.tempHp !== undefined) member.characterSummary.tempHp = c.tempHp;
+          if (c.deathSaves !== undefined) member.characterSummary.deathSaves = { ...c.deathSaves };
+          if (c.exhaustion !== undefined) member.characterSummary.exhaustion = c.exhaustion;
+        }
         c.ac = summary.ac;
         if (summary.tempAcBonus !== undefined) c.tempAcBonus = summary.tempAcBonus;
         if (summary.hasEvasion !== undefined) c.hasEvasion = summary.hasEvasion;
         if (summary.meleeReachFt !== undefined) c.meleeReachFt = summary.meleeReachFt;
         if (summary.resistances !== undefined) {
-          // V24: Preserve DM-granted resistances on live combatant instead of wiping them
-          c.resistances = Array.from(new Set([...(c.resistances || []), ...summary.resistances]));
+          // Replace combatant innate/gear resistances directly (DM-granted resistances live in customBuffs!)
+          c.resistances = Array.from(new Set(summary.resistances));
         }
         if (summary.immunities !== undefined) {
-          c.immunities = Array.from(new Set([...(c.immunities || []), ...summary.immunities]));
+          c.immunities = Array.from(new Set(summary.immunities));
         }
         if (summary.vulnerabilities !== undefined) {
-          c.vulnerabilities = Array.from(new Set([...(c.vulnerabilities || []), ...summary.vulnerabilities]));
+          c.vulnerabilities = Array.from(new Set(summary.vulnerabilities));
         }
-        if (summary.exhaustion !== undefined) c.exhaustion = summary.exhaustion;
         if (summary.cover !== undefined) c.cover = summary.cover;
         if (summary.concentrationSpell !== undefined) c.concentrationSpell = summary.concentrationSpell;
-        if (summary.deathSaves !== undefined) c.deathSaves = { ...summary.deathSaves };
         c.initBonus = summary.initBonus;
         if (summary.speed && c.turnEconomy && !c.wildShapeForm) {
-          c.turnEconomy.maxMovement = summary.speed;
+          const encPen = room.houseRules.encumbranceSpeedPenalty
+            ? Math.max(0, summary.encumbranceSpeedPenaltyFt || 0)
+            : 0;
+          const effSpeed = encPen >= 25 ? 5 : Math.max(5, summary.speed - encPen);
+          c.turnEconomy.maxMovement = effSpeed;
         }
-        c.healthTier = computeHealthTier(summary.hp, summary.maxHp);
+        c.healthTier = computeHealthTier(c.hp ?? summary.hp, c.maxHp ?? summary.maxHp);
 
         // 5e Waking Up Rule: if PC wakes up from 0 HP during their own active turn, restore turn movement so they can stand up from Prone & act!
         const activeCmb =
           room.combat.activeTurnIndex >= 0
             ? room.combat.combatants[room.combat.activeTurnIndex]
             : undefined;
-        if (oldHp === 0 && summary.hp > 0 && activeCmb?.id === c.id && c.turnEconomy && c.turnEconomy.movementRemaining === 0) {
+        const effectiveHp = c.hp ?? summary.hp;
+        if (oldHp === 0 && effectiveHp > 0 && activeCmb?.id === c.id && c.turnEconomy && c.turnEconomy.movementRemaining === 0) {
           c.turnEconomy.movementRemaining = c.turnEconomy.maxMovement;
         }
 
         const wasConc = c.conditions.includes('专注');
-        const condSet = new Set<ConditionTag>(
-          Array.isArray(summary.conditions)
-            ? (summary.conditions as ConditionTag[])
-            : c.conditions
-        );
+        let condSet: Set<ConditionTag>;
+        if (!inActiveCombat || diyAllowed) {
+          condSet = new Set<ConditionTag>(
+            Array.isArray(summary.conditions)
+              ? (summary.conditions as ConditionTag[])
+              : c.conditions
+          );
+        } else {
+          // In active combat, preserve server-authoritative combat conditions (麻痹/昏迷/倒地/中毒 etc.),
+          // while still allowing self-managed 专注 & 狂暴 toggles from player actions!
+          condSet = new Set<ConditionTag>(c.conditions);
+          const clientConds = new Set<string>(summary.conditions || []);
+          if (clientConds.has('狂暴')) condSet.add('狂暴');
+          else condSet.delete('狂暴');
+        }
         if (summary.concentrating) {
           condSet.add('专注');
         } else if (summary.concentrating === false) {
           condSet.delete('专注');
         }
         c.conditions = Array.from(condSet);
+        member.characterSummary.conditions = [...c.conditions];
+        member.characterSummary.concentrating = condSet.has('专注');
         if (wasConc && !condSet.has('专注')) {
           clearConcentrationLinks(io, room, c, '已结束专注');
         }
         combatChanged = true;
 
-        // If PC was concentrating and took HP damage (and still > 0 HP), trigger Concentration Check reminder
+        // If PC was concentrating and took HP damage (out of combat or DIY edit), trigger Concentration Check reminder
         if (
+          (!inActiveCombat || diyAllowed) &&
           oldHp !== undefined &&
           summary.hp > 0 &&
           summary.hp < oldHp &&
@@ -340,6 +473,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
     }
 
+    broadcastMembers(io, room);
     if (combatChanged) {
       broadcastCombat(io, room);
     }
@@ -534,7 +668,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
 
       // Sync CharacterSummary
       const pb = next.proficiencyBonusOverride ?? calcProficiencyBonus(next.level);
-      const passivePerception = 10 + getCharacterSkillBonus5e(next, 'perception').bonus;
+      const passivePerception = calcPassivePerception5e(next);
       const initBonus = getCharacterInitBonus5e(next);
       const maxReach = Math.max(
         5,
@@ -582,10 +716,9 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         pcCombatant.tempHp = next.hp.temp;
         pcCombatant.ac = next.ac;
         pcCombatant.initBonus = initBonus;
-        pcCombatant.resistances = Array.from(
-          new Set([...(pcCombatant.resistances || []), ...eqDerived.resistances])
-        );
+        pcCombatant.resistances = Array.from(new Set(eqDerived.resistances));
         pcCombatant.meleeReachFt = maxReach;
+        syncCombatantSheetTraits(pcCombatant, next);
         pcCombatant.healthTier = computeHealthTier(next.hp.current, next.hp.max);
         // V24: Sync 0 HP / Wakeup conditions & deathSaves cleanly
         if (prevHp > 0 && next.hp.current === 0) {
@@ -667,10 +800,53 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
       }
       if (cur > 0) {
         member.levelUpQuota = cur - 1;
+        const now = Date.now();
+        recentLevelUpConsumes.set(`${room.roomCode}:${session.clientId}`, now);
+        if (recentLevelUpConsumes.size > 100) {
+          for (const [k, ts] of recentLevelUpConsumes.entries()) {
+            if (now - ts > 10 * 60 * 1000) recentLevelUpConsumes.delete(k);
+          }
+        }
         broadcastMembers(io, room);
       }
       const nextRemaining = member.levelUpQuota || 0;
       ack?.({ ok: true, remaining: nextRemaining, quota: nextRemaining });
+    }
+  );
+
+  // PL 1-time Undo Level-Up: refunds 1 quota ONLY if consumed within the last 10 minutes
+  socket.on(
+    'character:refund-level-up',
+    (arg1?: unknown, arg2?: unknown) => {
+      const ack = (
+        typeof arg1 === 'function' ? arg1 : typeof arg2 === 'function' ? arg2 : undefined
+      ) as ((res: { ok: boolean; refunded?: boolean; quota?: number }) => void) | undefined;
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx) {
+        ack?.({ ok: false });
+        return;
+      }
+      const { room, session } = ctx;
+      const key = `${room.roomCode}:${session.clientId}`;
+      const consumedAt = recentLevelUpConsumes.get(key);
+      if (!consumedAt || Date.now() - consumedAt > 10 * 60 * 1000) {
+        recentLevelUpConsumes.delete(key);
+        ack?.({ ok: true, refunded: false, quota: room.members[session.clientId]?.levelUpQuota || 0 });
+        return;
+      }
+      recentLevelUpConsumes.delete(key);
+      const member = room.members[session.clientId];
+      if (member && session.role === 'PL') {
+        member.levelUpQuota = (member.levelUpQuota || 0) + 1;
+        broadcastMembers(io, room);
+        if (member.socketId) {
+          io.to(member.socketId).emit('character:level-up-quota', {
+            quota: member.levelUpQuota,
+            delta: 1,
+          });
+        }
+      }
+      ack?.({ ok: true, refunded: true, quota: member?.levelUpQuota || 0 });
     }
   );
 
@@ -779,6 +955,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         ...room.houseRules,
         ...payload.patch,
       };
+      roomManager.markDirty(room.roomCode);
       io.to(allChannel(room.roomCode)).emit('room:house-rules-updated', {
         houseRules: room.houseRules,
       });
@@ -855,7 +1032,21 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
         ack?.({ ok: false, error: '无效的存档 JSON 格式' });
         return;
       }
-      roomManager.importSnapshot(ctx.room, payload.snapshot);
+      const res = roomManager.importSnapshot(ctx.room, payload.snapshot);
+      if (!res.ok) {
+        ack?.({ ok: false, error: res.error || '导入存档失败' });
+        return;
+      }
+      // Push restored character sheets directly to online PLs whose sheets were included in the v2 snapshot!
+      for (const cid of res.restoredMemberClientIds || []) {
+        const m = ctx.room.members[cid];
+        if (m && m.role === 'PL' && m.socketId && m.characterSheet) {
+          io.to(m.socketId).emit('dm:sheet-updated', {
+            sheet: m.characterSheet,
+            note: 'DM 导入了整房跑团存档，已恢复你的角色卡状态',
+          });
+        }
+      }
       broadcastFullState(io, ctx.room);
       ack?.({ ok: true });
     }
@@ -869,6 +1060,7 @@ export function registerRoomHandlers(io: Server, socket: Socket): void {
     const member = room.members[data.clientId];
     if (member && member.socketId === socket.id) {
       member.online = false;
+      member.socketId = '';
       broadcastMembers(io, room);
     }
   });

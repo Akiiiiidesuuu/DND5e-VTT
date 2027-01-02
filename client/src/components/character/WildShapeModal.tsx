@@ -1,4 +1,5 @@
 import React from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Footprints, Heart, Shield, Sparkles, Swords, X } from 'lucide-react';
 import {
   canDruidPickBeast5e,
@@ -20,7 +21,18 @@ export const WildShapeModal: React.FC = () => {
     findMyPcCombatantId,
     revertWildShape,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      wildShapeModalOpen: s.wildShapeModalOpen,
+      setWildShapeModalOpen: s.setWildShapeModalOpen,
+      character: s.character,
+      updateCharacter: s.updateCharacter,
+      tryConsumeMyAction: s.tryConsumeMyAction,
+      findMyPcCombatantId: s.findMyPcCombatantId,
+      revertWildShape: s.revertWildShape,
+      pushToast: s.pushToast,
+    }))
+  );
 
   if (!wildShapeModalOpen) return null;
 
@@ -66,7 +78,7 @@ export const WildShapeModal: React.FC = () => {
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => setWildShapeModalOpen(false)}
     >
       <div

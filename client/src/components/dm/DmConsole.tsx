@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowLeft,
   ArrowRight,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   SAMPLE_GOBLIN_MODULE,
+  sanitizeModulePackage5e,
   type ModuleEntity,
   type ModulePackage,
   type SceneStatus,
@@ -34,59 +36,28 @@ import { AssetDropSlot } from './AssetDropSlot';
 import { EntityStatBlockModal } from './EntityStatBlockModal';
 import { StoryFlowGraph } from './StoryFlowGraph';
 
-function normalizeModuleJson(raw: unknown): ModulePackage {
-  const obj = raw as Partial<ModulePackage>;
-  if (!obj || !Array.isArray(obj.scenes)) {
-    throw new Error('JSON 缺少 scenes 数组，不符合标准模组协议');
-  }
-  return {
-    meta: {
-      title: obj.meta?.title || '未命名模组',
-      summary: obj.meta?.summary || '',
-      levelRange: obj.meta?.levelRange || '1-3 级',
-      dmNotes: obj.meta?.dmNotes || '',
-    },
-    scenes: obj.scenes.map((s, idx) => ({
-      id: s.id || `scene-${idx + 1}`,
-      chapter: s.chapter || '章节',
-      title: s.title || `场景 ${idx + 1}`,
-      status: s.status || (idx === 0 ? 'active' : 'unvisited'),
-      readAloud: s.readAloud || '',
-      dmSecrets: s.dmSecrets || '',
-      linkedMapId: s.linkedMapId,
-      linkedEntityIds: Array.isArray(s.linkedEntityIds) ? s.linkedEntityIds : [],
-      handouts: Array.isArray(s.handouts) ? s.handouts : [],
-      branches: Array.isArray(s.branches) ? s.branches : [],
-    })),
-    maps: Array.isArray(obj.maps)
-      ? obj.maps.map((m, idx) => ({
-          id: m.id || `map-${idx + 1}`,
-          name: m.name || `地图 ${idx + 1}`,
-          imageUrl: m.imageUrl || '',
-          gridSize: m.gridSize || 64,
-          presetTokens: Array.isArray(m.presetTokens) ? m.presetTokens : [],
-        }))
-      : [],
-    entities: Array.isArray(obj.entities)
-      ? obj.entities.map((e, idx) => ({
-          id: e.id || `ent-${idx + 1}`,
-          name: e.name || `实体 ${idx + 1}`,
-          role: e.role === 'NPC' ? 'NPC' : 'Monster',
-          hp: Number(e.hp) || 10,
-          ac: Number(e.ac) || 12,
-          initBonus: Number(e.initBonus) || 0,
-          actions: e.actions || '',
-          personality: e.personality || '',
-          avatar: e.avatar || '',
-          ...(e.statBlock ? { statBlock: e.statBlock } : {}),
-        }))
-      : [],
-  };
-}
-
 export const DmConsole: React.FC = () => {
-  const { role, module, activeSceneId, setActiveTab, setRequestCheckModalOpen, pushToast } =
-    useVttStore();
+  const {
+    role,
+    module,
+    activeSceneId,
+    setActiveTab,
+    setRequestCheckModalOpen,
+    saveStatus,
+    lastSavedAt,
+    pushToast,
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      module: s.module,
+      activeSceneId: s.activeSceneId,
+      setActiveTab: s.setActiveTab,
+      setRequestCheckModalOpen: s.setRequestCheckModalOpen,
+      saveStatus: s.saveStatus,
+      lastSavedAt: s.lastSavedAt,
+      pushToast: s.pushToast,
+    }))
+  );
   const socket = getSocket();
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -162,25 +133,74 @@ export const DmConsole: React.FC = () => {
     return null;
   }
 
+  const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingModRef = useRef<{ mod: ModulePackage; activeId: string | null } | null>(null);
+
+  const flushPendingModulePush = () => {
+    if (pushTimerRef.current) {
+      clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    if (pendingModRef.current) {
+      const pending = pendingModRef.current;
+      pendingModRef.current = null;
+      socket.emit('dm:module-set', {
+        module: pending.mod,
+        activeSceneId: pending.activeId,
+      });
+    }
+  };
+
+  useEffect(() => {
+    window.addEventListener('beforeunload', flushPendingModulePush);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingModulePush);
+      flushPendingModulePush();
+    };
+  }, []);
+
   const pushModuleToServer = (nextMod: ModulePackage, nextActiveId?: string | null) => {
+    pendingModRef.current = null;
+    if (pushTimerRef.current) {
+      clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
     socket.emit('dm:module-set', {
       module: nextMod,
       activeSceneId: nextActiveId !== undefined ? nextActiveId : activeSceneId,
     });
   };
 
-  const handleLoadSample = () => {
+  const handleLoadSample = async () => {
+    if (module) {
+      const ok = await useVttStore.getState().requestConfirm({
+        title: '覆盖当前模组？',
+        message: `载入示例模组将覆盖当前正在运行的《${module.meta.title}》（包含现场绑定的地图与笔记），建议先导出备份。确定继续吗？`,
+        confirmLabel: '确认覆盖载入',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     const cloned = JSON.parse(JSON.stringify(SAMPLE_GOBLIN_MODULE)) as ModulePackage;
     pushModuleToServer(cloned, cloned.scenes[0]?.id || null);
     setSelectedSceneId(cloned.scenes[0]?.id || null);
     pushToast('已载入示例模组《翡翠林道伏击战》！可立即测试一键切图、朗读与拉先攻', 'gold');
   };
 
-  const handleLoadLocalDraft = () => {
+  const handleLoadLocalDraft = async () => {
     const draft = loadSavedDmModule();
     if (!draft) {
       pushToast('本地暂无已保存的模组草稿', 'warn');
       return;
+    }
+    if (module) {
+      const ok = await useVttStore.getState().requestConfirm({
+        title: '用本地草稿覆盖当前模组？',
+        message: `确定要用本地草稿《${draft.meta.title}》覆盖当前运行模组《${module.meta.title}》吗？（注：本地草稿不含超大图，完整还原请导入导出的 JSON）`,
+        confirmLabel: '确认恢复草稿',
+        tone: 'danger',
+      });
+      if (!ok) return;
     }
     pushModuleToServer(draft, draft.scenes[0]?.id || null);
     setSelectedSceneId(draft.scenes[0]?.id || null);
@@ -192,7 +212,16 @@ export const DmConsole: React.FC = () => {
     e.target.value = '';
     if (!file) return;
     try {
-      const parsed = normalizeModuleJson(JSON.parse(await file.text()));
+      const parsed = sanitizeModulePackage5e(JSON.parse(await file.text()));
+      if (module) {
+        const ok = await useVttStore.getState().requestConfirm({
+          title: '覆盖当前模组？',
+          message: `确定要用导入的《${parsed.meta.title}》覆盖当前房间模组《${module.meta.title}》吗？`,
+          confirmLabel: '确认覆盖导入',
+          tone: 'danger',
+        });
+        if (!ok) return;
+      }
       pushModuleToServer(parsed, parsed.scenes[0]?.id || null);
       setSelectedSceneId(parsed.scenes[0]?.id || null);
       pushToast(`模组《${parsed.meta.title}》导入成功！`, 'gold');
@@ -225,7 +254,13 @@ export const DmConsole: React.FC = () => {
       ...module,
       scenes: module.scenes.map((s) => (s.id === currentScene.id ? { ...s, ...patch } : s)),
     };
-    pushModuleToServer(nextMod);
+    // Update local UI immediately and debounce server sync by 500ms (flushed on unmount / beforeunload!)
+    useVttStore.setState({ module: nextMod, saveStatus: 'saving' });
+    pendingModRef.current = { mod: nextMod, activeId: activeSceneId };
+    if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+    pushTimerRef.current = setTimeout(() => {
+      flushPendingModulePush();
+    }, 500);
   };
 
   const handleBindMapImage = (mapId: string, dataUrl: string) => {
@@ -317,6 +352,25 @@ export const DmConsole: React.FC = () => {
               推荐等级 {module.meta.levelRange}
             </span>
           )}
+          {module && (
+            <span
+              className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                saveStatus === 'error'
+                  ? 'border-rose-500/60 bg-crimson-950/50 text-rose-200'
+                  : saveStatus === 'saving'
+                    ? 'border-amber-500/50 bg-amber-950/40 text-amber-200'
+                    : 'border-obsidian-700 bg-obsidian-950 text-slate-400'
+              }`}
+            >
+              {saveStatus === 'error'
+                ? '⚠️ 本地缓存失败'
+                : saveStatus === 'saving'
+                  ? '⏳ 同步中…'
+                  : lastSavedAt
+                    ? `✓ 已保存 ${new Date(lastSavedAt).toTimeString().slice(0, 5)}`
+                    : '✓ 自动同步'}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -333,7 +387,7 @@ export const DmConsole: React.FC = () => {
             onClick={() => fileRef.current?.click()}
             className="inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-gold-500/15 px-2.5 py-1.5 font-semibold text-gold-300 hover:bg-gold-500/25"
           >
-            <Download className="h-3.5 w-3.5" />
+            <Upload className="h-3.5 w-3.5" />
             导入模组 JSON
           </button>
           <input
@@ -349,7 +403,7 @@ export const DmConsole: React.FC = () => {
               onClick={handleExportJson}
               className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-850 px-2.5 py-1.5 text-slate-200 hover:border-gold-500/40 hover:text-gold-300"
             >
-              <Upload className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5" />
               导出模组 JSON
             </button>
           )}

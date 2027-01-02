@@ -1,5 +1,5 @@
-import React from 'react';
-import { Flame, Heart, MapPin, Shield, Skull, Sparkles, Swords, X, Zap } from 'lucide-react';
+import React, { useState } from 'react';
+import { Dices, EyeOff, Flame, Heart, MapPin, Shield, Skull, Sparkles, Swords, X, Zap } from 'lucide-react';
 import {
   ABILITY_LIST,
   buildStatBlockFromEntity,
@@ -17,7 +17,9 @@ interface EntityStatBlockModalProps {
 }
 
 export const EntityStatBlockModal: React.FC<EntityStatBlockModalProps> = ({ entity, onClose }) => {
-  const { pushToast } = useVttStore();
+  const pushToast = useVttStore((s) => s.pushToast);
+  const rollDice = useVttStore((s) => s.rollDice);
+  const [secretRoll, setSecretRoll] = useState(false);
   const socket = getSocket();
 
   if (!entity) return null;
@@ -120,13 +122,28 @@ export const EntityStatBlockModal: React.FC<EntityStatBlockModalProps> = ({ enti
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-obsidian-700 bg-obsidian-900 p-1.5 text-slate-400 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSecretRoll((v) => !v)}
+              title="开启后从数据卡快捷掷出的检定与伤害仅 DM 可见"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                secretRoll
+                  ? 'border-purple-400 bg-purple-500/25 text-purple-200'
+                  : 'border-obsidian-700 bg-obsidian-900 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <EyeOff className="h-3 w-3" />
+              {secretRoll ? '暗骰：开' : '暗骰'}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-obsidian-700 bg-obsidian-900 p-1.5 text-slate-400 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Statblock Content */}
@@ -290,9 +307,24 @@ export const EntityStatBlockModal: React.FC<EntityStatBlockModalProps> = ({ enti
                         </span>
                       )}
                       {act.attackBonus !== undefined && (
-                        <span className="rounded border border-sky-500/40 bg-sky-950/50 px-1.5 py-0.5 text-sky-200">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            rollDice({
+                              expression: `1d20${formatSigned(act.attackBonus!)}`,
+                              label: `${act.name} · 命中检定`,
+                              senderOverride: entity.name,
+                              isSecret: secretRoll,
+                              consumeInspiration: false,
+                              meta: { isAttack: true },
+                            })
+                          }
+                          title="一键掷出该动作命中检定"
+                          className="inline-flex items-center gap-1 rounded border border-sky-400/60 bg-sky-950/70 px-1.5 py-0.5 font-bold text-sky-200 hover:bg-sky-800/70"
+                        >
+                          <Dices className="h-2.5 w-2.5" />
                           命中 {formatSigned(act.attackBonus)}
-                        </span>
+                        </button>
                       )}
                       {act.saveDc && (
                         <span className="rounded border border-purple-500/40 bg-purple-950/50 px-1.5 py-0.5 text-purple-200">
@@ -300,10 +332,37 @@ export const EntityStatBlockModal: React.FC<EntityStatBlockModalProps> = ({ enti
                         </span>
                       )}
                       {act.damageExpr && (
-                        <span className="rounded border border-rose-500/40 bg-crimson-950/50 px-1.5 py-0.5 text-rose-200">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await rollDice({
+                              expression: act.damageExpr!,
+                              label: `${act.name} · ${act.damageType || '物理'}伤害`,
+                              advantage: 'normal',
+                              senderOverride: entity.name,
+                              isSecret: secretRoll,
+                              consumeInspiration: false,
+                              meta: { damageType: act.damageType || '物理' },
+                            });
+                            if (act.bonusDamageExpr) {
+                              await rollDice({
+                                expression: act.bonusDamageExpr,
+                                label: `${act.name} · 附加${act.bonusDamageType || ''}伤害`,
+                                advantage: 'normal',
+                                senderOverride: entity.name,
+                                isSecret: secretRoll,
+                                consumeInspiration: false,
+                                meta: { damageType: act.bonusDamageType },
+                              });
+                            }
+                          }}
+                          title="一键掷出该动作伤害"
+                          className="inline-flex items-center gap-1 rounded border border-rose-400/60 bg-crimson-950/70 px-1.5 py-0.5 font-bold text-rose-200 hover:bg-crimson-800/70"
+                        >
+                          <Dices className="h-2.5 w-2.5" />
                           {act.damageExpr}
                           {act.bonusDamageExpr ? `+${act.bonusDamageExpr}` : ''} {act.damageType || ''}
-                        </span>
+                        </button>
                       )}
                     </div>
                   </div>

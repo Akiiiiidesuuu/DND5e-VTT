@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { EyeOff, ScrollText, Send } from 'lucide-react';
+import { EyeOff, Lock, ScrollText, Send } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 
@@ -13,10 +14,20 @@ export const DiceComposer: React.FC = () => {
     rollDice,
     publishedHandouts,
     setHandoutHistoryOpen,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      defaultAdvantage: s.defaultAdvantage,
+      setDefaultAdvantage: s.setDefaultAdvantage,
+      rollDice: s.rollDice,
+      publishedHandouts: s.publishedHandouts,
+      setHandoutHistoryOpen: s.setHandoutHistoryOpen,
+    }))
+  );
   const [input, setInput] = useState('');
   const [modifier, setModifier] = useState(0);
   const [secretMode, setSecretMode] = useState(false);
+  const [privateMode, setPrivateMode] = useState(false);
 
   const handleQuickDie = (sides: number) => {
     const expr =
@@ -28,6 +39,7 @@ export const DiceComposer: React.FC = () => {
       label: `快捷 d${sides}`,
       advantage: sides === 20 ? defaultAdvantage : 'normal',
       isSecret: role === 'DM' && secretMode,
+      isPrivate: role === 'PL' && privateMode,
     });
   };
 
@@ -38,6 +50,7 @@ export const DiceComposer: React.FC = () => {
     getSocket().emit('chat:send', {
       text,
       defaultAdvantage,
+      isPrivate: role === 'PL' && privateMode,
     });
     setInput('');
   };
@@ -94,7 +107,7 @@ export const DiceComposer: React.FC = () => {
             onChange={(e) => setModifier(parseInt(e.target.value || '0', 10) || 0)}
             className="w-12 rounded-md border border-obsidian-700 bg-obsidian-950 px-1.5 py-0.5 text-center font-mono text-xs text-gold-300 focus:border-gold-500 focus:outline-none"
           />
-          {role === 'DM' && (
+          {role === 'DM' ? (
             <button
               type="button"
               onClick={() => setSecretMode(!secretMode)}
@@ -107,6 +120,20 @@ export const DiceComposer: React.FC = () => {
             >
               <EyeOff className="h-3 w-3" />
               暗骰
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setPrivateMode(!privateMode)}
+              title="开启后掷骰与发言仅你与 DM 可见（也可使用 /pr 指令）"
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                privateMode
+                  ? 'border-indigo-400 bg-indigo-500/25 text-indigo-200'
+                  : 'border-obsidian-700 bg-obsidian-950 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Lock className="h-3 w-3" />
+              密骰
             </button>
           )}
         </div>
@@ -149,7 +176,13 @@ export const DiceComposer: React.FC = () => {
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder={role === 'DM' ? '/r 2d6+3 挥砍 或 /gm 1d20 暗骰' : '/r 2d6+3 挥砍伤害 或聊天...'}
+          placeholder={
+            role === 'DM'
+              ? '/r 2d20kh1+5 或 /gm 1d20 暗骰'
+              : privateMode
+                ? '密语/密骰给 DM（如 /pr 1d20+4 潜行）...'
+                : '/r 1d8[挥砍]+1d6[火焰] 或 /pr 密骰...'
+          }
           className="min-w-0 flex-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-gold-500 focus:outline-none"
         />
         <button

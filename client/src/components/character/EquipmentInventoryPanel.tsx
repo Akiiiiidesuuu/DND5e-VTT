@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Backpack, BookOpen, Plus, ScrollText, Search, Shield, Sparkles, Swords, Trash2 } from 'lucide-react';
 import {
   computeEncumbrance5e,
@@ -48,7 +49,23 @@ export const EquipmentInventoryPanel: React.FC = () => {
     updateCharacter,
     rollDice,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      character: s.character,
+      houseRules: s.houseRules,
+      canPlFreeEdit: s.canPlFreeEdit,
+      addInventoryItem: s.addInventoryItem,
+      removeInventoryItem: s.removeInventoryItem,
+      consumeInventoryItem: s.consumeInventoryItem,
+      toggleEquipItem: s.toggleEquipItem,
+      toggleAttuneItem: s.toggleAttuneItem,
+      toggleWeaponGrip: s.toggleWeaponGrip,
+      toggleFinesseAbility: s.toggleFinesseAbility,
+      updateCharacter: s.updateCharacter,
+      rollDice: s.rollDice,
+      pushToast: s.pushToast,
+    }))
+  );
   const freeEditAllowed = canPlFreeEdit();
 
   const [equipPickerOpen, setEquipPickerOpen] = useState(false);

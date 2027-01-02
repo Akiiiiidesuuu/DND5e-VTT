@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, Crown, Dices, Lock, PlayCircle, Shield, Sparkles, Swords, Users } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import type { MemberRole } from '@dnd-vtt/shared';
-import { useVttStore } from '../stores/useVttStore';
+import { getStoredRoomAuth, useVttStore } from '../stores/useVttStore';
 
 export const LobbyPage: React.FC = () => {
   const {
@@ -11,7 +12,16 @@ export const LobbyPage: React.FC = () => {
     connected,
     nickname: savedName,
     role: savedRole,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      createRoom: s.createRoom,
+      joinRoom: s.joinRoom,
+      startDemoSession: s.startDemoSession,
+      connected: s.connected,
+      nickname: s.nickname,
+      role: s.role,
+    }))
+  );
 
   const [mode, setMode] = useState<'create' | 'join'>('create');
   const [roomCode, setRoomCode] = useState('');
@@ -27,9 +37,11 @@ export const LobbyPage: React.FC = () => {
     const params = new URLSearchParams(window.location.search);
     const urlRoom = params.get('room');
     if (urlRoom) {
+      const code = urlRoom.toUpperCase();
       setMode('join');
-      setRoomCode(urlRoom.toUpperCase());
-      setRole('PL');
+      setRoomCode(code);
+      const storedAuth = getStoredRoomAuth(code);
+      setRole(storedAuth?.role === 'DM' ? 'DM' : 'PL');
     }
   }, []);
 

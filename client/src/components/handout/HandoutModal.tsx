@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, BellRing, Dices, ScrollText, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   calcAbilityMod,
   calcProficiencyBonus,
@@ -37,6 +38,7 @@ export const HandoutAndOverlays: React.FC = () => {
     setHandoutHistoryOpen,
     publishedHandouts,
     concentrationPrompt,
+    concentrationPrompts,
     setConcentrationPrompt,
     pendingCheckRequests,
     dismissCheckRequest,
@@ -52,16 +54,79 @@ export const HandoutAndOverlays: React.FC = () => {
     battleMap,
     updateCharacter,
     rollDice,
-    triggerClassResource,
-    toasts,
-    dismissToast,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      activeHandout: s.activeHandout,
+      setActiveHandout: s.setActiveHandout,
+      handoutHistoryOpen: s.handoutHistoryOpen,
+      setHandoutHistoryOpen: s.setHandoutHistoryOpen,
+      publishedHandouts: s.publishedHandouts,
+      concentrationPrompt: s.concentrationPrompt,
+      concentrationPrompts: s.concentrationPrompts,
+      setConcentrationPrompt: s.setConcentrationPrompt,
+      pendingCheckRequests: s.pendingCheckRequests,
+      dismissCheckRequest: s.dismissCheckRequest,
+      neutralProvocations: s.neutralProvocations,
+      dismissNeutralProvocation: s.dismissNeutralProvocation,
+      trapPrompts: s.trapPrompts,
+      dismissTrapPrompt: s.dismissTrapPrompt,
+      turnBannerText: s.turnBannerText,
+      setTurnBannerText: s.setTurnBannerText,
+      character: s.character,
+      clientId: s.clientId,
+      combat: s.combat,
+      battleMap: s.battleMap,
+      updateCharacter: s.updateCharacter,
+      rollDice: s.rollDice,
+      pushToast: s.pushToast,
+    }))
+  );
+
+  const [handoutImgFailed, setHandoutImgFailed] = useState(false);
+  useEffect(() => {
+    setHandoutImgFailed(false);
+  }, [activeHandout?.id, activeHandout?.imageUrl]);
 
   const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
 
   const handleRollConcentration = () => {
     if (!concentrationPrompt) return;
+    // Support BOTH DM resolving Monster/NPC concentration saves AND PL resolving their own PC!
+    const monsterTarget =
+      !concentrationPrompt.targetClientId && concentrationPrompt.combatantId
+        ? combat.combatants.find((c) => c.id === concentrationPrompt.combatantId && c.type !== 'pc')
+        : undefined;
+
+    if (monsterTarget) {
+      const sb = monsterTarget.statBlock;
+      const conSave =
+        sb?.savingThrows?.con ??
+        (sb?.abilities?.con !== undefined ? calcAbilityMod(sb.abilities.con) : 0);
+      const bb = computeBlessBaneRollModifier5e(monsterTarget.conditions);
+      const buff = evaluateCustomBuffModifiers5e(monsterTarget.customBuffs);
+      const hasAdv = buff.saveAdvantage === 'advantage';
+      const hasDis = (monsterTarget.exhaustion || 0) >= 3 || buff.saveAdvantage === 'disadvantage';
+      const advMode: AdvantageMode =
+        hasAdv && !hasDis ? 'advantage' : hasDis && !hasAdv ? 'disadvantage' : 'normal';
+      rollDice({
+        expression: `1d20${formatSigned(conSave)}${bb.exprSuffix}${buff.saveExprSuffix}`,
+        label: `专注体质豁免 (DC ${concentrationPrompt.dc})`,
+        advantage: advMode,
+        senderOverride: monsterTarget.name,
+        consumeInspiration: false,
+        meta: {
+          dcTarget: concentrationPrompt.dc,
+          targetCombatantId: monsterTarget.id,
+          isConcentrationSave: true,
+          saveAbility: 'con',
+        },
+      });
+      setConcentrationPrompt(null);
+      return;
+    }
+
     const bonus = getCharacterSaveBonus5e(character, 'con').bonus;
     const bb = computeBlessBaneRollModifier5e(character.conditions);
     const buff = evaluateCustomBuffModifiers5e(character.customBuffs);
@@ -84,6 +149,7 @@ export const HandoutAndOverlays: React.FC = () => {
       meta: {
         dcTarget: concentrationPrompt.dc,
         targetClientId: clientId,
+        targetCombatantId: concentrationPrompt.combatantId,
         isConcentrationSave: true,
         saveAbility: 'con',
       },
@@ -274,21 +340,86 @@ export const HandoutAndOverlays: React.FC = () => {
     dismissCheckRequest(req.id);
   };
 
+  const hasTopOverlays =
+    Boolean(turnBannerText) ||
+    pendingCheckRequests.length > 0 ||
+    Boolean(concentrationPrompt) ||
+    (role === 'DM' && (neutralProvocations.length > 0 || trapPrompts.length > 0));
+
   return (
     <>
-      {/* Turn Start Banner */}
-      {turnBannerText && (
-        <div
-          onClick={() => setTurnBannerText(null)}
-          className="animate-turn-banner fixed left-1/2 top-4 z-40 cursor-pointer rounded-2xl border-2 border-gold-400 bg-obsidian-950/95 px-6 py-2.5 font-fantasy text-base font-extrabold text-gold-300 shadow-gold backdrop-blur-sm"
-        >
-          {turnBannerText}
-        </div>
-      )}
+      {/* Unified Vertical Top-Center Overlay Stack (prevents Turn / Check / Concentration / Provocation / Trap banners from overlapping!) */}
+      {hasTopOverlays && (
+        <div className="pointer-events-none fixed left-1/2 top-4 z-50 flex max-h-[82vh] w-full max-w-lg -translate-x-1/2 flex-col items-center gap-2.5 overflow-y-auto px-4">
+          {/* Turn Start Banner */}
+          {turnBannerText && (
+            <div
+              onClick={() => setTurnBannerText(null)}
+              className="pointer-events-auto animate-turn-banner cursor-pointer rounded-2xl border-2 border-gold-400 bg-obsidian-950/95 px-6 py-2.5 font-fantasy text-base font-extrabold text-gold-300 shadow-gold backdrop-blur-sm"
+            >
+              {turnBannerText}
+            </div>
+          )}
 
-      {/* DM Requested Check Auto-Calculated Prompt(s) for PL */}
-      {pendingCheckRequests.length > 0 && (
-        <div className="fixed left-1/2 top-4 z-50 flex w-full max-w-md -translate-x-1/2 flex-col gap-2.5 px-4">
+          {/* Concentration Check Floating Alert (FIFO Queue) */}
+          {concentrationPrompt && (
+            <div className="pointer-events-auto animate-banner-drop w-full max-w-md rounded-2xl border-2 border-amber-400 bg-obsidian-900/95 p-4 shadow-2xl">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 text-amber-300">
+                  <AlertTriangle className="h-5 w-5 shrink-0" />
+                  <span className="font-bold text-sm">
+                    专注维持检定提醒
+                    {concentrationPrompts.length > 1 && (
+                      <span className="ml-1.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px]">
+                        队列 1/{concentrationPrompts.length}
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConcentrationPrompt(null)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-200">
+                <strong className="text-gold-300">{concentrationPrompt.characterName}</strong> 受到{' '}
+                <strong className="text-rose-400">{concentrationPrompt.damage}</strong> 点伤害！必须进行
+                <strong>体质豁免检定</strong>以维持法术专注：
+              </p>
+              <div className="mt-3 flex items-center justify-between rounded-xl border border-amber-500/30 bg-obsidian-950 px-3 py-2">
+                <span className="text-xs text-slate-400">
+                  计算公式：max(10, ⌊{concentrationPrompt.damage} / 2⌋)
+                </span>
+                <span className="font-mono text-lg font-extrabold text-amber-300">
+                  DC {concentrationPrompt.dc}
+                </span>
+              </div>
+              <div className="mt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConcentrationPrompt(null)}
+                  className="rounded-lg px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200"
+                >
+                  稍后处理
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRollConcentration}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-bold text-obsidian-950 hover:bg-amber-300"
+                >
+                  <Dices className="h-4 w-4" />
+                  立即掷体质豁免
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* DM Requested Check Auto-Calculated Prompt(s) for PL */}
+          {pendingCheckRequests.length > 0 && (
+            <div className="pointer-events-auto flex w-full max-w-md flex-col gap-2.5">
           {pendingCheckRequests.map((req) => {
             const calc = computeCheckRequestBonus(req);
             const { bonus, detail, autoAdv, racialAdvReason, autoFailReason } = calc;
@@ -407,11 +538,12 @@ export const HandoutAndOverlays: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleAcceptCheckRequest(req, 'normal', 'acrobatics')}
+                        onClick={() => handleAcceptCheckRequest(req, acrCalc.autoAdv || 'normal', 'acrobatics')}
                         className="inline-flex items-center gap-1 rounded-lg border border-sky-400 bg-sky-500/20 px-3 py-1.5 text-xs font-extrabold text-sky-100 hover:bg-sky-500/35"
                       >
                         <Dices className="h-3.5 w-3.5" />
-                        用体操对抗 (1d20{formatSigned(acrCalc.bonus)})
+                        用体操对抗 (1d20{formatSigned(acrCalc.bonus)}
+                        {acrCalc.autoAdv === 'advantage' ? '·优' : acrCalc.autoAdv === 'disadvantage' ? '·劣' : ''})
                       </button>
                     </>
                   ) : (
@@ -428,10 +560,11 @@ export const HandoutAndOverlays: React.FC = () => {
                                   : r
                               ),
                             }));
-                            handleAcceptCheckRequest(req, autoAdv || 'normal');
+                            // Indomitable gives a reroll (modeled as advantage when invoked preemptively here)
+                            handleAcceptCheckRequest(req, autoAdv === 'disadvantage' ? 'normal' : 'advantage');
                           }}
                           className="rounded-lg border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/25"
-                          title="消耗 1 次战士【不屈】带完整豁免加值重掷本次豁免"
+                          title="消耗 1 次战士【不屈】以优势（重掷取优）执行本次豁免"
                         >
                           🔥 不屈重掷 ({indomitableRes.current})
                         </button>
@@ -472,59 +605,159 @@ export const HandoutAndOverlays: React.FC = () => {
         </div>
       )}
 
-      {/* DM Request Check Modal */}
-      <RequestCheckModal />
+          {/* V27: DM Neutral Provocation & Hidden Trap Trigger Banners (inside unified stack!) */}
+          {role === 'DM' && (neutralProvocations.length > 0 || trapPrompts.length > 0) && (
+            <div className="pointer-events-auto flex w-full flex-col gap-2">
+              {neutralProvocations.map((p) => (
+                <div
+                  key={p.id}
+                  className="animate-banner-drop rounded-2xl border-2 border-amber-400 bg-obsidian-950/95 p-3.5 text-xs shadow-2xl"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="font-bold text-amber-300">
+                      ⚠️ 中立单位受袭：【{p.attackerName}】攻击了【{p.targetName}】
+                      {p.factionGroup ? `（阵营：${p.factionGroup}）` : ''}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => dismissNeutralProvocation(p.id)}
+                      className="text-slate-400 hover:text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => dismissNeutralProvocation(p.id)}
+                      className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+                    >
+                      暂保持中立
+                    </button>
+                    {p.factionGroup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          getSocket().emit(
+                            'combat:set-faction',
+                            {
+                              combatantId: p.targetCombatantId,
+                              tokenId: p.targetTokenId,
+                              faction: 'hostile',
+                              factionGroup: p.factionGroup,
+                              applyToGroup: true,
+                              joinInitiative: true,
+                            },
+                            (res: { ok: boolean; affectedCount?: number }) => {
+                              if (res?.ok) {
+                                pushToast(`🔴 「${p.factionGroup}」全员（${res.affectedCount || 1}）已转为敌对并入战！`, 'gold');
+                              }
+                            }
+                          );
+                          dismissNeutralProvocation(p.id);
+                        }}
+                        className="rounded-lg border border-rose-400/70 bg-crimson-800/80 px-2.5 py-1 font-bold text-rose-100 hover:bg-crimson-700"
+                      >
+                        🔥 「{p.factionGroup}」全体翻脸
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        getSocket().emit(
+                          'combat:set-faction',
+                          {
+                            combatantId: p.targetCombatantId,
+                            tokenId: p.targetTokenId,
+                            faction: 'hostile',
+                            joinInitiative: true,
+                          },
+                          (res: { ok: boolean }) => {
+                            if (res?.ok) {
+                              pushToast(`⚔️ 【${p.targetName}】已转为敌对并加入先攻！`, 'gold');
+                            }
+                          }
+                        );
+                        dismissNeutralProvocation(p.id);
+                      }}
+                      className="rounded-lg bg-crimson-600 px-3 py-1 font-extrabold text-white hover:bg-crimson-500"
+                    >
+                      ⚔️ 转为敌对并入战
+                    </button>
+                  </div>
+                </div>
+              ))}
 
-      {/* Concentration Check Floating Alert */}
-      {concentrationPrompt && (
-        <div className="fixed left-1/2 top-4 z-50 w-full max-w-md -translate-x-1/2 px-4">
-          <div className="animate-banner-drop rounded-2xl border-2 border-amber-400 bg-obsidian-900/95 p-4 shadow-2xl">
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-center gap-2 text-amber-300">
-                <AlertTriangle className="h-5 w-5 shrink-0" />
-                <span className="font-bold text-sm">专注维持检定提醒</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setConcentrationPrompt(null)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              {trapPrompts.map((tp) => (
+                <div
+                  key={tp.id}
+                  className="animate-banner-drop rounded-2xl border-2 border-rose-400 bg-obsidian-950/95 p-3.5 text-xs shadow-2xl"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-rose-300">
+                        💣 踩中陷阱：【{tp.victimName}】踏入【{tp.trapName}】区域！
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-300">
+                        被动察觉 <strong className="font-mono text-gold-300">{tp.passivePerception}</strong> vs 察觉 DC{' '}
+                        <strong className="font-mono text-amber-300">{tp.detectDc}</strong> →{' '}
+                        {tp.passiveDetected ? (
+                          <span className="font-bold text-emerald-300">✅ 被动已察觉异常</span>
+                        ) : (
+                          <span className="font-bold text-rose-300">❌ 未能察觉</span>
+                        )}
+                        {tp.damageExpr ? ` · 伤害 ${tp.damageExpr} ${tp.damageType || '穿刺'}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => dismissTrapPrompt(tp.id)}
+                      className="text-slate-400 hover:text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => dismissTrapPrompt(tp.id)}
+                      className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
+                    >
+                      忽略
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        getSocket().emit('map:trigger-trap', { trapId: tp.trapId, revealOnly: true });
+                        dismissTrapPrompt(tp.id);
+                      }}
+                      className="rounded-lg border border-sky-400/60 bg-sky-950/70 px-2.5 py-1 font-bold text-sky-200 hover:bg-sky-900/70"
+                    >
+                      👁️ 仅显形陷阱
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        getSocket().emit('map:trigger-trap', {
+                          trapId: tp.trapId,
+                          victimCombatantIds: tp.victimCombatantId ? [tp.victimCombatantId] : undefined,
+                        });
+                        dismissTrapPrompt(tp.id);
+                      }}
+                      className="rounded-lg bg-crimson-600 px-3 py-1 font-extrabold text-white hover:bg-crimson-500"
+                    >
+                      💥 立即触发陷阱结算
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-200">
-              <strong className="text-gold-300">{concentrationPrompt.characterName}</strong> 受到{' '}
-              <strong className="text-rose-400">{concentrationPrompt.damage}</strong> 点伤害！必须进行
-              <strong>体质豁免检定</strong>以维持法术专注：
-            </p>
-            <div className="mt-3 flex items-center justify-between rounded-xl bg-obsidian-950 px-3 py-2 border border-amber-500/30">
-              <span className="text-xs text-slate-400">
-                计算公式：max(10, ⌊{concentrationPrompt.damage} / 2⌋)
-              </span>
-              <span className="font-mono text-lg font-extrabold text-amber-300">
-                DC {concentrationPrompt.dc}
-              </span>
-            </div>
-            <div className="mt-3 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConcentrationPrompt(null)}
-                className="rounded-lg px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200"
-              >
-                稍后处理
-              </button>
-              <button
-                type="button"
-                onClick={handleRollConcentration}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-bold text-obsidian-950 hover:bg-amber-300"
-              >
-                <Dices className="h-4 w-4" />
-                立即掷体质豁免
-              </button>
-            </div>
-          </div>
+          )}
         </div>
       )}
+
+      {/* DM Request Check Modal */}
+      <RequestCheckModal />
 
       {/* Active Handout Popup Modal */}
       {activeHandout && (
@@ -533,7 +766,7 @@ export const HandoutAndOverlays: React.FC = () => {
           onClick={() => setActiveHandout(null)}
         >
           <div
-            className="parchment-card relative w-full max-w-lg rounded-2xl p-6"
+            className="parchment-card relative max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-2xl p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <button
@@ -549,12 +782,19 @@ export const HandoutAndOverlays: React.FC = () => {
                 {activeHandout.title}
               </h3>
             </div>
-            {activeHandout.imageUrl && (
+            {activeHandout.imageUrl && !handoutImgFailed && (
               <img
                 src={activeHandout.imageUrl}
                 alt={activeHandout.title}
+                loading="lazy"
+                onError={() => setHandoutImgFailed(true)}
                 className="mb-4 max-h-64 w-full rounded-lg border border-amber-900/30 object-contain bg-black/10"
               />
+            )}
+            {activeHandout.imageUrl && handoutImgFailed && (
+              <div className="mb-4 rounded-lg border border-amber-900/30 bg-amber-950/15 px-3 py-2 text-xs text-amber-900/80">
+                ⚠️ 线索配图加载失败，已仅显示正文内容
+              </div>
             )}
             <p className="whitespace-pre-wrap font-serif text-base leading-relaxed text-parchment-900">
               {activeHandout.content}
@@ -616,174 +856,6 @@ export const HandoutAndOverlays: React.FC = () => {
           </div>
         </div>
       )}
-
-      {/* V27: DM Neutral Provocation & Hidden Trap Trigger Banners */}
-      {role === 'DM' && (neutralProvocations.length > 0 || trapPrompts.length > 0) && (
-        <div className="fixed left-1/2 top-14 z-50 flex w-full max-w-lg -translate-x-1/2 flex-col gap-2 px-4">
-          {neutralProvocations.map((p) => (
-            <div
-              key={p.id}
-              className="animate-banner-drop rounded-2xl border-2 border-amber-400 bg-obsidian-950/95 p-3.5 text-xs shadow-2xl"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="font-bold text-amber-300">
-                  ⚠️ 中立单位受袭：【{p.attackerName}】攻击了【{p.targetName}】
-                  {p.factionGroup ? `（阵营：${p.factionGroup}）` : ''}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => dismissNeutralProvocation(p.id)}
-                  className="text-slate-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => dismissNeutralProvocation(p.id)}
-                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
-                >
-                  暂保持中立
-                </button>
-                {p.factionGroup && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      getSocket().emit(
-                        'combat:set-faction',
-                        {
-                          combatantId: p.targetCombatantId,
-                          tokenId: p.targetTokenId,
-                          faction: 'hostile',
-                          factionGroup: p.factionGroup,
-                          applyToGroup: true,
-                          joinInitiative: true,
-                        },
-                        (res: { ok: boolean; affectedCount?: number }) => {
-                          if (res?.ok) {
-                            pushToast(`🔴 「${p.factionGroup}」全员（${res.affectedCount || 1}）已转为敌对并入战！`, 'gold');
-                          }
-                        }
-                      );
-                      dismissNeutralProvocation(p.id);
-                    }}
-                    className="rounded-lg border border-rose-400/70 bg-crimson-800/80 px-2.5 py-1 font-bold text-rose-100 hover:bg-crimson-700"
-                  >
-                    🔥 「{p.factionGroup}」全体翻脸
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    getSocket().emit(
-                      'combat:set-faction',
-                      {
-                        combatantId: p.targetCombatantId,
-                        tokenId: p.targetTokenId,
-                        faction: 'hostile',
-                        joinInitiative: true,
-                      },
-                      (res: { ok: boolean }) => {
-                        if (res?.ok) {
-                          pushToast(`⚔️ 【${p.targetName}】已转为敌对并加入先攻！`, 'gold');
-                        }
-                      }
-                    );
-                    dismissNeutralProvocation(p.id);
-                  }}
-                  className="rounded-lg bg-crimson-600 px-3 py-1 font-extrabold text-white hover:bg-crimson-500"
-                >
-                  ⚔️ 转为敌对并入战
-                </button>
-              </div>
-            </div>
-          ))}
-
-          {trapPrompts.map((tp) => (
-            <div
-              key={tp.id}
-              className="animate-banner-drop rounded-2xl border-2 border-rose-400 bg-obsidian-950/95 p-3.5 text-xs shadow-2xl"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="font-bold text-rose-300">
-                    💣 踩中陷阱：【{tp.victimName}】踏入【{tp.trapName}】区域！
-                  </div>
-                  <div className="mt-1 text-[11px] text-slate-300">
-                    被动察觉 <strong className="font-mono text-gold-300">{tp.passivePerception}</strong> vs 察觉 DC{' '}
-                    <strong className="font-mono text-amber-300">{tp.detectDc}</strong> →{' '}
-                    {tp.passiveDetected ? (
-                      <span className="font-bold text-emerald-300">✅ 被动已察觉异常</span>
-                    ) : (
-                      <span className="font-bold text-rose-300">❌ 未能察觉</span>
-                    )}
-                    {tp.damageExpr ? ` · 伤害 ${tp.damageExpr} ${tp.damageType || '穿刺'}` : ''}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => dismissTrapPrompt(tp.id)}
-                  className="text-slate-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => dismissTrapPrompt(tp.id)}
-                  className="rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1 text-slate-300 hover:text-white"
-                >
-                  忽略
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    getSocket().emit('map:trigger-trap', { trapId: tp.trapId, revealOnly: true });
-                    dismissTrapPrompt(tp.id);
-                  }}
-                  className="rounded-lg border border-sky-400/60 bg-sky-950/70 px-2.5 py-1 font-bold text-sky-200 hover:bg-sky-900/70"
-                >
-                  👁️ 仅显形陷阱
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    getSocket().emit('map:trigger-trap', {
-                      trapId: tp.trapId,
-                      victimCombatantIds: tp.victimCombatantId ? [tp.victimCombatantId] : undefined,
-                    });
-                    dismissTrapPrompt(tp.id);
-                  }}
-                  className="rounded-lg bg-crimson-600 px-3 py-1 font-extrabold text-white hover:bg-crimson-500"
-                >
-                  💥 立即触发陷阱结算
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Toasts */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            onClick={() => dismissToast(t.id)}
-            className={`cursor-pointer rounded-xl border px-4 py-2.5 text-xs font-semibold shadow-xl backdrop-blur ${
-              t.tone === 'error'
-                ? 'border-rose-500/60 bg-crimson-900/90 text-rose-100'
-                : t.tone === 'gold'
-                  ? 'border-gold-400/70 bg-obsidian-900/95 text-gold-300 shadow-gold'
-                  : 'border-obsidian-700 bg-obsidian-850/95 text-slate-100'
-            }`}
-          >
-            {t.message}
-          </div>
-        ))}
-      </div>
     </>
   );
 };

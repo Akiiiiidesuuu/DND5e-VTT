@@ -25,11 +25,14 @@ import {
   appendLog,
   broadcastCombat,
   broadcastMap,
+  broadcastMapPatch,
   dmChannel,
   getAuthorizedRoom,
+  plChannel,
   requireDm,
   syncMemberFromCombatant,
 } from './helpers.js';
+import { roomManager } from '../store/roomManager.js';
 import { applyHpDeltaToCombatant } from '../utils/combatResolution.js';
 
 export function registerTier3Handlers(io: Server, socket: Socket): void {
@@ -43,6 +46,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         enabled?: boolean;
         revealCells?: string[];
         hideCells?: string[];
+        setCells?: string[];
         revealAll?: boolean;
         hideAll?: boolean;
       },
@@ -61,7 +65,11 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
       if (typeof payload.enabled === 'boolean') {
         fog.enabled = payload.enabled;
       }
-      if (payload.hideAll) {
+      if (Array.isArray(payload.setCells)) {
+        fog.revealedCells = Array.from(
+          new Set(payload.setCells.filter((c): c is string => typeof c === 'string'))
+        );
+      } else if (payload.hideAll) {
         fog.revealedCells = [];
       } else if (payload.revealAll) {
         const g = Math.max(16, room.battleMap.gridSize || 64);
@@ -80,7 +88,8 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         for (const c of payload.hideCells || []) set.delete(c);
         fog.revealedCells = Array.from(set);
       }
-      broadcastMap(io, room);
+      broadcastMapPatch(io, room, { includeTokens: true });
+      broadcastCombat(io, room);
       ack?.({ ok: true });
     }
   );
@@ -108,7 +117,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         for (const c of payload.removeCells || []) set.delete(c);
         room.battleMap.difficultTerrainCells = Array.from(set);
       }
-      broadcastMap(io, room);
+      broadcastMapPatch(io, room);
       ack?.({ ok: true });
     }
   );
@@ -144,7 +153,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
       if (room.battleMap.drawings.length > 80) {
         room.battleMap.drawings = room.battleMap.drawings.slice(-80);
       }
-      broadcastMap(io, room);
+      broadcastMapPatch(io, room);
       ack?.({ ok: true, id: stroke.id });
     }
   );
@@ -165,7 +174,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         }
       }
     }
-    broadcastMap(io, room);
+    broadcastMapPatch(io, room);
   });
 
   socket.on('map:clear-drawings', () => {
@@ -173,7 +182,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
     if (!ctx) return;
     const { room } = ctx;
     room.battleMap.drawings = [];
-    broadcastMap(io, room);
+    broadcastMapPatch(io, room);
   });
 
   // =========================================================================
@@ -191,7 +200,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
       ack?: (res: { ok: boolean; sourceId?: string }) => void
     ) => {
       const ctx = getAuthorizedRoom(socket);
-      if (!ctx) {
+      if (!ctx || !payload) {
         ack?.({ ok: false });
         return;
       }
@@ -212,9 +221,29 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         lighting.sources = [];
       }
       if (payload.removeSourceId) {
-        lighting.sources = lighting.sources.filter((s) => s.id !== payload.removeSourceId);
+        const targetSrc = lighting.sources.find((s) => s.id === payload.removeSourceId);
+        const canRemove =
+          session.role === 'DM' ||
+          Boolean(
+            targetSrc?.attachedTokenId &&
+              room.battleMap.tokens.some(
+                (t) => t.id === targetSrc.attachedTokenId && t.ownerClientId === session.clientId
+              )
+          );
+        if (canRemove) {
+          lighting.sources = lighting.sources.filter((s) => s.id !== payload.removeSourceId);
+        } else {
+          socket.emit('error:toast', { message: '无权熄灭他人的光源' });
+          ack?.({ ok: false });
+          return;
+        }
       }
       if (payload.addSource) {
+        if (lighting.sources.length >= 30 && session.role !== 'DM') {
+          socket.emit('error:toast', { message: '当前地图光源数量已达上限' });
+          ack?.({ ok: false });
+          return;
+        }
         const nowMin = room.gameClock?.totalMinutes ?? 480;
         const { durationMinutes, ...rest } = payload.addSource;
         const src: MapLightSource = {
@@ -239,7 +268,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
           }）！`,
         });
       }
-      broadcastMap(io, room);
+      broadcastMapPatch(io, room);
       ack?.({ ok: true, sourceId: addedId });
     }
   );
@@ -399,6 +428,15 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         name: payload.lairAction.name?.trim() || '巢穴动作',
         description: payload.lairAction.description?.trim() || '',
         lastTriggeredRound: room.combat.lairAction?.lastTriggeredRound,
+        saveAbility: payload.lairAction.saveAbility,
+        saveDc:
+          payload.lairAction.saveDc !== undefined
+            ? Math.max(5, Math.min(30, Math.round(payload.lairAction.saveDc)))
+            : undefined,
+        damageExpr: payload.lairAction.damageExpr?.trim() || undefined,
+        damageType: payload.lairAction.damageType?.trim() || undefined,
+        saveHalfOnSuccess: payload.lairAction.saveHalfOnSuccess !== false,
+        applyConditionOnFail: payload.lairAction.applyConditionOnFail,
       };
       broadcastCombat(io, room);
       if (room.combat.lairAction.enabled) {
@@ -566,7 +604,10 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         resolved: false,
       };
       room.activeGroupCheck = gc;
-      io.to(allChannel(room.roomCode)).emit('room:group-check-updated', { groupCheck: gc });
+      io.to(dmChannel(room.roomCode)).emit('room:group-check-updated', { groupCheck: gc });
+      io.to(plChannel(room.roomCode)).emit('room:group-check-updated', {
+        groupCheck: gc.hideDc ? { ...gc, dc: 0 } : gc,
+      });
 
       const req: CheckRequestPayload = {
         id: `chk-gc-${Date.now()}`,
@@ -577,7 +618,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         skillKey: payload.skillKey,
         abilityKey: payload.abilityKey,
         label: `【群体检定】${payload.title}`,
-        dc: gc.dc,
+        dc: gc.hideDc ? undefined : gc.dc,
         hideDc: gc.hideDc,
         reason: `全队半数及以上（≥${Math.ceil(Math.max(1, targetIds.length) / 2)}/${Math.max(1, targetIds.length)}）通过即全队成功！`,
         groupCheckId: gc.id,
@@ -605,6 +646,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
     if (!ctx) return;
     const { room } = ctx;
     room.activeGroupCheck = null;
+    roomManager.markDirty(room.roomCode);
     io.to(allChannel(room.roomCode)).emit('room:group-check-updated', { groupCheck: null });
   });
 
@@ -806,6 +848,7 @@ export function registerTier3Handlers(io: Server, socket: Socket): void {
         playing: Boolean(payload.playing && payload.presetId !== 'none'),
         volume: Math.max(0, Math.min(1, payload.volume ?? room.ambientAudio?.volume ?? 0.35)),
       };
+      roomManager.markDirty(room.roomCode);
       io.to(allChannel(room.roomCode)).emit('room:audio-updated', {
         ambientAudio: room.ambientAudio,
       });

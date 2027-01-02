@@ -72,6 +72,10 @@ export interface SrdOptionPreset {
   name: string;
   summary: string;
   acBonus?: number;
+  /** Optional minimum class level prerequisite (e.g. Warlock Eldritch Invocations) */
+  minLevel?: number;
+  /** Optional Pact Boon prerequisite id (e.g. 'pact-blade' | 'pact-tome' | 'pact-chain') */
+  requiredPactBoon?: string;
 }
 
 export const FIGHTING_STYLES: SrdOptionPreset[] = [
@@ -98,6 +102,9 @@ export const ELDRITCH_INVOCATIONS: SrdOptionPreset[] = [
   { id: 'eldritch-spear', name: '魔能之矛（Eldritch Spear）', summary: '魔能爆射程大幅延长至 300 尺。' },
   { id: 'beguiling-influence', name: '诡诈影响（Beguiling Influence）', summary: '获得欺瞒与游说两项技能熟练。' },
   { id: 'fiendish-vigor', name: '邪魔活力（Fiendish Vigor）', summary: '随意以 1 环施放「虚假生命」获取临时生命值。' },
+  { id: 'book-of-ancient-secrets', name: '远古秘典（Book of Ancient Secrets）', summary: '需契约之书：习得 2 道 1 环仪式法术，并可将发现的仪式法术抄入契约之书。', minLevel: 3, requiredPactBoon: 'pact-tome' },
+  { id: 'thirsting-blade', name: '嗜血魔刃（Thirsting Blade）', summary: '需 5 级与契约之刃：使用契约武器执行攻击动作时可发动两次攻击。', minLevel: 5, requiredPactBoon: 'pact-blade' },
+  { id: 'one-with-shadows', name: '影暗合一（One with Shadows）', summary: '需 5 级：在微光或黑暗中可以动作进入隐形直至移动或采取动作。', minLevel: 5 },
 ];
 
 export const WARLOCK_PACT_BOONS: SrdOptionPreset[] = [
@@ -113,6 +120,29 @@ export const SORCERER_METAMAGIC: SrdOptionPreset[] = [
   { id: 'empowered', name: '强效法术（Empowered Spell · 1点）', summary: '重掷至多等于魅力调整值数量的法术伤害骰。' },
   { id: 'careful', name: '谨慎法术（Careful Spell · 1点）', summary: '范围法术令指定盟友自动通过豁免检定。' },
   { id: 'distant', name: '远距法术（Distant Spell · 1点）', summary: '法术射程翻倍（触及改为 30 尺）。' },
+];
+
+export const RANGER_FAVORED_ENEMIES: SrdOptionPreset[] = [
+  { id: 'fe-beasts', name: '野兽（Beasts）', summary: '追踪野兽的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-undead', name: '不死生物（Undead）', summary: '追踪不死生物的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-fiends', name: '邪魔（Fiends）', summary: '追踪邪魔的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-dragons', name: '龙类（Dragons）', summary: '追踪龙类的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-monstrosities', name: '怪兽（Monstrosities）', summary: '追踪怪兽的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-aberrations', name: '异怪（Aberrations）', summary: '追踪异怪的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-fey', name: '精类（Fey）', summary: '追踪精类的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-giants', name: '巨人（Giants）', summary: '追踪巨人的求生检定与回忆相关知识检定具有优势。' },
+  { id: 'fe-humanoids', name: '类人生物（两支种族）', summary: '选定两支类人种族（如地精与兽人），追踪与知识检定具有优势。' },
+];
+
+export const RANGER_FAVORED_TERRAINS: SrdOptionPreset[] = [
+  { id: 'ft-forest', name: '森林（Forest）', summary: '在森林地形的智力/感知检定熟练加值翻倍，行军不受非魔法困难地形减速。' },
+  { id: 'ft-mountain', name: '山地（Mountain）', summary: '在山地地形的智力/感知检定熟练加值翻倍，行军不易迷路且觅食产量翻倍。' },
+  { id: 'ft-underdark', name: '幽暗地域（Underdark）', summary: '在幽暗地域的智力/感知检定熟练加值翻倍，敏锐应对地底潜伏危险。' },
+  { id: 'ft-grassland', name: '草原（Grassland）', summary: '在草原地形的智力/感知检定熟练加值翻倍，追踪时可获悉精确数量与体型。' },
+  { id: 'ft-swamp', name: '沼泽（Swamp）', summary: '在沼泽地形的智力/感知检定熟练加值翻倍，行军不受泥沼困难地形减速。' },
+  { id: 'ft-arctic', name: '极地（Arctic）', summary: '在极地地形的智力/感知检定熟练加值翻倍，严寒环境中擅长追踪与觅食。' },
+  { id: 'ft-desert', name: '沙漠（Desert）', summary: '在沙漠地形的智力/感知检定熟练加值翻倍，擅长在荒漠辨向与寻找水源。' },
+  { id: 'ft-coast', name: '海岸（Coast）', summary: '在海岸地形的智力/感知检定熟练加值翻倍，熟悉潮汐、礁石与沿岸追踪。' },
 ];
 
 export interface SrdSpellPreset extends CharacterSpell {
@@ -156,8 +186,11 @@ export const SRD_SPELLS: SrdSpellPreset[] = [
   { id: 'sp-grease', name: '油腻术', level: 1, actionCost: 'action', attackType: 'save', saveAbility: 'dex', applyConditionOnFail: '倒地', components: { v: true, s: true, m: '猪油或黄油' }, range: '60 尺（10 尺方形）', targetSpec: { mode: 'aoe', aoeShape: 'cube', aoeSizeFt: 10, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['wizard'], summary: '60 尺内 10 尺方形持久困难地形（1分钟）：施法及进入/结束回合须过敏捷豁免否则【倒地】！' },
   { id: 'sp-detect-magic', name: '侦测魔法', level: 1, actionCost: 'action', concentration: true, ritual: true, attackType: 'utility', components: { v: true, s: true }, range: '自身 30 尺', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard', 'sorcerer', 'cleric', 'bard', 'druid', 'paladin', 'ranger'], summary: '仪式 / 专注 10 分钟：感知 30 尺内一切魔法灵光与学派。' },
   { id: 'sp-comprehend-languages', name: '通晓语言', level: 1, actionCost: 'action', ritual: true, attackType: 'utility', components: { v: true, s: true, m: '煤灰与盐' }, range: '自身', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard', 'sorcerer', 'warlock', 'bard'], summary: '仪式 / 1 小时：听懂一切口头语言并读懂直白书面文字。' },
+  { id: 'sp-disguise-self', name: '易容术', level: 1, actionCost: 'action', attackType: 'utility', components: { v: true, s: true }, range: '自身', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard', 'sorcerer', 'bard'], summary: '1 小时内以幻象改变自身外貌、装束与随身装备。' },
+  { id: 'sp-false-life', name: '虚假生命', level: 1, actionCost: 'action', attackType: 'utility', damageExpr: '1d4+4', damageType: '临时生命', components: { v: true, s: true, m: '少量烈酒' }, range: '自身', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard', 'sorcerer'], summary: '获得 1d4+4 点临时生命值（每升一环 +5），持续 1 小时。' },
 
   // 2 环法术
+  { id: 'sp-moonbeam', name: '月华之光', level: 2, actionCost: 'action', concentration: true, attackType: 'save', saveAbility: 'con', saveHalfOnSuccess: true, damageExpr: '2d10', damageType: '光耀', components: { v: true, s: true, m: '月见草种子与乳白长石' }, range: '120 尺（半径 5 尺光柱）', targetSpec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: 5, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['druid'], summary: '专注：召唤半径 5 尺、高 40 尺银白月光柱，进入或在其中开始回合须过体质豁免否则受 2d10 光耀伤害（升环+1d10，成功减半，变形生物劣势）。' },
   { id: 'sp-misty-step', name: '迷踪步', level: 2, actionCost: 'bonus', attackType: 'utility', range: '自身 30 尺瞬移', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard', 'sorcerer', 'warlock'], summary: '附赠动作瞬间传送至 30 尺内可见未占据空间。' },
   { id: 'sp-scorching-ray', name: '灼热射线', level: 2, actionCost: 'action', attackType: 'spell', damageExpr: '2d6', damageType: '火焰', range: '120 尺', targetSpec: { mode: 'single', strikeCount: 3 }, classes: ['wizard', 'sorcerer'], summary: '发射 3 道火焰射线（每升1环+1道），每道独立法术攻击 2d6 火焰伤害，可分射不同目标！' },
   { id: 'sp-hold-person', name: '定身类人', level: 2, actionCost: 'action', concentration: true, attackType: 'save', saveAbility: 'wis', applyConditionOnFail: '麻痹', range: '60 尺', targetSpec: { mode: 'multi', maxTargets: 1, interTargetMaxFt: 30, targetDisposition: 'enemy' }, classes: ['wizard', 'sorcerer', 'cleric', 'bard', 'druid', 'warlock'], summary: '专注：60 尺内 1 名敌对类人生物（升环 +1，目标间距 ≤30尺）感知豁免失败陷入【麻痹】！' },
@@ -173,7 +206,7 @@ export const SRD_SPELLS: SrdSpellPreset[] = [
   { id: 'sp-counterspell', name: '法术反制', level: 3, actionCost: 'reaction', attackType: 'utility', range: '60 尺', targetSpec: { mode: 'single', targetDisposition: 'enemy' }, classes: ['wizard', 'sorcerer', 'warlock'], summary: '以反应直接打断 60 尺内 3 环及以下敌方法术。' },
   { id: 'sp-haste', name: '加速术', level: 3, actionCost: 'action', concentration: true, attackType: 'utility', range: '30 尺', targetSpec: { mode: 'single', targetDisposition: 'ally' }, classes: ['wizard', 'sorcerer'], summary: '专注：30 尺内 1 名自愿盟友移速翻倍、AC +2、敏豁优势，每回合额外获得 1 动作！' },
   { id: 'sp-spirit-guardians', name: '灵体卫士', level: 3, actionCost: 'action', concentration: true, attackType: 'save', saveAbility: 'wis', saveHalfOnSuccess: true, damageExpr: '3d8', damageType: '光耀', range: '自身 15 尺', targetSpec: { mode: 'aoe', aoeShape: 'aura', aoeSizeFt: 15, aoeOrigin: 'self', targetDisposition: 'enemy' }, classes: ['cleric'], summary: '专注：自身 15 尺半径内敌人移速减半，感知豁免失败受 3d8 光耀伤害，成功减半。' },
-  { id: 'sp-hunger-of-hadar', name: '哈达之饥', level: 3, actionCost: 'action', concentration: true, attackType: 'save', saveAbility: 'dex', damageExpr: '2d6', damageType: '寒冷/强酸', range: '150 尺（半径 20 尺）', targetSpec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: 20, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['warlock'], summary: '专注：150 尺内半径 20 尺漆黑球体，回合始受 2d6 寒冷、回合末敏豁 2d6 强酸。' },
+  { id: 'sp-hunger-of-hadar', name: '哈达之饥', level: 3, actionCost: 'action', concentration: true, attackType: 'utility', saveAbility: 'dex', damageExpr: '2d6', damageType: '寒冷', range: '150 尺（半径 20 尺）', targetSpec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: 20, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['warlock'], summary: '专注：150 尺内半径 20 尺漆黑球体，回合始必受 2d6 寒冷、回合末敏豁失败受 2d6 强酸。' },
   { id: 'sp-hypnotic-pattern', name: '催眠图纹', level: 3, actionCost: 'action', concentration: true, attackType: 'save', saveAbility: 'wis', applyConditionOnFail: '魅惑', range: '120 尺', targetSpec: { mode: 'aoe', aoeShape: 'cube', aoeSizeFt: 30, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['wizard', 'sorcerer', 'warlock', 'bard'], summary: '专注：120 尺内 30 尺立方感知豁免失败者被魅惑失能、移速归 0！' },
   { id: 'sp-revivify', name: '回生术', level: 3, actionCost: 'action', attackType: 'heal', damageExpr: '1', damageType: '复活', components: { v: true, s: true, m: '价值 300gp 钻石', materialCostGp: 300, materialConsumed: true }, range: '触及 5 尺', targetSpec: { mode: 'single', targetDisposition: 'ally_other' }, classes: ['cleric', 'paladin'], summary: '触及 5 尺内 1 名阵亡未满 1 分钟的生物（含 3 次死亡豁免失败），使其以 1 点生命值复活（需价值 300gp 钻石）。' },
   { id: 'sp-lightning-bolt', name: '闪电束', level: 3, actionCost: 'action', attackType: 'save', saveAbility: 'dex', saveHalfOnSuccess: true, damageExpr: '8d6', damageType: '闪电', components: { v: true, s: true, m: '毛皮与琥珀棒' }, range: '自身（100×5 尺线形）', targetSpec: { mode: 'aoe', aoeShape: 'line', aoeSizeFt: 100, aoeWidthFt: 5, aoeOrigin: 'self', targetDisposition: 'any' }, classes: ['wizard', 'sorcerer'], summary: '自自身射出长 100 尺宽 5 尺闪电线：敏捷豁免失败受 8d6 闪电伤害（升环+1d6），成功减半！' },
@@ -193,10 +226,13 @@ export const SRD_SPELLS: SrdSpellPreset[] = [
   { id: 'sp-wall-of-force', name: '力墙术', level: 5, actionCost: 'action', concentration: true, attackType: 'utility', range: '120 尺', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard'], summary: '专注：创造不可摧毁的隐形力场墙分割战场。' },
   { id: 'sp-mass-cure-wounds', name: '群体疗伤术', level: 5, actionCost: 'action', attackType: 'heal', damageExpr: '3d8', damageType: '治疗', range: '60 尺', targetSpec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: 30, aoeOrigin: 'point', maxTargets: 6, targetDisposition: 'ally' }, classes: ['cleric', 'bard', 'druid'], summary: '60 尺内半径 30 尺球体：为至多 6 名盟友恢复 3d8 + 施法修正 HP。' },
   { id: 'sp-disintegrate', name: '解离术', level: 6, actionCost: 'action', attackType: 'save', saveAbility: 'dex', damageExpr: '10d6+40', damageType: '力场', range: '60 尺', targetSpec: { mode: 'single' }, classes: ['wizard', 'sorcerer'], summary: '60 尺内单体敏捷豁免失败受 10d6+40 力场伤害，归 0 直接化灰！' },
+  { id: 'sp-circle-of-death', name: '死亡法阵', level: 6, actionCost: 'action', attackType: 'save', saveAbility: 'con', saveHalfOnSuccess: true, damageExpr: '8d6', damageType: '暗蚀', range: '150 尺（半径 60 尺）', targetSpec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: 60, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['wizard', 'sorcerer', 'warlock'], summary: '150 尺内半径 60 尺暗蚀波：体质豁免失败受 8d6 暗蚀伤害（升环+2d6），成功减半。' },
   { id: 'sp-heal', name: '医疗术', level: 6, actionCost: 'action', attackType: 'heal', damageExpr: '70', damageType: '治疗', range: '60 尺', targetSpec: { mode: 'single', targetDisposition: 'ally' }, classes: ['cleric', 'druid'], summary: '60 尺内 1 名盟友瞬间恢复 70 点生命值并治愈失明、耳聋与疾病。' },
   { id: 'sp-forcecage', name: '力场监牢', level: 7, actionCost: 'action', attackType: 'utility', range: '100 尺', targetSpec: { mode: 'aoe', aoeShape: 'cube', aoeSizeFt: 20, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['wizard', 'warlock', 'bard'], summary: '无需专注！100 尺内 20 尺立方将敌人囚禁在不可破坏的力场牢笼中。' },
   { id: 'sp-sunburst', name: '阳炎爆', level: 8, actionCost: 'action', attackType: 'save', saveAbility: 'con', saveHalfOnSuccess: true, applyConditionOnFail: '失明', damageExpr: '12d6', damageType: '光耀', range: '150 尺', targetSpec: { mode: 'aoe', aoeShape: 'sphere', aoeSizeFt: 60, aoeOrigin: 'point', targetDisposition: 'any' }, classes: ['wizard', 'sorcerer', 'druid'], summary: '150 尺内半径 60 尺球体：体质豁免失败受 12d6 光耀伤害并致盲 1 分钟，成功减半。' },
+  { id: 'sp-dominate-monster', name: '支配怪物', level: 8, actionCost: 'action', concentration: true, attackType: 'save', saveAbility: 'wis', applyConditionOnFail: '魅惑', range: '60 尺', targetSpec: { mode: 'single', targetDisposition: 'enemy' }, classes: ['wizard', 'sorcerer', 'warlock', 'bard'], summary: '专注：60 尺内单体生物感知豁免失败被你魅惑并受你精神支配（1小时）。' },
   { id: 'sp-wish', name: '祈愿术', level: 9, actionCost: 'action', attackType: 'utility', range: '自身', targetSpec: { mode: 'self', targetDisposition: 'self' }, classes: ['wizard', 'sorcerer'], summary: '凡人所能施展的最强法术：复制任意 8 环及以下法术或改写现实。' },
+  { id: 'sp-power-word-kill', name: '律令死亡', level: 9, actionCost: 'action', attackType: 'utility', range: '60 尺', targetSpec: { mode: 'single', targetDisposition: 'enemy' }, classes: ['wizard', 'sorcerer', 'warlock', 'bard'], summary: '对 60 尺内 1 名当前 HP ≤ 100 的可见生物发出一道真言，令其瞬间死亡（无豁免）。' },
 ];
 
 export interface SubclassOption {
@@ -316,6 +352,7 @@ export const SRD_FEATS: SrdFeatPreset[] = [
   { id: 'sentinel', name: '哨兵（Sentinel）', summary: '借机攻击命中令敌人移速归 0；即使敌人撤离也可借机攻击；5 尺内敌人攻击盟友时可以反应反击。' },
   { id: 'lucky', name: '幸运（Lucky）', summary: '拥有 3 点幸运点（长休恢复），可在任意攻击/检定/豁免时额外掷 d20 择优或逆转重判。' },
   { id: 'heavy-armor-master', name: '重甲大师（Heavy Armor Master）', summary: '力量 +1（上限 20）；穿着重甲时承受的非魔法钝击/穿刺/挥砍伤害自动减免 3 点！' },
+  { id: 'medium-armor-master', name: '中甲大师（Medium Armor Master）', summary: '穿着中甲不再引起隐匿检定劣势，且中甲敏捷 AC 加值上限由 +2 提升至 +3！' },
   { id: 'shield-master', name: '盾牌大师（Shield Master）', summary: '攻击动作后可用附赠动作盾击推撞 5 尺敌人；单体敏捷豁免自动叠加盾牌 AC 加值，敏捷豁免成功时可以反应免伤。' },
   { id: 'dual-wielder', name: '双持客（Dual Wielder）', summary: '双手各持近战武器时 AC 自动 +1；双持不再限定轻型武器（允许双持长剑/细剑/战锤等单手近战武器）。' },
   { id: 'crossbow-expert', name: '弩手专家（Crossbow Expert）', summary: '无视弩类武器【装填】限制（支持多打连射）；5 尺内有敌人时远程攻击不再具有劣势；手弩可附赠射击。' },
@@ -496,6 +533,8 @@ export interface LevelUpInfo {
   magicalSecretsCount: number;
   loreBonusSkillsCount: number;
   mysticArcanumLevel?: SpellLevel;
+  favoredEnemyCount: number;
+  favoredTerrainCount: number;
   monkSpeedIncrement: number;
   monkDiamondSoul: boolean;
   newResources: Array<Omit<ClassResource, 'id'>>;
@@ -597,6 +636,8 @@ export function getClassLevelUpInfo(
       : 0;
 
   const monkDiamondSoul = classId === 'monk' && newLevel === 14;
+  const favoredEnemyCount = classId === 'ranger' && (newLevel === 1 || newLevel === 6 || newLevel === 14) ? 1 : 0;
+  const favoredTerrainCount = classId === 'ranger' && (newLevel === 1 || newLevel === 6 || newLevel === 10) ? 1 : 0;
 
   // Complete Lv.2-20 class features
   if (classId === 'fighter') {
@@ -662,10 +703,13 @@ export function getClassLevelUpInfo(
     if (newLevel === 14) features.push({ name: '净化之触', description: '动作终止自身或自愿盟友身上的一项法术效果。' });
     if (newLevel === 18) features.push({ name: '灵光强化', description: '守护灵光与勇气灵光范围扩大至 30 尺。' });
   } else if (classId === 'ranger') {
+    if (newLevel === 1) features.push({ name: '宿敌与自然探索者', description: '选择你的宿敌类型与偏好地形，获得追踪、知识与野外行军优势。' });
     if (newLevel === 2) features.push({ name: '游侠施法 & 战斗风格', description: '解锁 1 环法术位并选择一项游侠战斗风格。' });
     if (newLevel === 5) features.push({ name: '额外攻击', description: '攻击动作可发动 2 次攻击。' });
+    if (newLevel === 6) features.push({ name: '宿敌强化 & 新增偏好地形', description: '额外选择 1 项宿敌类型与 1 项偏好地形。' });
     if (newLevel === 8) features.push({ name: '大地行者', description: '穿越非魔法困难地形不消耗额外移动力。' });
-    if (newLevel === 14) features.push({ name: '隐匿行踪', description: '可用附赠动作执行躲藏，且无法被非魔法方式追踪。' });
+    if (newLevel === 10) features.push({ name: '隐藏身形 & 新增偏好地形', description: '额外选择 1 项偏好地形，并可花费 1 分钟伪装隐蔽。' });
+    if (newLevel === 14) features.push({ name: '隐匿行踪 & 宿敌强化', description: '可用附赠动作执行躲藏，并额外选择 1 项宿敌类型。' });
     if (newLevel === 18) features.push({ name: '野性感知', description: '对抗不可见目标攻击不再劣势，可察觉 30 尺内隐形生物。' });
   } else if (classId === 'warlock') {
     if (newLevel === 2) features.push({ name: '魔能祈唤', description: '契约法术位增至 2 格（短休恢复），选择 2 项魔能祈唤。' });
@@ -741,6 +785,8 @@ export function getClassLevelUpInfo(
     magicalSecretsCount,
     loreBonusSkillsCount,
     mysticArcanumLevel,
+    favoredEnemyCount,
+    favoredTerrainCount,
     monkSpeedIncrement,
     monkDiamondSoul,
     newResources,
@@ -780,12 +826,67 @@ export function getExtraAttackCountForClassLevel(className: string, level: numbe
 }
 
 export function getBarbarianRageMax(level: number): number {
+  if (level >= 20) return 99;
   if (level >= 17) return 6;
   if (level >= 12) return 5;
   if (level >= 6) return 4;
   if (level >= 3) return 3;
   return 2;
 }
+
+/**
+ * Computes the primary class's individual level.
+ * Compatible with BOTH `multiclassLevels` formats:
+ * - Full list including primary class entry (as saved by LevelUpModal)
+ * - Secondary-only list (legacy / unit test shorthand)
+ */
+export function getPrimaryClassLevel5e(
+  character: Pick<CharacterSheet, 'level' | 'multiclassLevels'> & { className?: string }
+): number {
+  const entries = character.multiclassLevels || [];
+  if (entries.length === 0) {
+    return Math.max(1, Math.floor(character.level || 1));
+  }
+  if (character.className) {
+    const primaryId = resolveClassIdByName(character.className);
+    const matched = entries.find(
+      (m) => m.className === character.className || resolveClassIdByName(m.className) === primaryId
+    );
+    if (matched) {
+      return Math.max(1, Math.floor(matched.level || 1));
+    }
+  }
+  const secSum = entries.reduce((sum, m) => sum + Math.max(0, Math.floor(m.level || 0)), 0);
+  return Math.max(1, Math.floor(character.level || 1) - secSum);
+}
+
+/** PHB p.164 Multiclass Extra Attack: does NOT stack; returns highest granted by any single class */
+export function getMulticlassExtraAttackCount5e(
+  character: Pick<CharacterSheet, 'className' | 'level' | 'multiclassLevels'>
+): number {
+  const primaryLevel = getPrimaryClassLevel5e(character);
+  let best = getExtraAttackCountForClassLevel(character.className, primaryLevel);
+  for (const mc of character.multiclassLevels || []) {
+    best = Math.max(best, getExtraAttackCountForClassLevel(mc.className, mc.level));
+  }
+  return best;
+}
+
+/** PHB p.164 Multiclassing Proficiencies Gained when taking 1st level in a new class */
+export const MULTICLASS_PROFICIENCIES_5E: Record<string, string> = {
+  野蛮人: '盾牌；简易武器、军用武器',
+  吟游诗人: '轻甲；任选 1 项技能、1 种乐器',
+  牧师: '轻甲、中甲、盾牌',
+  德鲁伊: '轻甲、中甲、盾牌（非金属）',
+  战士: '轻甲、中甲、盾牌；简易武器、军用武器',
+  武僧: '简易武器、短剑',
+  圣武士: '轻甲、中甲、盾牌；简易武器、军用武器',
+  游侠: '轻甲、中甲、盾牌；简易武器、军用武器；任选 1 项游侠技能',
+  游荡者: '轻甲；盗贼工具；任选 1 项游荡者技能',
+  术士: '',
+  邪术师: '轻甲；简易武器',
+  法师: '',
+};
 
 export function getBardInspirationDie(level: number): number {
   if (level >= 15) return 12;

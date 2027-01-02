@@ -220,10 +220,13 @@ export interface Combatant {
   /** Active concentration-linked debuffs/buffs cast by this combatant (auto-cleared when concentration breaks!) */
   concentrationLinks?: Array<{
     targetCombatantId: string;
-    condition: ConditionTag | '加速' | '信仰护盾' | '缓慢' | '放逐' | '变形' | '场地' | '行动无踪' | '力墙';
+    condition: ConditionTag | '加速' | '信仰护盾' | '缓慢' | '放逐' | '变形' | '场地' | '行动无踪' | '力墙' | '飞行术' | '召唤';
     hazardZoneId?: string;
     wallIds?: string[];
+    summonedTokenIds?: string[];
   }>;
+  /** Tracks once-per-turn hazard zone triggers keyed by zoneId -> `${round}:${activeTurnIndex}` */
+  hazardZoneTriggeredTurn?: Record<string, string>;
   /** DM-granted or spell-granted custom buffs/debuffs with automated modifiers & round countdown */
   customBuffs?: CustomBuff[];
   /** V24: Distinguishes regular Invisibility (breaks on attack/spellcast) vs Greater Invisibility */
@@ -294,6 +297,8 @@ export interface ReactionSpellWindow {
   attackerCombatantId?: string;
   attackerName: string;
   attackRollTotal?: number;
+  /** Real attack roll bonus (for Protection style reroll & accurate re-evaluation) */
+  attackBonus?: number;
   targetAcBefore?: number;
   attackIsRanged?: boolean;
   attackIsMelee?: boolean;
@@ -320,11 +325,20 @@ export interface LairActionConfig {
   description?: string;
   /** Triggered every round at Initiative 20 (losing ties) */
   lastTriggeredRound?: number;
+  /** Optional structured 5e save/damage parameters for 1-click Lair Action execution */
+  saveAbility?: AbilityKey;
+  saveDc?: number;
+  damageExpr?: string;
+  damageType?: string;
+  saveHalfOnSuccess?: boolean;
+  applyConditionOnFail?: ConditionTag;
 }
 
 export interface CombatState {
   round: number;
   activeTurnIndex: number;
+  /** True once combat has started (keeps PL UI in "第 N 轮" even if current active combatant is hidden!) */
+  inCombat?: boolean;
   combatants: Combatant[];
   /** V26 Tier-3: Boss Lair Action triggered at Initiative 20 each round */
   lairAction?: LairActionConfig;

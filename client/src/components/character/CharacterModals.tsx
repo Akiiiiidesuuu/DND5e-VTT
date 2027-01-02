@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { ArrowUpCircle, BookOpen, Check, Coffee, Dices, Flame, Heart, Sparkles, X } from 'lucide-react';
 import {
   ABILITY_LIST,
+  applyConChangeRetroactiveHp5e,
+  applyShortRest5e,
   ASI_ABILITIES,
   BATTLE_MASTER_MANEUVERS,
   buildBattleMasterManeuverAction,
@@ -9,6 +12,7 @@ import {
   buildSpellSlotsForClassLevel,
   calcAbilityMod,
   calcHitDieAverage,
+  calcLevelUpHpGain5e,
   calcProficiencyBonus,
   CLASS_FIGHTING_STYLES,
   CLASS_SUBCLASSES,
@@ -23,22 +27,33 @@ import {
   getBardSongOfRestDie5e,
   getCharacterFeatsAndInvocations5e,
   getClassLevelUpInfo,
+  getPreparedSpellRule5e,
+  getPrimaryClassLevel5e,
   getSpellLearningQuota,
   getSpellProgressionForLevel,
   getSuperiorityDie,
   getSuperiorityMax,
   LUCKY_FEAT_ACTION,
   LUCKY_FEAT_RESOURCE,
+  MULTICLASS_PROFICIENCIES_5E,
+  RANGER_FAVORED_ENEMIES,
+  RANGER_FAVORED_TERRAINS,
   resolveClassIdByName,
+  scaleCantripDamageExpr,
   SKILL_LIST,
   SORCERER_METAMAGIC,
   SRD_CLASSES,
   SRD_FEATS,
   SRD_SPELLS,
+  validateEldritchInvocationChoice5e,
+  validateFeatChoice5e,
+  validateFightingStyleChoice5e,
+  validateLevelUpAsiOrFeat5e,
   WARLOCK_PACT_BOONS,
   type AbilityKey,
   type CharacterFeatureAction,
   type CharacterSheet,
+  type HitDieSize,
   type SkillKey,
   type SpellLevel,
 } from '@dnd-vtt/shared';
@@ -51,8 +66,19 @@ export const LevelUpModal: React.FC<{
   onClose: () => void;
   character: CharacterSheet;
 }> = ({ open, onClose, character }) => {
-  const { updateCharacter, rollDice, pushToast } = useVttStore();
+  const { updateCharacter, rollDice, pushToast, roomCode, savePreLevelUpSnapshot, requestConfirm } =
+    useVttStore(
+      useShallow((s) => ({
+        updateCharacter: s.updateCharacter,
+        rollDice: s.rollDice,
+        pushToast: s.pushToast,
+        roomCode: s.roomCode,
+        savePreLevelUpSnapshot: s.savePreLevelUpSnapshot,
+        requestConfirm: s.requestConfirm,
+      }))
+    );
   const [rolling, setRolling] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [multiclassMode, setMulticlassMode] = useState(false);
   const [multiclassTargetName, setMulticlassTargetName] = useState<string>(() => {
     const other = SRD_CLASSES.find((c) => c.name !== character.className);
@@ -60,18 +86,78 @@ export const LevelUpModal: React.FC<{
   });
 
   const nextLevel = Math.min(20, character.level + 1);
-  const classId = resolveClassIdByName(character.className);
+  const existingEntries: Array<{
+    className: string;
+    level: number;
+    subclass?: string;
+    hitDie: HitDieSize;
+  }> =
+    character.multiclassLevels && character.multiclassLevels.length > 0
+      ? character.multiclassLevels.some((e) => e.className === character.className)
+        ? character.multiclassLevels
+        : [
+            {
+              className: character.className,
+              level: getPrimaryClassLevel5e(character),
+              subclass: character.subclass,
+              hitDie: character.hitDie,
+            },
+            ...character.multiclassLevels,
+          ]
+      : [
+          {
+            className: character.className,
+            level: character.level,
+            subclass: character.subclass,
+            hitDie: character.hitDie,
+          },
+        ];
+
+  const mcPreset = SRD_CLASSES.find((c) => c.name === multiclassTargetName) || SRD_CLASSES[0];
+  const mcEligibility = multiclassMode
+    ? evaluateMulticlassEligibility5e(character, mcPreset.name)
+    : { eligible: true };
+
+  const targetClassName = multiclassMode ? mcPreset.name : character.className;
+  const targetHitDie: HitDieSize = multiclassMode ? mcPreset.hitDie : character.hitDie;
+  const classId = resolveClassIdByName(targetClassName);
   const subclassMeta = CLASS_SUBCLASSES[classId];
 
+  const existingTargetEntry = existingEntries.find((e) => e.className === targetClassName);
+  const currentTargetClassLevel = existingTargetEntry?.level ?? (multiclassMode ? 0 : character.level);
+  const nextTargetClassLevel = Math.min(20, currentTargetClassLevel + 1);
+  const existingTargetSubclass = existingTargetEntry?.subclass ?? (multiclassMode ? undefined : character.subclass);
+
   const [pickedSubclass, setPickedSubclass] = useState<string>(
-    character.subclass || subclassMeta?.options[0]?.name || ''
+    existingTargetSubclass || subclassMeta?.options[0]?.name || ''
   );
   const allowedStyleIds = CLASS_FIGHTING_STYLES[classId] || FIGHTING_STYLES.map((s) => s.id);
   const classFightingStyles = FIGHTING_STYLES.filter((s) => allowedStyleIds.includes(s.id));
+  const existingFeaturesText = character.featuresAndNotes || '';
+  const isStyleAlreadyLearned = (st: { id: string; name: string }) =>
+    existingFeaturesText.includes(st.name) || existingFeaturesText.includes(st.id);
+  const isInvocationAlreadyLearned = (inv: { id: string; name: string }) =>
+    existingFeaturesText.includes(inv.name) || existingFeaturesText.includes(inv.id);
+  const isMetamagicAlreadyLearned = (mm: { id: string; name: string }) =>
+    existingFeaturesText.includes(mm.name) || existingFeaturesText.includes(mm.id);
+  const isFavoredEnemyLearned = (fe: { id: string; name: string }) =>
+    existingFeaturesText.includes(fe.name) || existingFeaturesText.includes(fe.id);
+  const isFavoredTerrainLearned = (ft: { id: string; name: string }) =>
+    existingFeaturesText.includes(ft.name) || existingFeaturesText.includes(ft.id);
+  const firstUnlearnedStyle =
+    classFightingStyles.find((s) => !isStyleAlreadyLearned(s)) ||
+    classFightingStyles[0] ||
+    FIGHTING_STYLES[0];
+  const firstUnlearnedFeat =
+    SRD_FEATS.find((f) => !validateFeatChoice5e(character, f.id).alreadyLearned) || SRD_FEATS[0];
+  const firstValidResilientAb =
+    ASI_ABILITIES.find(
+      (k) => character.abilities[k] < 20 && (character.savingThrows[k] || 0) < 1
+    ) ||
+    ASI_ABILITIES.find((k) => character.abilities[k] < 20) ||
+    'con';
 
-  const [pickedFightingStyle, setPickedFightingStyle] = useState<string>(
-    classFightingStyles[0]?.id || FIGHTING_STYLES[0].id
-  );
+  const [pickedFightingStyle, setPickedFightingStyle] = useState<string>(firstUnlearnedStyle.id);
   const [pickedExpertise, setPickedExpertise] = useState<SkillKey[]>([]);
   const [pickedLoreSkills, setPickedLoreSkills] = useState<SkillKey[]>([]);
   const [pickedManeuvers, setPickedManeuvers] = useState<string[]>([]);
@@ -79,70 +165,153 @@ export const LevelUpModal: React.FC<{
   const [pickedPactBoon, setPickedPactBoon] = useState<string>(WARLOCK_PACT_BOONS[0].id);
   const [pickedTomeCantrips, setPickedTomeCantrips] = useState<string[]>([]);
   const [pickedMetamagic, setPickedMetamagic] = useState<string[]>([]);
+  const [pickedFavoredEnemies, setPickedFavoredEnemies] = useState<string[]>([]);
+  const [pickedFavoredTerrains, setPickedFavoredTerrains] = useState<string[]>([]);
   const [asiMode, setAsiMode] = useState<'asi' | 'feat'>('asi');
   const [asiPick1, setAsiPick1] = useState<AbilityKey>('str');
   const [asiPick2, setAsiPick2] = useState<AbilityKey>('con');
-  const [pickedFeatId, setPickedFeatId] = useState<string>(SRD_FEATS[0].id);
-  const [resilientAbility, setResilientAbility] = useState<AbilityKey>('con');
+  const [pickedFeatId, setPickedFeatId] = useState<string>(firstUnlearnedFeat.id);
+  const [resilientAbility, setResilientAbility] = useState<AbilityKey>(firstValidResilientAb);
   const [pickedNewSpellIds, setPickedNewSpellIds] = useState<string[]>([]);
   const [pickedMagicalSecrets, setPickedMagicalSecrets] = useState<string[]>([]);
   const [pickedArcanumId, setPickedArcanumId] = useState<string>('');
   const [swapOutSpellId, setSwapOutSpellId] = useState<string>('');
   const [swapInSpellId, setSwapInSpellId] = useState<string>('');
 
-  // Reset level-specific selections whenever modal opens for a new level
+  // Reset modal-level mode only when modal opens for a new level
   useEffect(() => {
     if (!open) return;
-    setPickedSubclass(character.subclass || subclassMeta?.options[0]?.name || '');
-    setPickedFightingStyle(classFightingStyles[0]?.id || FIGHTING_STYLES[0].id);
+    setMulticlassMode(false);
+    setSubmitting(false);
+    setRolling(false);
+  }, [open, nextLevel]);
+
+  // Reset class-specific selections whenever modal opens or target class changes
+  useEffect(() => {
+    if (!open) return;
+    setPickedSubclass(existingTargetSubclass || subclassMeta?.options[0]?.name || '');
+    setPickedFightingStyle(firstUnlearnedStyle.id);
     setPickedExpertise([]);
     setPickedLoreSkills([]);
     setPickedManeuvers([]);
     setPickedInvocations([]);
     setPickedTomeCantrips([]);
     setPickedMetamagic([]);
+    setPickedFavoredEnemies([]);
+    setPickedFavoredTerrains([]);
     setPickedNewSpellIds([]);
     setPickedMagicalSecrets([]);
     setPickedArcanumId('');
     setSwapOutSpellId('');
     setSwapInSpellId('');
-    setMulticlassMode(false);
-  }, [open, nextLevel, classId, character.subclass, subclassMeta]);
+    setPickedFeatId(firstUnlearnedFeat.id);
+    setResilientAbility(firstValidResilientAb);
+    const capFor = (k: AbilityKey) =>
+      classId === 'barbarian' && nextTargetClassLevel === 20 && (k === 'str' || k === 'con')
+        ? 24
+        : 20;
+    const avail1 = ASI_ABILITIES.find((k) => character.abilities[k] < capFor(k)) || 'str';
+    const avail2 =
+      ASI_ABILITIES.find((k) => k !== avail1 && character.abilities[k] < capFor(k)) ||
+      (character.abilities[avail1] + 1 < capFor(avail1) ? avail1 : 'con');
+    setAsiPick1(avail1);
+    setAsiPick2(avail2);
+  }, [open, nextLevel, targetClassName, classId, existingTargetSubclass, subclassMeta]);
 
   if (!open) return null;
 
-  const baseLevelInfo = getClassLevelUpInfo(classId, nextLevel, character.subclass);
-  const effectiveSubclass = baseLevelInfo.unlocksSubclass ? pickedSubclass : character.subclass;
-  const levelInfo = getClassLevelUpInfo(classId, nextLevel, effectiveSubclass);
+  const isBarbarianPrimalChampion = classId === 'barbarian' && nextTargetClassLevel === 20;
+  const baseLevelInfo = getClassLevelUpInfo(classId, nextTargetClassLevel, existingTargetSubclass);
+  const effectiveSubclass = baseLevelInfo.unlocksSubclass ? pickedSubclass : existingTargetSubclass;
+  const levelInfo = getClassLevelUpInfo(classId, nextTargetClassLevel, effectiveSubclass);
 
-  const spellProg = getSpellProgressionForLevel(classId, nextLevel, effectiveSubclass);
-  const spellQuota = getSpellLearningQuota(classId, nextLevel, effectiveSubclass);
-  const previewSlotsResult = buildSpellSlotsForClassLevel(
-    character.className,
-    nextLevel,
-    effectiveSubclass,
-    character.spellSlots,
-    character.pactSlots
-  );
+  const previewMulticlassEntries = existingTargetEntry
+    ? existingEntries.map((e) =>
+        e.className === targetClassName
+          ? { ...e, level: nextTargetClassLevel, subclass: effectiveSubclass }
+          : e
+      )
+    : [
+        ...existingEntries,
+        {
+          className: targetClassName,
+          level: nextTargetClassLevel,
+          subclass: effectiveSubclass,
+          hitDie: targetHitDie,
+        },
+      ];
+  const isResultMulticlassed = previewMulticlassEntries.length > 1;
+  const mcNewProf =
+    multiclassMode && nextTargetClassLevel === 1
+      ? MULTICLASS_PROFICIENCIES_5E[targetClassName] || ''
+      : '';
+
+  const spellProg = getSpellProgressionForLevel(classId, nextTargetClassLevel, effectiveSubclass);
+  const spellQuota = getSpellLearningQuota(classId, nextTargetClassLevel, effectiveSubclass);
+
+  // Accurate spell slot preview (PHB p.164-165 merged slots whenever multiclassed!)
+  const previewSlotsResult = (() => {
+    if (isResultMulticlassed) {
+      const mcCalc = computeMulticlassSpellSlots5e(previewMulticlassEntries);
+      const merged = { ...character.spellSlots };
+      for (const lvl of [1, 2, 3, 4, 5, 6, 7, 8, 9] as SpellLevel[]) {
+        const nextMax = Math.max(
+          mcCalc.slots[lvl] || 0,
+          lvl >= 6 ? character.spellSlots[lvl]?.max || 0 : 0
+        );
+        merged[lvl] = {
+          max: nextMax,
+          used: Math.min(character.spellSlots[lvl]?.used || 0, nextMax),
+        };
+      }
+      const warlockEntry = previewMulticlassEntries.find(
+        (e) => resolveClassIdByName(e.className) === 'warlock'
+      );
+      const pactSlots = warlockEntry
+        ? buildSpellSlotsForClassLevel(
+            '邪术师',
+            warlockEntry.level,
+            warlockEntry.subclass,
+            character.spellSlots,
+            character.pactSlots
+          ).pactSlots
+        : character.pactSlots;
+      return { spellSlots: merged, pactSlots, effectiveCasterLevel: mcCalc.effectiveCasterLevel };
+    }
+    const single = buildSpellSlotsForClassLevel(
+      targetClassName,
+      nextTargetClassLevel,
+      effectiveSubclass,
+      character.spellSlots,
+      character.pactSlots
+    );
+    return { ...single, effectiveCasterLevel: nextTargetClassLevel };
+  })();
 
   const oldPb = calcProficiencyBonus(character.level);
   const nextPb = calcProficiencyBonus(nextLevel);
-  const oldConMod = calcAbilityMod(character.abilities.con);
 
   const chosenFeat = SRD_FEATS.find((f) => f.id === pickedFeatId);
   const conBonusFromAsi =
-    levelInfo.unlocksAsiOrFeat && asiMode === 'asi'
+    (levelInfo.unlocksAsiOrFeat && asiMode === 'asi'
       ? (asiPick1 === 'con' ? 1 : 0) + (asiPick2 === 'con' ? 1 : 0)
       : levelInfo.unlocksAsiOrFeat &&
           asiMode === 'feat' &&
           chosenFeat?.chooseSaveAbility &&
           resilientAbility === 'con'
         ? 1
-        : 0;
-  const effectiveCon = Math.min(20, character.abilities.con + conBonusFromAsi);
+        : 0) + (isBarbarianPrimalChampion ? 4 : 0);
+  const conCap = isBarbarianPrimalChampion ? 24 : 20;
+  const effectiveCon = Math.min(conCap, character.abilities.con + conBonusFromAsi);
   const conMod = calcAbilityMod(effectiveCon);
-  // Retroactive HP increase when Constitution modifier rises!
-  const retroactiveConHp = Math.max(0, (conMod - oldConMod) * character.level);
+  // Retroactive HP adjustment when Constitution modifier changes!
+  const retroactiveConHp = applyConChangeRetroactiveHp5e({
+    currentMaxHp: character.hp.max,
+    currentHp: character.hp.current,
+    level: character.level,
+    oldConScore: character.abilities.con,
+    newConScore: effectiveCon,
+  }).delta;
   const alreadyHasTough = getCharacterFeatsAndInvocations5e(character).tough;
   const toughBonus =
     levelInfo.unlocksAsiOrFeat && asiMode === 'feat' && chosenFeat?.hpPerLevelAdd
@@ -152,12 +321,14 @@ export const LevelUpModal: React.FC<{
         : 0;
   const draconicBonus = classId === 'sorcerer' && effectiveSubclass === '龙族血脉' ? 1 : 0;
   const hillDwarfBonus = (character.subrace || '').includes('丘陵矮人') ? 1 : 0;
+  const flatHpExtras = toughBonus + draconicBonus + hillDwarfBonus;
   const avgGain =
-    Math.max(1, calcHitDieAverage(character.hitDie) + conMod) +
-    retroactiveConHp +
-    toughBonus +
-    draconicBonus +
-    hillDwarfBonus;
+    calcLevelUpHpGain5e({
+      hitDie: targetHitDie,
+      conScore: effectiveCon,
+      mode: 'average',
+      bonusPerLevel: flatHpExtras,
+    }) + retroactiveConHp;
 
   const existingSpellIds = new Set((character.knownSpells || []).map((s) => s.id));
   const learnableCantrips =
@@ -202,11 +373,12 @@ export const LevelUpModal: React.FC<{
         )
       : [];
 
-  // Warlock Mystic Arcanum (Lv.11/13/15/17 -> 6th/7th/8th/9th spell)
+  // Warlock Mystic Arcanum (Lv.11/13/15/17 -> 6th/7th/8th/9th Warlock spell)
   const arcanumCandidates = levelInfo.mysticArcanumLevel
     ? SRD_SPELLS.filter(
         (sp) =>
           sp.level === levelInfo.mysticArcanumLevel &&
+          sp.classes.includes('warlock') &&
           !existingSpellIds.has(sp.id)
       )
     : [];
@@ -255,6 +427,47 @@ export const LevelUpModal: React.FC<{
 
   // Required-choice validation so players don't accidentally skip mandatory selections!
   const missingRequired: string[] = [];
+  if (multiclassMode && !mcEligibility.eligible) {
+    missingRequired.push(`兼职先决条件未满足（${mcEligibility.reason || '属性不足'}）`);
+  }
+  if (levelInfo.unlocksSubclass && subclassMeta && !pickedSubclass) {
+    missingRequired.push('子职业选择');
+  }
+  if (levelInfo.unlocksFightingStyle) {
+    const fsCheck = validateFightingStyleChoice5e(
+      { className: targetClassName, featuresAndNotes: character.featuresAndNotes },
+      pickedFightingStyle
+    );
+    if (!fsCheck.ok) {
+      missingRequired.push(fsCheck.error || '战斗风格选择');
+    }
+  }
+  if (levelInfo.unlocksAsiOrFeat) {
+    if (asiMode === 'asi') {
+      const effectiveCap = isBarbarianPrimalChampion ? 24 : 20;
+      const abilitiesForCheck = { ...character.abilities };
+      if (isBarbarianPrimalChampion) {
+        abilitiesForCheck.str = Math.min(24, abilitiesForCheck.str + 4);
+        abilitiesForCheck.con = Math.min(24, abilitiesForCheck.con + 4);
+      }
+      const asiCheck = validateLevelUpAsiOrFeat5e({
+        mode: 'asi',
+        currentAbilities: abilitiesForCheck,
+        asiPicks: [asiPick1, asiPick2],
+        abilityCap: effectiveCap,
+      });
+      if (!asiCheck.ok) {
+        missingRequired.push(asiCheck.error || '属性提升上限校验未通过');
+      }
+    } else {
+      const featCheck = validateFeatChoice5e(character, pickedFeatId, {
+        resilientAbility: chosenFeat?.chooseSaveAbility ? resilientAbility : undefined,
+      });
+      if (!featCheck.ok) {
+        missingRequired.push(featCheck.error || '专长选择不合法');
+      }
+    }
+  }
   if (levelInfo.expertiseChoicesCount > 0 && expertiseCandidates.length >= levelInfo.expertiseChoicesCount && pickedExpertise.length < levelInfo.expertiseChoicesCount) {
     missingRequired.push(`专精技能（已选 ${pickedExpertise.length}/${levelInfo.expertiseChoicesCount}）`);
   }
@@ -273,12 +486,47 @@ export const LevelUpModal: React.FC<{
   if (levelInfo.metamagicChoicesCount > 0 && pickedMetamagic.length < levelInfo.metamagicChoicesCount) {
     missingRequired.push(`超魔法（已选 ${pickedMetamagic.length}/${levelInfo.metamagicChoicesCount}）`);
   }
+  if (levelInfo.favoredEnemyCount > 0 && pickedFavoredEnemies.length < levelInfo.favoredEnemyCount) {
+    missingRequired.push(`游侠宿敌（已选 ${pickedFavoredEnemies.length}/${levelInfo.favoredEnemyCount}）`);
+  }
+  if (levelInfo.favoredTerrainCount > 0 && pickedFavoredTerrains.length < levelInfo.favoredTerrainCount) {
+    missingRequired.push(`偏好地形（已选 ${pickedFavoredTerrains.length}/${levelInfo.favoredTerrainCount}）`);
+  }
   if (levelInfo.magicalSecretsCount > 0 && magicalSecretCandidates.length >= levelInfo.magicalSecretsCount && pickedMagicalSecrets.length < levelInfo.magicalSecretsCount) {
     missingRequired.push(`魔法秘密法术（已选 ${pickedMagicalSecrets.length}/${levelInfo.magicalSecretsCount}）`);
   }
   if (levelInfo.mysticArcanumLevel && arcanumCandidates.length > 0 && !pickedArcanumId) {
     missingRequired.push(`${levelInfo.mysticArcanumLevel}环秘法奥义`);
   }
+
+  const hasUnsavedChoices =
+    multiclassMode ||
+    pickedExpertise.length > 0 ||
+    pickedLoreSkills.length > 0 ||
+    pickedManeuvers.length > 0 ||
+    pickedInvocations.length > 0 ||
+    pickedTomeCantrips.length > 0 ||
+    pickedMetamagic.length > 0 ||
+    pickedFavoredEnemies.length > 0 ||
+    pickedFavoredTerrains.length > 0 ||
+    pickedNewSpellIds.length > 0 ||
+    pickedMagicalSecrets.length > 0 ||
+    Boolean(pickedArcanumId) ||
+    Boolean(swapOutSpellId);
+
+  const handleRequestClose = async () => {
+    if (submitting || rolling) return;
+    if (hasUnsavedChoices) {
+      const ok = await requestConfirm({
+        title: '放弃当前升级配置？',
+        message: '你已勾选了部分升级选项，关闭弹窗不会保存这些更改，确定要放弃吗？',
+        confirmLabel: '放弃并关闭',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    onClose();
+  };
 
   const toggleMultiPick = <T,>(
     item: T,
@@ -311,11 +559,44 @@ export const LevelUpModal: React.FC<{
     }
   }
 
-  const applyLevelUp = (hpGain: number, methodLabel: string) => {
+  const consumeQuotaOnServer = (): Promise<{ ok: boolean; error?: string }> => {
+    if (!roomCode) return Promise.resolve({ ok: true });
+    const sock = getSocket();
+    if (!sock.connected) return Promise.resolve({ ok: true });
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({ ok: true });
+        }
+      }, 3500);
+      sock.emit('character:consume-level-up', {}, (res?: { ok?: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve({ ok: res?.ok !== false, error: res?.error });
+      });
+    });
+  };
+
+  const applyLevelUp = async (hpGain: number, methodLabel: string) => {
+    if (submitting) return;
     if (missingRequired.length > 0) {
       pushToast(`请先完成以下必选项：${missingRequired.join('、')}`, 'warn');
       return;
     }
+
+    setSubmitting(true);
+    const quotaRes = await consumeQuotaOnServer();
+    if (!quotaRes.ok) {
+      setSubmitting(false);
+      pushToast(`🚫 ${quotaRes.error || '当前没有可用的升级额度，无法完成升级'}`, 'error');
+      return;
+    }
+
+    // Save 1-time pre-level-up snapshot BEFORE mutating character so player can Undo if misclicked!
+    savePreLevelUpSnapshot(character);
 
     const allPickedSpellIds = new Set<string>([
       ...pickedNewSpellIds,
@@ -330,6 +611,8 @@ export const LevelUpModal: React.FC<{
     );
 
     const logNotes: string[] = [];
+    if (multiclassMode) logNotes.push(`兼职 ${targetClassName} Lv.${nextTargetClassLevel}`);
+    if (mcNewProf) logNotes.push(`兼职熟练项：${mcNewProf}`);
     if (levelInfo.unlocksSubclass && pickedSubclass) logNotes.push(`子职业：${pickedSubclass}`);
 
     const styleObj = levelInfo.unlocksFightingStyle
@@ -371,6 +654,19 @@ export const LevelUpModal: React.FC<{
       logNotes.push(`超魔法：${names.join('、')}`);
     }
 
+    if (levelInfo.favoredEnemyCount > 0 && pickedFavoredEnemies.length > 0) {
+      const names = pickedFavoredEnemies.map(
+        (id) => RANGER_FAVORED_ENEMIES.find((x) => x.id === id)?.name || id
+      );
+      logNotes.push(`宿敌：${names.join('、')}`);
+    }
+    if (levelInfo.favoredTerrainCount > 0 && pickedFavoredTerrains.length > 0) {
+      const names = pickedFavoredTerrains.map(
+        (id) => RANGER_FAVORED_TERRAINS.find((x) => x.id === id)?.name || id
+      );
+      logNotes.push(`偏好地形：${names.join('、')}`);
+    }
+
     if (levelInfo.unlocksAsiOrFeat) {
       if (asiMode === 'asi') {
         const l1 = ABILITY_LIST.find((a) => a.key === asiPick1)?.label;
@@ -394,13 +690,22 @@ export const LevelUpModal: React.FC<{
       logNotes.push(`新习得法术：${newSpells.map((s) => s.name).join('、')}`);
     }
 
+    let overflowUnpreparedCount = 0;
+
     updateCharacter((prev) => {
+      const prevDerived = computeEquipmentDerivedStats5e(prev);
       const nextAbilities = { ...prev.abilities };
       const nextSaves = { ...prev.savingThrows };
       const nextInitOverride = prev.initBonusOverride;
       let nextSpeed = prev.speed + levelInfo.monkSpeedIncrement;
 
-      if (classId === 'barbarian' && nextLevel === 5) nextSpeed += 10;
+      if (classId === 'barbarian' && nextTargetClassLevel === 5) nextSpeed += 10;
+
+      // Barbarian Lv.20 Primal Champion: STR & CON +4 (cap 24!)
+      if (isBarbarianPrimalChampion) {
+        nextAbilities.str = Math.min(24, nextAbilities.str + 4);
+        nextAbilities.con = Math.min(24, nextAbilities.con + 4);
+      }
 
       // Monk Lv.14 Diamond Soul: proficient in ALL 6 saving throws!
       if (levelInfo.monkDiamondSoul) {
@@ -409,16 +714,17 @@ export const LevelUpModal: React.FC<{
         }
       }
       // Rogue Lv.15 Slippery Mind: proficient in Wisdom saving throws!
-      if (classId === 'rogue' && nextLevel === 15 && (nextSaves.wis || 0) < 1) {
+      if (classId === 'rogue' && nextTargetClassLevel === 15 && (nextSaves.wis || 0) < 1) {
         nextSaves.wis = 1;
       }
 
       if (levelInfo.unlocksAsiOrFeat) {
         if (asiMode === 'asi') {
-          nextAbilities[asiPick1] = Math.min(20, nextAbilities[asiPick1] + 1);
-          nextAbilities[asiPick2] = Math.min(20, nextAbilities[asiPick2] + 1);
+          const cap1 = isBarbarianPrimalChampion && (asiPick1 === 'str' || asiPick1 === 'con') ? 24 : 20;
+          const cap2 = isBarbarianPrimalChampion && (asiPick2 === 'str' || asiPick2 === 'con') ? 24 : 20;
+          nextAbilities[asiPick1] = Math.min(cap1, nextAbilities[asiPick1] + 1);
+          nextAbilities[asiPick2] = Math.min(cap2, nextAbilities[asiPick2] + 1);
         } else if (chosenFeat) {
-          // Alert (+5 init) is computed dynamically by getCharacterInitBonus5e so future DEX / Jack of All Trades still scale!
           if (chosenFeat.speedBonusAdd) {
             nextSpeed += chosenFeat.speedBonusAdd;
           }
@@ -434,7 +740,7 @@ export const LevelUpModal: React.FC<{
         }
       }
 
-      // Upgrade chosen Expertise skills to 2 (+2*PB) & Lore Bard bonus skills to 1 (+PB)
+      // Upgrade chosen Expertise skills to 2 (+2*PB), Lore Bard bonus skills & Beguiling Influence to 1 (+PB)
       const nextSkills = { ...prev.skills };
       for (const sk of pickedExpertise) {
         nextSkills[sk] = 2;
@@ -442,8 +748,12 @@ export const LevelUpModal: React.FC<{
       for (const sk of pickedLoreSkills) {
         if ((nextSkills[sk] || 0) < 1) nextSkills[sk] = 1;
       }
+      if (pickedInvocations.includes('beguiling-influence')) {
+        if ((nextSkills.deception || 0) < 1) nextSkills.deception = 1;
+        if ((nextSkills.persuasion || 0) < 1) nextSkills.persuasion = 1;
+      }
 
-      // Auto-set Spellcasting Ability if Eldritch Knight / Arcane Trickster / Paladin Lv.2 / Ranger Lv.2
+      // Auto-set Spellcasting Ability if Eldritch Knight / Arcane Trickster / Paladin / Ranger / Multiclass Caster
       let nextSpellAbility = prev.spellcastingAbility;
       if (!nextSpellAbility) {
         if (effectiveSubclass === '奥法骑士' || effectiveSubclass === '诡术师') {
@@ -452,63 +762,71 @@ export const LevelUpModal: React.FC<{
           nextSpellAbility = 'cha';
         } else if (classId === 'ranger') {
           nextSpellAbility = 'wis';
+        } else if (multiclassMode && mcPreset.spellcastingAbility) {
+          nextSpellAbility = mcPreset.spellcastingAbility;
         }
       }
 
-      const { spellSlots, pactSlots } = buildSpellSlotsForClassLevel(
-        prev.className,
-        nextLevel,
-        effectiveSubclass,
-        prev.spellSlots,
-        prev.pactSlots
-      );
+      const nextMulticlassEntries = isResultMulticlassed ? previewMulticlassEntries : undefined;
+      const spellSlots = previewSlotsResult.spellSlots;
+      const pactSlots = previewSlotsResult.pactSlots;
 
-      // Auto-scale ALL class resources through Lv.20
+      // Auto-scale ALL class resources through Lv.20 (using target class level & updated ability mods!)
       const scaledResources = prev.resources.map((r) => {
         if (classId === 'monk' && r.name.includes('气点')) {
-          return { ...r, max: nextLevel, current: nextLevel };
+          return { ...r, max: nextTargetClassLevel, current: nextTargetClassLevel };
         }
         if (classId === 'sorcerer' && r.name.includes('术法点')) {
-          return { ...r, max: nextLevel, current: nextLevel };
+          return { ...r, max: nextTargetClassLevel, current: nextTargetClassLevel };
         }
         if (classId === 'paladin' && r.name.includes('圣疗')) {
-          return { ...r, max: nextLevel * 5, current: nextLevel * 5 };
+          return { ...r, max: nextTargetClassLevel * 5, current: nextTargetClassLevel * 5 };
         }
         if (classId === 'barbarian' && r.name.includes('狂暴')) {
-          const rMax = getBarbarianRageMax(nextLevel);
+          const rMax = getBarbarianRageMax(nextTargetClassLevel);
           return { ...r, max: rMax, current: rMax };
         }
         if (classId === 'bard' && r.name.includes('诗人激励')) {
-          const die = getBardInspirationDie(nextLevel);
+          const die = getBardInspirationDie(nextTargetClassLevel);
+          const chaMax = Math.max(1, calcAbilityMod(nextAbilities.cha));
           return {
             ...r,
             name: `诗人激励 (d${die})`,
-            resetOn: nextLevel >= 5 ? ('short' as const) : ('long' as const),
+            max: chaMax,
+            current: chaMax,
+            resetOn: nextTargetClassLevel >= 5 ? ('short' as const) : ('long' as const),
           };
         }
+        if (classId === 'cleric' && r.name.includes('守卫闪光')) {
+          const wisMax = Math.max(1, calcAbilityMod(nextAbilities.wis));
+          return { ...r, max: wisMax, current: wisMax };
+        }
+        if (classId === 'druid' && r.name.includes('荒野形态') && nextTargetClassLevel >= 20) {
+          return { ...r, max: 99, current: 99 };
+        }
         if (classId === 'fighter' && r.name.includes('卓越骰')) {
-          const sDie = getSuperiorityDie(nextLevel);
-          const sMax = getSuperiorityMax(nextLevel);
+          const sDie = getSuperiorityDie(nextTargetClassLevel);
+          const sMax = getSuperiorityMax(nextTargetClassLevel);
           return { ...r, name: `卓越骰 (d${sDie})`, max: sMax, current: sMax };
         }
         if (classId === 'fighter' && r.name.includes('动作如潮')) {
-          const surgeMax = nextLevel >= 17 ? 2 : 1;
+          const surgeMax = nextTargetClassLevel >= 17 ? 2 : 1;
           return { ...r, max: surgeMax, current: surgeMax };
         }
         if (classId === 'fighter' && r.name.includes('不屈')) {
-          const indMax = nextLevel >= 17 ? 3 : nextLevel >= 13 ? 2 : 1;
+          const indMax = nextTargetClassLevel >= 17 ? 3 : nextTargetClassLevel >= 13 ? 2 : 1;
           return { ...r, max: indMax, current: indMax };
         }
         if (classId === 'cleric' && r.name.includes('引导神力')) {
-          const cdMax = nextLevel >= 18 ? 3 : nextLevel >= 6 ? 2 : 1;
+          const cdMax = nextTargetClassLevel >= 18 ? 3 : nextTargetClassLevel >= 6 ? 2 : 1;
           return { ...r, max: cdMax, current: cdMax };
         }
         return r;
       });
 
       const kit = buildClassFeatureKit(
-        prev.className,
-        nextLevel,
+        targetClassName,
+        nextTargetClassLevel,
         effectiveSubclass,
         nextAbilities
       );
@@ -532,7 +850,7 @@ export const LevelUpModal: React.FC<{
       const extraFeatureActions: CharacterFeatureAction[] = [...nonBmKitActions];
 
       for (const mId of pickedManeuvers) {
-        const built = buildBattleMasterManeuverAction(mId, nextLevel);
+        const built = buildBattleMasterManeuverAction(mId, nextTargetClassLevel);
         if (built) extraFeatureActions.push(built);
       }
 
@@ -556,12 +874,26 @@ export const LevelUpModal: React.FC<{
         });
       }
 
+      // Scale Rogue Sneak Attack (by Rogue class level!) & starter cantrip entries in attacks[] (by total level!)
+      const cantripPresetByName = new Map(
+        SRD_SPELLS.filter((s) => s.level === 0 && s.damageExpr).map((s) => [s.name, s])
+      );
       const nextAttacks = prev.attacks.map((a) => {
         if (classId === 'rogue' && a.name.includes('偷袭')) {
-          return { ...a, actionCost: 'free' as const, damageExpr: `${Math.ceil(nextLevel / 2)}d6` };
+          return {
+            ...a,
+            actionCost: 'free' as const,
+            damageExpr: `${Math.ceil(nextTargetClassLevel / 2)}d6`,
+          };
         }
         if (pickedInvocations.includes('agonizing-blast') && a.name.includes('魔能爆')) {
           return { ...a, addAbilityToDamage: true };
+        }
+        // Keep starter cantrip attack cards in sync with total character level (Lv.5/11/17)
+        for (const [spName, spPreset] of cantripPresetByName.entries()) {
+          if (a.name.includes(spName) && spPreset.id !== 'sp-eldritch-blast' && spPreset.damageExpr) {
+            return { ...a, damageExpr: scaleCantripDamageExpr(spPreset.damageExpr, nextLevel) };
+          }
         }
         return a;
       });
@@ -578,12 +910,36 @@ export const LevelUpModal: React.FC<{
           summary: '魔能祈唤：随意对自己施放法师护甲，AC 变为 13 + 敏捷调整值，不消耗法术位！',
         });
       }
+      if (pickedInvocations.includes('mask-of-many-faces')) {
+        invocationSpells.push({
+          id: 'sp-disguise-self',
+          name: '易容术 (千面之貌·免费)',
+          level: 0,
+          actionCost: 'action',
+          attackType: 'utility',
+          range: '自身',
+          summary: '魔能祈唤：随意施放易容术，不消耗法术位！',
+        });
+      }
+      if (pickedInvocations.includes('fiendish-vigor')) {
+        invocationSpells.push({
+          id: 'sp-false-life',
+          name: '虚假生命 (邪魔活力·免费)',
+          level: 0,
+          actionCost: 'action',
+          attackType: 'utility',
+          damageExpr: '1d4+4',
+          damageType: '临时生命',
+          range: '自身',
+          summary: '魔能祈唤：随意以 1 环施放虚假生命获取 1d4+4 临时生命值！',
+        });
+      }
 
-      // Refresh superiority die size on previously learned Battle Master maneuvers
+      // Refresh superiority die size on previously learned Battle Master maneuvers (using Fighter level!)
       const prevActsMap = new Map<string, CharacterFeatureAction>();
       for (const a of prev.featureActions || []) {
-        if (a.id.startsWith('bm-')) {
-          const refreshed = buildBattleMasterManeuverAction(a.id, nextLevel);
+        if (classId === 'fighter' && a.id.startsWith('bm-')) {
+          const refreshed = buildBattleMasterManeuverAction(a.id, nextTargetClassLevel);
           prevActsMap.set(a.id, refreshed || a);
         } else {
           prevActsMap.set(a.id, a);
@@ -592,38 +948,84 @@ export const LevelUpModal: React.FC<{
       for (const a of extraFeatureActions) prevActsMap.set(a.id, a);
       const mergedFeatureActions = Array.from(prevActsMap.values());
 
-      // Apply Spell Swap removal if selected, then merge newly learned spells
+      // Apply Spell Swap removal if selected, then merge newly learned spells respecting prepared-spell cap!
       const existingSpellMap = new Map<string, (typeof invocationSpells)[number]>();
       for (const sp of prev.knownSpells || []) {
         if (swapOutSpellId && swapInSpellId && sp.id === swapOutSpellId) continue;
         existingSpellMap.set(sp.id, sp);
       }
-      for (const sp of invocationSpells) existingSpellMap.set(sp.id, sp);
+      const prepRuleAfter = getPreparedSpellRule5e({
+        className: targetClassName,
+        level: nextTargetClassLevel,
+        abilities: nextAbilities,
+        spellcastingAbility: nextSpellAbility,
+        knownSpells: Array.from(existingSpellMap.values()),
+      });
+      let preparedCountNow = prepRuleAfter.currentPreparedCount;
+      for (const sp of invocationSpells) {
+        if (prepRuleAfter.isPreparedCaster && sp.level >= 1) {
+          if (preparedCountNow < prepRuleAfter.maxPrepared) {
+            existingSpellMap.set(sp.id, { ...sp, prepared: true });
+            preparedCountNow += 1;
+          } else {
+            existingSpellMap.set(sp.id, { ...sp, prepared: false });
+            overflowUnpreparedCount += 1;
+          }
+        } else {
+          existingSpellMap.set(sp.id, sp);
+        }
+      }
 
+      // Update proficiencies text (Lv.1 multiclass proficiencies + Valor Bard Lv.3 + Life Cleric Lv.1)
+      let nextProfText = prev.proficienciesText || '';
+      if (mcNewProf && !nextProfText.includes(mcNewProf)) {
+        nextProfText = `${nextProfText}\n兼职熟练（${targetClassName}）：${mcNewProf}`.trim();
+      }
+      if (classId === 'bard' && effectiveSubclass === '勇气学院' && nextTargetClassLevel === 3) {
+        const valorProf = '勇气学院熟练：中甲、盾牌、军用武器';
+        if (!nextProfText.includes('勇气学院熟练')) {
+          nextProfText = `${nextProfText}\n${valorProf}`.trim();
+        }
+      }
+
+      const recordHeader = multiclassMode
+        ? `\n【Lv.${nextLevel} 兼职记录：${targetClassName} Lv.${nextTargetClassLevel}】`
+        : `\n【Lv.${nextLevel} 升级记录${isResultMulticlassed ? `（${targetClassName} Lv.${nextTargetClassLevel}）` : ''}】`;
       const appendedNotes = [
-        `\n【Lv.${nextLevel} 升级记录】`,
+        recordHeader,
         ...levelInfo.features.map((f) => `• ${f.name}：${f.description}`),
         ...logNotes.map((n) => `• ${n}`),
       ].join('\n');
-      const nextFeaturesAndNotes = `${prev.featuresAndNotes || ''}${appendedNotes}`;
-      // Recompute AC via equipment/Defense/Unarmored rules so Defense (+1 AC) ONLY applies while wearing armor!
+      const nextFeaturesAndNotes = `${prev.featuresAndNotes || ''}${appendedNotes}`.trim();
+
+      // Recompute AC & equipment speed delta (e.g. STR ASI lifting Heavy Armor -10ft penalty!)
       const derivedAfter = computeEquipmentDerivedStats5e({
         ...prev,
-        subclass: effectiveSubclass,
+        subclass: multiclassMode ? prev.subclass : effectiveSubclass,
         abilities: nextAbilities,
+        proficienciesText: nextProfText,
         featuresAndNotes: nextFeaturesAndNotes,
       });
       const nextAc = derivedAfter.computedAc ?? prev.ac;
+      const eqSpeedDelta = derivedAfter.speedBonus - prevDerived.speedBonus;
+      nextSpeed = Math.max(5, nextSpeed + eqSpeedDelta);
+
+      // Track per-die-size hit dice pool for multiclassed characters (backwards-compatible!)
+      const prevPool: Partial<Record<HitDieSize, { current: number; max: number }>> = prev.hitDiceBySize
+        ? { ...prev.hitDiceBySize }
+        : { [prev.hitDie]: { current: prev.hitDice.current, max: prev.hitDice.max } };
+      const curBucket = prevPool[targetHitDie] || { current: 0, max: 0 };
+      prevPool[targetHitDie] = {
+        current: curBucket.current + 1,
+        max: curBucket.max + 1,
+      };
 
       return {
         ...prev,
         level: nextLevel,
-        subclass: effectiveSubclass,
-        multiclassLevels: prev.multiclassLevels?.length
-          ? prev.multiclassLevels.map((m, idx) =>
-              idx === 0 ? { ...m, level: m.level + 1, subclass: effectiveSubclass } : m
-            )
-          : undefined,
+        subclass: multiclassMode ? prev.subclass : effectiveSubclass,
+        multiclassLevels: nextMulticlassEntries,
+        proficienciesText: nextProfText,
         abilities: nextAbilities,
         savingThrows: nextSaves,
         skills: nextSkills,
@@ -640,43 +1042,66 @@ export const LevelUpModal: React.FC<{
           current: prev.hitDice.current + 1,
           max: nextLevel,
         },
+        hitDiceBySize: isResultMulticlassed ? prevPool : prev.hitDiceBySize,
         spellSlots,
         pactSlots,
         attacks: nextAttacks,
         resources: [...scaledResources, ...extraResources],
         knownSpells: Array.from(existingSpellMap.values()),
         featureActions: mergedFeatureActions,
-        featuresAndNotes: `${prev.featuresAndNotes}${appendedNotes}`.trim(),
+        featuresAndNotes: nextFeaturesAndNotes,
       };
     });
 
     getSocket().emit('log:system-note', {
-      title: '角色升级',
-      content: `${character.name} 升至 Lv.${nextLevel}！通过【${methodLabel}】增加 ${hpGain} 最大 HP（熟练加值 +${nextPb}）${logNotes.length ? `；${logNotes.join('，')}` : ''}。`,
+      title: multiclassMode ? '角色兼职升级' : '角色升级',
+      content: `${multiclassMode ? '🔀 ' : ''}${character.name} 升至 Lv.${nextLevel}${
+        isResultMulticlassed ? `（${targetClassName} Lv.${nextTargetClassLevel}）` : ''
+      }！通过【${methodLabel}】增加 ${hpGain} 最大 HP（熟练加值 +${nextPb}）${
+        logNotes.length ? `；${logNotes.join('，')}` : ''
+      }。`,
     });
-    getSocket().emit('character:consume-level-up');
-    pushToast(`🎉 已升级至 Lv.${nextLevel}，最大 HP +${hpGain}！`, 'gold');
+    if (overflowUnpreparedCount > 0) {
+      pushToast(
+        `🎉 已升级至 Lv.${nextLevel}（HP +${hpGain}）！有 ${overflowUnpreparedCount} 道新法术因超出准备上限暂存为未准备，可在法术书自由切换。`,
+        'gold'
+      );
+    } else {
+      pushToast(`🎉 已升级至 Lv.${nextLevel}，最大 HP +${hpGain}！（可在角色卡点击「撤销升级」回退）`, 'gold');
+    }
+    setSubmitting(false);
     onClose();
   };
 
   const handleRollHitDie = async () => {
+    if (submitting || rolling) return;
     if (missingRequired.length > 0) {
       pushToast(`请先完成以下必选项：${missingRequired.join('、')}`, 'warn');
       return;
     }
     setRolling(true);
-    const expr = `1d${character.hitDie}${formatSigned(conMod)}`;
+    const expr = `1d${targetHitDie}${formatSigned(conMod)}`;
     const entry = await rollDice({
       expression: expr,
-      label: `Lv.${nextLevel} 升级生命骰`,
+      label: multiclassMode
+        ? `兼职 ${targetClassName} Lv.${nextTargetClassLevel} 生命骰`
+        : `Lv.${nextLevel} 升级生命骰`,
       advantage: 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
     });
     setRolling(false);
     if (entry?.roll) {
-      const gain = Math.max(1, entry.roll.total) + retroactiveConHp + toughBonus + draconicBonus;
-      applyLevelUp(gain, `掷生命骰 ${expr}`);
+      const rolledDieVal = entry.roll.terms[0]?.kept?.[0] ?? Math.max(1, entry.roll.total - conMod);
+      const gain =
+        calcLevelUpHpGain5e({
+          hitDie: targetHitDie,
+          conScore: effectiveCon,
+          mode: 'roll',
+          rolledDie: rolledDieVal,
+          bonusPerLevel: flatHpExtras,
+        }) + retroactiveConHp;
+      await applyLevelUp(gain, `掷生命骰 ${expr}`);
     }
   };
 
@@ -687,15 +1112,15 @@ export const LevelUpModal: React.FC<{
           <div className="flex items-center gap-2 text-gold-300">
             <ArrowUpCircle className="h-5 w-5" />
             <h3 className="font-fantasy text-base font-bold">
-              角色升级向导（Lv.{character.level} → Lv.{nextLevel} · {character.className}）
+              角色升级向导（总等级 Lv.{character.level} → Lv.{nextLevel} · {targetClassName} Lv.{nextTargetClassLevel}）
             </h3>
           </div>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button type="button" onClick={handleRequestClose} className="text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* V28: Multiclassing (PHB p.163) Switcher */}
+        {/* V28: Multiclassing (PHB p.163) Switcher — reuses full class progression & branch UI! */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 bg-obsidian-900/70 px-5 py-2 text-[11px]">
           <div className="flex items-center gap-1.5">
             <button
@@ -721,172 +1146,90 @@ export const LevelUpModal: React.FC<{
               🔀 兼职新职业 / 副职业 (PHB p.163)
             </button>
           </div>
-          {character.multiclassLevels && character.multiclassLevels.length > 1 && (
+          {existingEntries.length > 1 && (
             <span className="text-[10px] text-purple-300">
-              当前职业分配：{character.multiclassLevels.map((m) => `${m.className} ${m.level}`).join(' / ')}
+              当前职业分配：{existingEntries.map((m) => `${m.className} ${m.level}`).join(' / ')}
             </span>
           )}
         </div>
 
-        {multiclassMode && (() => {
-          const mcPreset = SRD_CLASSES.find((c) => c.name === multiclassTargetName) || SRD_CLASSES[0];
-          const mcEligibility = evaluateMulticlassEligibility5e(character, mcPreset.name);
-          const existingEntries =
-            character.multiclassLevels && character.multiclassLevels.length > 0
-              ? character.multiclassLevels
-              : [{ className: character.className, level: character.level, subclass: character.subclass, hitDie: character.hitDie }];
-          const existingMc = existingEntries.find((e) => e.className === mcPreset.name);
-          const nextMcClassLevel = (existingMc?.level || 0) + 1;
-          const nextEntries = existingMc
-            ? existingEntries.map((e) => (e.className === mcPreset.name ? { ...e, level: nextMcClassLevel } : e))
-            : [...existingEntries, { className: mcPreset.name, level: 1, hitDie: mcPreset.hitDie }];
-          const mcSlotPreview = computeMulticlassSpellSlots5e(nextEntries);
-          const mergedSpellSlots = { ...character.spellSlots };
-          for (let l = 1; l <= 9; l++) {
-            const lvl = l as SpellLevel;
-            const prevMax = character.spellSlots[lvl]?.max || 0;
-            const nextMax = Math.max(prevMax, mcSlotPreview.slots[lvl] || 0);
-            mergedSpellSlots[lvl] = {
-              max: nextMax,
-              used: Math.min(character.spellSlots[lvl]?.used || 0, nextMax),
-            };
-          }
-          const warlockEntry = nextEntries.find((e) => resolveClassIdByName(e.className) === 'warlock');
-          const mergedPactSlots = warlockEntry
-            ? buildSpellSlotsForClassLevel('邪术师', warlockEntry.level, warlockEntry.subclass, character.spellSlots, character.pactSlots).pactSlots
-            : character.pactSlots;
-          const mcAvgHp = Math.max(1, calcHitDieAverage(mcPreset.hitDie) + conMod);
-          const mcInfo = getClassLevelUpInfo(resolveClassIdByName(mcPreset.name), nextMcClassLevel);
-
-          const applyMulticlassLevel = (hpGain: number, label: string) => {
-            if (!mcEligibility.eligible) {
-              pushToast(`🚫 ${mcEligibility.reason || '不满足兼职属性先决条件'}`, 'error');
-              return;
-            }
-            const mcKit = buildClassFeatureKit(mcPreset.name, nextMcClassLevel, undefined, character.abilities);
-            updateCharacter((prev) => {
-              const prevResNames = new Set((prev.resources || []).map((r) => r.name));
-              const extraRes = mcKit.resources
-                .filter((r) => !prevResNames.has(r.name))
-                .map((r, i) => ({ ...r, id: `mc-res-${Date.now()}-${i}` }));
-              const prevActIds = new Set((prev.featureActions || []).map((a) => a.id));
-              const extraActs = mcKit.featureActions.filter((a) => !prevActIds.has(a.id));
-              const note = `\n【Lv.${nextLevel} 兼职记录：${mcPreset.name} Lv.${nextMcClassLevel}】\n${mcInfo.features.map((f) => `• ${f.name}：${f.description}`).join('\n')}`;
-              return {
-                ...prev,
-                level: nextLevel,
-                multiclassLevels: nextEntries,
-                spellcastingAbility: prev.spellcastingAbility || mcPreset.spellcastingAbility,
-                hp: {
-                  ...prev.hp,
-                  max: prev.hp.max + hpGain,
-                  current: prev.hp.current + hpGain,
-                },
-                hitDice: {
-                  current: prev.hitDice.current + 1,
-                  max: nextLevel,
-                },
-                spellSlots: mergedSpellSlots,
-                pactSlots: mergedPactSlots,
-                resources: [...prev.resources, ...extraRes],
-                featureActions: [...(prev.featureActions || []), ...extraActs],
-                featuresAndNotes: `${prev.featuresAndNotes || ''}${note}`.trim(),
-              };
-            });
-            getSocket().emit('log:system-note', {
-              title: '角色兼职升级',
-              content: `🔀【${character.name}】升至总等级 Lv.${nextLevel}（兼职 ${mcPreset.name} Lv.${nextMcClassLevel}）！通过【${label}】增加 ${hpGain} 最大 HP（合并施法者等级 ${mcSlotPreview.effectiveCasterLevel}，熟练加值 +${nextPb}）。`,
-            });
-            getSocket().emit('character:consume-level-up');
-            pushToast(`🎉 兼职升级成功：${mcPreset.name} Lv.${nextMcClassLevel}（总 Lv.${nextLevel}）！`, 'gold');
-            onClose();
-          };
-
-          return (
-            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs text-slate-300">
-              <div className="space-y-2 rounded-xl border border-purple-500/40 bg-purple-950/20 p-3.5">
-                <label className="block text-[11px] font-bold text-purple-200">
-                  选择要兼职/提升的职业
-                </label>
-                <select
-                  value={multiclassTargetName}
-                  onChange={(e) => setMulticlassTargetName(e.target.value)}
-                  className="w-full rounded-lg border border-purple-500/40 bg-obsidian-950 px-3 py-2 text-slate-100 focus:border-gold-400 focus:outline-none"
-                >
-                  {SRD_CLASSES.filter((c) => c.name !== character.className).map((c) => (
-                    <option key={c.id} value={c.name}>
-                      {c.name} (生命骰 d{c.hitDie})
-                    </option>
-                  ))}
-                </select>
-                {mcEligibility.eligible ? (
-                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-200">
-                    ✅ 满足 PHB p.163 兼职属性先决条件！即将获得【{mcPreset.name} Lv.{nextMcClassLevel}】，合并施法者等级：{mcSlotPreview.effectiveCasterLevel}。
-                  </div>
-                ) : (
-                  <div className="rounded-lg border border-rose-500/50 bg-crimson-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
-                    ❌ 暂不满足属性先决条件：{mcEligibility.reason}
-                  </div>
-                )}
-              </div>
-
-              {mcInfo.features.length > 0 && (
-                <div className="space-y-1.5 rounded-xl border border-gold-500/35 bg-gold-500/10 p-3">
-                  <div className="font-bold text-gold-300">
-                    ✨ {mcPreset.name} Lv.{nextMcClassLevel} 解锁特性
-                  </div>
-                  {mcInfo.features.map((f) => (
-                    <div key={f.name} className="text-[11px] text-slate-200">
-                      • <strong>{f.name}</strong>：{f.description}
-                    </div>
-                  ))}
+        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs text-slate-300">
+          {/* Multiclass Target Picker Banner (when in multiclass mode, full panels below apply to the chosen secondary class!) */}
+          {multiclassMode && (
+            <div className="space-y-2 rounded-xl border border-purple-500/40 bg-purple-950/20 p-3.5">
+              <label className="block text-[11px] font-bold text-purple-200">
+                选择要兼职 / 提升的副职业（完整复用子职、ASI、法术与职业特性流程）
+              </label>
+              <select
+                value={multiclassTargetName}
+                onChange={(e) => setMulticlassTargetName(e.target.value)}
+                className="w-full rounded-lg border border-purple-500/40 bg-obsidian-950 px-3 py-2 text-slate-100 focus:border-gold-400 focus:outline-none"
+              >
+                {SRD_CLASSES.filter((c) => c.name !== character.className).map((c) => (
+                  <option key={c.id} value={c.name}>
+                    {c.name} (生命骰 d{c.hitDie})
+                  </option>
+                ))}
+              </select>
+              {mcEligibility.eligible ? (
+                <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                  ✅ 满足 PHB p.163 兼职属性先决条件！即将获得【{targetClassName} Lv.{nextTargetClassLevel}】，合并施法者等级：{previewSlotsResult.effectiveCasterLevel}。
+                  {mcNewProf && <div className="mt-1 text-emerald-300">🛡️ 新增兼职熟练项：{mcNewProf}</div>}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-rose-500/50 bg-crimson-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  ❌ 暂不满足属性先决条件：{mcEligibility.reason}
                 </div>
               )}
-
-              <div className="flex flex-wrap gap-2 pt-2">
-                <button
-                  type="button"
-                  disabled={!mcEligibility.eligible}
-                  onClick={() => applyMulticlassLevel(mcAvgHp, `取平均值 (${calcHitDieAverage(mcPreset.hitDie)}${formatSigned(conMod)})`)}
-                  className="flex-1 rounded-xl bg-gradient-to-r from-purple-500 to-gold-500 py-2.5 text-xs font-extrabold text-obsidian-950 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  ✅ 确认兼职（固定均值 +{mcAvgHp} HP）
-                </button>
-                <button
-                  type="button"
-                  disabled={!mcEligibility.eligible || rolling}
-                  onClick={async () => {
-                    setRolling(true);
-                    const expr = `1d${mcPreset.hitDie}${formatSigned(conMod)}`;
-                    const entry = await rollDice({
-                      expression: expr,
-                      label: `兼职 ${mcPreset.name} Lv.${nextMcClassLevel} 生命骰`,
-                      senderOverride: character.name,
-                      consumeInspiration: false,
-                    });
-                    setRolling(false);
-                    if (entry?.roll) {
-                      applyMulticlassLevel(Math.max(1, entry.roll.total), `掷生命骰 ${expr}`);
-                    }
-                  }}
-                  className="flex-1 rounded-xl border border-gold-500/50 bg-obsidian-900 py-2.5 text-xs font-bold text-gold-300 hover:bg-obsidian-800 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  🎲 掷生命骰 (1d{mcPreset.hitDie}{formatSigned(conMod)}) 兼职
-                </button>
-              </div>
             </div>
-          );
-        })()}
+          )}
 
-        {!multiclassMode && (
-        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs text-slate-300">
+          {/* Override Warning Banner (PB / Init manual overrides freeze automatic scaling) */}
+          {(character.proficiencyBonusOverride !== null || character.initBonusOverride !== null) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/45 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+              <span>
+                ⚠️ 检测到手动覆盖值（
+                {[
+                  character.proficiencyBonusOverride !== null
+                    ? `熟练加值固定 +${character.proficiencyBonusOverride}`
+                    : '',
+                  character.initBonusOverride !== null
+                    ? `先攻加值固定 ${formatSigned(character.initBonusOverride)}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join('、')}
+                ），升级后将不会随等级/敏捷自动重算。
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  updateCharacter((prev) => ({
+                    ...prev,
+                    proficiencyBonusOverride: null,
+                    initBonusOverride: null,
+                  }));
+                  pushToast('已清除手动熟练/先攻覆盖，恢复 5e 自动重算', 'gold');
+                }}
+                className="rounded-lg border border-amber-400/60 bg-amber-500/20 px-2.5 py-1 font-bold text-amber-100 hover:bg-amber-500/35"
+              >
+                一键恢复自动计算
+              </button>
+            </div>
+          )}
+
           {/* Core Progression Strip */}
           <div className="grid grid-cols-3 gap-2 text-center">
             <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-2.5">
-              <div className="text-[10px] text-slate-400">角色等级</div>
+              <div className="text-[10px] text-slate-400">总等级 / 本职业</div>
               <div className="mt-0.5 font-mono text-base font-extrabold text-gold-300">
                 Lv.{character.level} → Lv.{nextLevel}
               </div>
+              {isResultMulticlassed && (
+                <div className="text-[10px] text-purple-300">
+                  {targetClassName} Lv.{nextTargetClassLevel}
+                </div>
+              )}
             </div>
             <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-2.5">
               <div className="text-[10px] text-slate-400">熟练加值 (PB)</div>
@@ -895,9 +1238,9 @@ export const LevelUpModal: React.FC<{
               </div>
             </div>
             <div className="rounded-xl border border-obsidian-700 bg-obsidian-950 p-2.5">
-              <div className="text-[10px] text-slate-400">生命骰上限</div>
+              <div className="text-[10px] text-slate-400">本级生命骰</div>
               <div className="mt-0.5 font-mono text-base font-extrabold text-rose-300">
-                {character.level}d{character.hitDie} → {nextLevel}d{character.hitDie}
+                +1d{targetHitDie}（总 {nextLevel} 枚）
               </div>
             </div>
           </div>
@@ -929,7 +1272,7 @@ export const LevelUpModal: React.FC<{
             <div className="rounded-xl border border-gold-500/35 bg-gold-500/10 p-3.5 space-y-2">
               <div className="flex items-center gap-1.5 font-bold text-gold-300">
                 <Sparkles className="h-4 w-4" />
-                Lv.{nextLevel} 解锁的职业特性
+                {targetClassName} Lv.{nextTargetClassLevel} 解锁的职业特性
               </div>
               {levelInfo.features.map((f, i) => (
                 <div key={i} className="rounded-lg bg-obsidian-950/80 p-2.5">
@@ -945,21 +1288,32 @@ export const LevelUpModal: React.FC<{
             <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-3.5 space-y-2">
               <div className="font-bold text-emerald-300">选择战斗风格</div>
               <div className="grid grid-cols-2 gap-2">
-                {classFightingStyles.map((st) => (
-                  <button
-                    key={st.id}
-                    type="button"
-                    onClick={() => setPickedFightingStyle(st.id)}
-                    className={`rounded-xl border p-2.5 text-left transition ${
-                      pickedFightingStyle === st.id
-                        ? 'border-emerald-400 bg-emerald-500/20'
-                        : 'border-obsidian-700 bg-obsidian-950/80 hover:border-emerald-400/50'
-                    }`}
-                  >
-                    <div className="font-bold text-emerald-200">{st.name}</div>
-                    <p className="mt-0.5 text-[11px] text-slate-400">{st.summary}</p>
-                  </button>
-                ))}
+                {classFightingStyles.map((st) => {
+                  const learned = isStyleAlreadyLearned(st);
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      disabled={learned}
+                      onClick={() => setPickedFightingStyle(st.id)}
+                      className={`rounded-xl border p-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        pickedFightingStyle === st.id && !learned
+                          ? 'border-emerald-400 bg-emerald-500/20'
+                          : 'border-obsidian-700 bg-obsidian-950/80 hover:border-emerald-400/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-bold text-emerald-200">
+                        <span>{st.name}</span>
+                        {learned && (
+                          <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[9px] text-slate-400">
+                            已习得
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400">{st.summary}</p>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -968,7 +1322,7 @@ export const LevelUpModal: React.FC<{
           {levelInfo.unlocksSubclass && subclassMeta && (
             <div className="rounded-xl border border-sky-500/40 bg-sky-950/20 p-3.5 space-y-2">
               <div className="font-bold text-sky-300">
-                选择子职业 / 专精道途（{character.className}）
+                选择子职业 / 专精道途（{targetClassName}）
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {subclassMeta.options.map((opt) => (
@@ -1130,10 +1484,18 @@ export const LevelUpModal: React.FC<{
               <div className="grid grid-cols-2 gap-2">
                 {ELDRITCH_INVOCATIONS.map((inv) => {
                   const active = pickedInvocations.includes(inv.id);
+                  const learned = isInvocationAlreadyLearned(inv);
+                  const invCheck = validateEldritchInvocationChoice5e(character, inv.id, {
+                    warlockLevel: nextTargetClassLevel,
+                    pactBoon: levelInfo.unlocksPactBoon ? pickedPactBoon : undefined,
+                  });
+                  const blocked = learned || !invCheck.ok;
                   return (
                     <button
                       key={inv.id}
                       type="button"
+                      disabled={blocked}
+                      title={!invCheck.ok ? invCheck.error : undefined}
                       onClick={() =>
                         toggleMultiPick(
                           inv.id,
@@ -1142,13 +1504,24 @@ export const LevelUpModal: React.FC<{
                           levelInfo.invocationChoicesCount
                         )
                       }
-                      className={`rounded-xl border p-2.5 text-left transition ${
-                        active
+                      className={`rounded-xl border p-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        active && !blocked
                           ? 'border-purple-400 bg-purple-500/25 text-purple-100'
                           : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300 hover:border-purple-400/50'
                       }`}
                     >
-                      <div className="font-bold">{inv.name}</div>
+                      <div className="flex items-center justify-between font-bold">
+                        <span>{inv.name}</span>
+                        {learned ? (
+                          <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[9px] text-slate-400">
+                            已习得
+                          </span>
+                        ) : !invCheck.ok ? (
+                          <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[9px] text-amber-300/80">
+                            未满足前置
+                          </span>
+                        ) : null}
+                      </div>
                       <p className="mt-0.5 text-[10px] text-slate-400">{inv.summary}</p>
                     </button>
                   );
@@ -1225,10 +1598,12 @@ export const LevelUpModal: React.FC<{
               <div className="grid grid-cols-2 gap-2">
                 {SORCERER_METAMAGIC.map((mm) => {
                   const active = pickedMetamagic.includes(mm.id);
+                  const learned = isMetamagicAlreadyLearned(mm);
                   return (
                     <button
                       key={mm.id}
                       type="button"
+                      disabled={learned}
                       onClick={() =>
                         toggleMultiPick(
                           mm.id,
@@ -1237,14 +1612,111 @@ export const LevelUpModal: React.FC<{
                           levelInfo.metamagicChoicesCount
                         )
                       }
-                      className={`rounded-xl border p-2.5 text-left transition ${
-                        active
+                      className={`rounded-xl border p-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        active && !learned
                           ? 'border-rose-400 bg-rose-500/20 text-rose-100'
                           : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
                       }`}
                     >
-                      <div className="font-bold">{mm.name}</div>
+                      <div className="flex items-center justify-between font-bold">
+                        <span>{mm.name}</span>
+                        {learned && (
+                          <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[9px] text-slate-400">
+                            已习得
+                          </span>
+                        )}
+                      </div>
                       <p className="mt-0.5 text-[10px] text-slate-400">{mm.summary}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Ranger Favored Enemy (Lv.1 / 6 / 14) */}
+          {levelInfo.favoredEnemyCount > 0 && (
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-emerald-200">
+                  🏹 游侠宿敌（Favored Enemy · 选择 {levelInfo.favoredEnemyCount} 项）
+                </span>
+                <span className="font-mono text-emerald-300">
+                  {pickedFavoredEnemies.length} / {levelInfo.favoredEnemyCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {RANGER_FAVORED_ENEMIES.map((fe) => {
+                  const active = pickedFavoredEnemies.includes(fe.id);
+                  const learned = isFavoredEnemyLearned(fe);
+                  return (
+                    <button
+                      key={fe.id}
+                      type="button"
+                      disabled={learned}
+                      onClick={() =>
+                        toggleMultiPick(
+                          fe.id,
+                          pickedFavoredEnemies,
+                          setPickedFavoredEnemies,
+                          levelInfo.favoredEnemyCount
+                        )
+                      }
+                      className={`rounded-lg border p-2 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        active && !learned
+                          ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100'
+                          : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-bold">
+                        <span className="truncate">{fe.name.split('（')[0]}</span>
+                        {learned && <span className="text-[9px] text-slate-400">已选</span>}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Ranger Favored Terrain (Lv.1 / 6 / 10) */}
+          {levelInfo.favoredTerrainCount > 0 && (
+            <div className="rounded-xl border border-teal-500/40 bg-teal-950/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-teal-200">
+                  🌲 自然探索者 · 偏好地形（选择 {levelInfo.favoredTerrainCount} 项）
+                </span>
+                <span className="font-mono text-teal-300">
+                  {pickedFavoredTerrains.length} / {levelInfo.favoredTerrainCount}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {RANGER_FAVORED_TERRAINS.map((ft) => {
+                  const active = pickedFavoredTerrains.includes(ft.id);
+                  const learned = isFavoredTerrainLearned(ft);
+                  return (
+                    <button
+                      key={ft.id}
+                      type="button"
+                      disabled={learned}
+                      onClick={() =>
+                        toggleMultiPick(
+                          ft.id,
+                          pickedFavoredTerrains,
+                          setPickedFavoredTerrains,
+                          levelInfo.favoredTerrainCount
+                        )
+                      }
+                      className={`rounded-lg border px-2 py-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        active && !learned
+                          ? 'border-teal-400 bg-teal-500/20 text-teal-100'
+                          : 'border-obsidian-700 bg-obsidian-950/80 text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-bold">
+                        <span>{ft.name.split('（')[0]}</span>
+                        {learned && <span className="text-[9px] text-slate-400">已选</span>}
+                      </div>
                     </button>
                   );
                 })}
@@ -1288,11 +1760,15 @@ export const LevelUpModal: React.FC<{
                       onChange={(e) => setAsiPick1(e.target.value as AbilityKey)}
                       className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1.5 text-slate-100"
                     >
-                      {ASI_ABILITIES.map((k) => (
-                        <option key={k} value={k}>
-                          {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}）
-                        </option>
-                      ))}
+                      {ASI_ABILITIES.map((k) => {
+                        const cap = isBarbarianPrimalChampion && (k === 'str' || k === 'con') ? 24 : 20;
+                        const atCap = character.abilities[k] >= cap;
+                        return (
+                          <option key={k} value={k} disabled={atCap}>
+                            {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}{atCap ? '·已满上限' : ''}）
+                          </option>
+                        );
+                      })}
                     </select>
                   </label>
                   <label className="block">
@@ -1302,32 +1778,50 @@ export const LevelUpModal: React.FC<{
                       onChange={(e) => setAsiPick2(e.target.value as AbilityKey)}
                       className="w-full rounded-lg border border-obsidian-700 bg-obsidian-900 px-2.5 py-1.5 text-slate-100"
                     >
-                      {ASI_ABILITIES.map((k) => (
-                        <option key={k} value={k}>
-                          {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}）
-                        </option>
-                      ))}
+                      {ASI_ABILITIES.map((k) => {
+                        const cap = isBarbarianPrimalChampion && (k === 'str' || k === 'con') ? 24 : 20;
+                        const afterFirst = character.abilities[k] + (asiPick1 === k ? 1 : 0);
+                        const atCap = afterFirst >= cap;
+                        return (
+                          <option key={k} value={k} disabled={atCap}>
+                            {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}
+                            {asiPick1 === k ? ' +1' : ''}
+                            {atCap ? '·已满上限' : ''}）
+                          </option>
+                        );
+                      })}
                     </select>
                   </label>
                 </div>
               ) : (
                 <div className="space-y-2.5">
                   <div className="grid grid-cols-2 gap-2">
-                    {SRD_FEATS.map((ft) => (
-                      <button
-                        key={ft.id}
-                        type="button"
-                        onClick={() => setPickedFeatId(ft.id)}
-                        className={`rounded-xl border p-2.5 text-left transition ${
-                          pickedFeatId === ft.id
-                            ? 'border-gold-400 bg-gold-500/15'
-                            : 'border-obsidian-700 bg-obsidian-900 hover:border-gold-500/40'
-                        }`}
-                      >
-                        <div className="font-bold text-gold-200">{ft.name}</div>
-                        <p className="mt-0.5 text-[11px] text-slate-400">{ft.summary}</p>
-                      </button>
-                    ))}
+                    {SRD_FEATS.map((ft) => {
+                      const alreadyLearned = Boolean(validateFeatChoice5e(character, ft.id).alreadyLearned);
+                      return (
+                        <button
+                          key={ft.id}
+                          type="button"
+                          disabled={alreadyLearned}
+                          onClick={() => setPickedFeatId(ft.id)}
+                          className={`rounded-xl border p-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                            pickedFeatId === ft.id && !alreadyLearned
+                              ? 'border-gold-400 bg-gold-500/15'
+                              : 'border-obsidian-700 bg-obsidian-900 hover:border-gold-500/40'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between font-bold text-gold-200">
+                            <span>{ft.name}</span>
+                            {alreadyLearned && (
+                              <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[9px] text-slate-400">
+                                已习得
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-400">{ft.summary}</p>
+                        </button>
+                      );
+                    })}
                   </div>
                   {chosenFeat?.chooseSaveAbility && (
                     <div className="flex items-center gap-2 rounded-lg border border-gold-500/40 bg-obsidian-900 px-3 py-2">
@@ -1337,11 +1831,17 @@ export const LevelUpModal: React.FC<{
                         onChange={(e) => setResilientAbility(e.target.value as AbilityKey)}
                         className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1 text-slate-100"
                       >
-                        {ASI_ABILITIES.map((k) => (
-                          <option key={k} value={k}>
-                            {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}）
-                          </option>
-                        ))}
+                        {ASI_ABILITIES.map((k) => {
+                          const atCap = character.abilities[k] >= 20;
+                          const hasProf = (character.savingThrows[k] || 0) >= 1;
+                          return (
+                            <option key={k} value={k} disabled={atCap || hasProf}>
+                              {ABILITY_LIST.find((a) => a.key === k)?.label}（当前 {character.abilities[k]}
+                              {hasProf ? '·已熟练豁免' : ''}
+                              {atCap ? '·已满20' : ''}）
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
                   )}
@@ -1595,18 +2095,18 @@ export const LevelUpModal: React.FC<{
               </div>
             )}
             <div className="font-bold text-slate-200">
-              选择生命值成长方式并完成升级（生命骰 d{character.hitDie}，体质修正 {formatSigned(conMod)}
+              选择生命值成长方式并完成升级（生命骰 d{targetHitDie}，体质修正 {formatSigned(conMod)}
               {retroactiveConHp > 0 ? `，体质提升追溯 +${retroactiveConHp} HP` : ''}
               {toughBonus > 0 ? `，健壮专长 +${toughBonus} HP` : ''}）：
             </div>
             <div className="grid grid-cols-2 gap-3 pt-1">
               <button
                 type="button"
-                disabled={missingRequired.length > 0}
-                onClick={() => applyLevelUp(avgGain, '取平均值')}
+                disabled={submitting || missingRequired.length > 0}
+                onClick={() => void applyLevelUp(avgGain, '取平均值')}
                 className="flex flex-col items-center rounded-xl border border-emerald-500/50 bg-emerald-500/15 p-3 text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <span className="font-bold">取平均值并完成升级</span>
+                <span className="font-bold">{submitting ? '正在提交…' : '取平均值并完成升级'}</span>
                 <span className="mt-1 font-mono text-lg font-extrabold text-emerald-300">
                   +{avgGain} HP
                 </span>
@@ -1614,25 +2114,24 @@ export const LevelUpModal: React.FC<{
 
               <button
                 type="button"
-                disabled={rolling || missingRequired.length > 0}
-                onClick={handleRollHitDie}
+                disabled={rolling || submitting || missingRequired.length > 0}
+                onClick={() => void handleRollHitDie()}
                 className="flex flex-col items-center rounded-xl border border-gold-500/50 bg-gold-500/15 p-3 text-gold-200 transition hover:bg-gold-500/25 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <span className="flex items-center gap-1 font-bold">
                   <Dices className="h-3.5 w-3.5" />
-                  掷生命骰并完成升级
+                  {rolling ? '掷骰中…' : '掷生命骰并完成升级'}
                 </span>
                 <span className="mt-1 font-mono text-lg font-extrabold text-gold-300">
-                  1d{character.hitDie}{formatSigned(conMod)}
-                  {retroactiveConHp + toughBonus + draconicBonus > 0
-                    ? `+${retroactiveConHp + toughBonus + draconicBonus}`
+                  1d{targetHitDie}{formatSigned(conMod)}
+                  {retroactiveConHp + flatHpExtras > 0
+                    ? `+${retroactiveConHp + flatHpExtras}`
                     : ''}
                 </span>
               </button>
             </div>
           </div>
         </div>
-        )}
       </div>
     </div>
   );
@@ -1643,7 +2142,15 @@ export const ShortRestModal: React.FC<{
   onClose: () => void;
   character: CharacterSheet;
 }> = ({ open, onClose, character }) => {
-  const { updateCharacter, rollDice, pushToast } = useVttStore();
+  const { updateCharacter, rollDice, pushToast, members, role } = useVttStore(
+    useShallow((s) => ({
+      updateCharacter: s.updateCharacter,
+      rollDice: s.rollDice,
+      pushToast: s.pushToast,
+      members: s.members,
+      role: s.role,
+    }))
+  );
   const [totalHealed, setTotalHealed] = useState(0);
   const [diceSpent, setDiceSpent] = useState(0);
   const [songOfRestUsed, setSongOfRestUsed] = useState(false);
@@ -1655,7 +2162,15 @@ export const ShortRestModal: React.FC<{
   const conMod = calcAbilityMod(character.abilities.con);
   const shortRestResources = character.resources.filter((r) => r.resetOn === 'short');
   const ownSongDie = getBardSongOfRestDie5e(character);
-  const effectiveSongDie = ownSongDie > 0 ? ownSongDie : partyBardSong ? 6 : 0;
+  const partyBardMaxDie = Object.values(members || {}).reduce((best, m) => {
+    const cs = m.characterSummary;
+    if (!cs || !/吟游诗人|bard/i.test(cs.className || '')) return best;
+    const lvl = cs.level || 1;
+    const die = lvl >= 17 ? 12 : lvl >= 13 ? 10 : lvl >= 9 ? 8 : lvl >= 2 ? 6 : 0;
+    return Math.max(best, die);
+  }, 0);
+  const effectiveSongDie =
+    ownSongDie > 0 ? ownSongDie : partyBardSong ? Math.max(6, partyBardMaxDie) : 0;
 
   // V25: Wizard Arcane Recovery & Land Druid Natural Recovery (1/long rest, budget = ceil(level/2), max 5th-level slots)
   const isArcaneRecoveryEligible =
@@ -1716,7 +2231,8 @@ export const ShortRestModal: React.FC<{
   const handleCompleteShortRest = () => {
     const recoveredNotes: string[] = [];
     updateCharacter((prev) => {
-      const nextSlots = { ...prev.spellSlots };
+      const rested = applyShortRest5e(prev).nextCharacter;
+      const nextSlots = { ...rested.spellSlots };
       let usedRecovery = false;
       if (isArcaneRecoveryEligible && !prev.arcaneRecoveryUsed && recoveryUsedBudget > 0) {
         usedRecovery = true;
@@ -1732,25 +2248,23 @@ export const ShortRestModal: React.FC<{
         }
       }
       return {
-        ...prev,
+        ...rested,
         spellSlots: nextSlots,
         arcaneRecoveryUsed: prev.arcaneRecoveryUsed || usedRecovery,
-        pactSlots: { ...prev.pactSlots, used: 0 },
-        resources: prev.resources.map((r) =>
-          r.resetOn === 'short'
-            ? { ...r, current: r.max }
-            : usedRecovery && r.effectKind === 'arcaneRecovery'
-              ? { ...r, current: 0 }
-              : r
+        resources: rested.resources.map((r) =>
+          usedRecovery && r.effectKind === 'arcaneRecovery' ? { ...r, current: 0 } : r
         ),
       };
     });
     getSocket().emit('log:system-note', {
       title: '短休完成',
-      content: `${character.name} 完成了一次短休（消耗 ${diceSpent} 枚生命骰，共恢复 ${totalHealed} HP）${
+      content: `${character.name} 完成了一次短休（1 小时 · 消耗 ${diceSpent} 枚生命骰，共恢复 ${totalHealed} HP）${
         recoveredNotes.length > 0 ? `，发动【${recoveryName}】恢复法术位：${recoveredNotes.join('、')}` : ''
       }，并恢复了所有短休职业资源与契约法术位。`,
     });
+    if (role === 'DM') {
+      getSocket().emit('room:advance-clock', { deltaMinutes: 60 });
+    }
     pushToast('短休完成，短休资源已恢复！', 'gold');
     setTotalHealed(0);
     setDiceSpent(0);
@@ -1801,7 +2315,7 @@ export const ShortRestModal: React.FC<{
                 checked={partyBardSong}
                 onChange={(e) => setPartyBardSong(e.target.checked)}
               />
-              🎵 队内有吟游诗人演奏【休憩曲】（首次耗生命骰额外 +1d6 HP）
+              🎵 队内有吟游诗人演奏【休憩曲】（首次耗生命骰额外 +1d{Math.max(6, partyBardMaxDie)} HP）
             </label>
           )}
 

@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import {
   applyDamageModifiers5e,
+  buildRacialFeatureKit,
   computeAutoRevealFogCells5e,
   computeEncumbrancePenalty5e,
+  computeEquipmentDerivedStats5e,
   computeMulticlassSpellSlots5e,
+  computeUpcastSpellEffect,
   createDefaultCharacter,
+  evaluateAbilityCheckModifiers5e,
   evaluateMonsterSpecialBonusDamage5e,
   evaluateMulticlassEligibility5e,
+  evaluateSavingThrowModifiers5e,
   evaluateUnderwaterCombat5e,
   findBlockingWall5e,
   findOpportunityAttackThreateners,
@@ -15,11 +20,14 @@ import {
   formatSessionRecapMarkdown5e,
   getCrossbowExpertBonusAttack5e,
   getEffectiveFaction,
+  getMulticlassExtraAttackCount5e,
   hasMonsterIncorporealMove5e,
   hasMonsterSpiderClimb5e,
   hasMonsterSunlightPenalty5e,
   isCombatantHostileToParty,
   rollDiceExpression,
+  sanitizeCharacterSheet5e,
+  SRD_SPELLS,
   validateTargetDisposition5e,
 } from '../shared/dist/index.js';
 
@@ -167,6 +175,56 @@ await test('Monster Traits (Sunlight, Incorporeal, Spider Climb, Assassin/Hobgob
     findOpportunityAttackThreateners({ mover: mobPc, moverToken: map.tokens[0], fromX: 100, fromY: 100, toX: 250, toY: 100, battleMap: map, combatants: [mobPc, enemy] }).length,
     0
   );
+});
+
+await test('Audit Regressions: Unarmored AC fallback, Encumbrance inferred weight, Multiclass Extra Attack, Upcast & Conditions', async () => {
+  // 1. Unequipping armor returns unarmored AC (10 + DEX) instead of null
+  const nakedFighter = createDefaultCharacter('脱甲战士');
+  nakedFighter.abilities.dex = 14; // +2
+  nakedFighter.inventory = [
+    { id: 'plate', name: '板甲', kind: 'armor', armorCategory: 'heavy', armorBaseAc: 18, equipped: false, quantity: 1, summary: '' },
+  ];
+  assert.equal(computeEquipmentDerivedStats5e(nakedFighter).computedAc, 12);
+
+  // 2. Variant Encumbrance infers real plate armor weight (not 1 lb!)
+  const enc = computeEncumbrancePenalty5e(nakedFighter, true);
+  assert.ok(enc.totalWeightLb >= 50, `Expected plate armor weight >= 50lb, got ${enc.totalWeightLb}`);
+
+  // 3. Multiclass Extra Attack does NOT use total level on primary class
+  const f3w2 = createDefaultCharacter('战法兼职');
+  f3w2.className = '战士';
+  f3w2.level = 5;
+  f3w2.multiclassLevels = [
+    { className: '战士', level: 3, hitDie: 10 },
+    { className: '法师', level: 2, hitDie: 6 },
+  ];
+  assert.equal(getMulticlassExtraAttackCount5e(f3w2), 1);
+  const w1f5 = { ...f3w2, className: '法师', level: 6, multiclassLevels: [{ className: '法师', level: 1, hitDie: 6 }, { className: '战士', level: 5, hitDie: 10 }] };
+  assert.equal(getMulticlassExtraAttackCount5e(w1f5), 2);
+
+  // 4. Dragonborn breath respects selected ancestry
+  const coldBreath = buildRacialFeatureKit('龙裔', 6, '寒冷');
+  assert.equal(coldBreath.featureActions[0].damageType, '寒冷');
+  assert.equal(coldBreath.featureActions[0].saveAbility, 'con');
+  assert.equal(coldBreath.featureActions[0].rollExpr, '3d6');
+
+  // 5. Upcasting Sleep (+2d8/slot), Heal (+10/slot), Hex (does NOT scale dice)
+  const sleepSp = SRD_SPELLS.find((s) => s.id === 'sp-sleep');
+  const hexSp = SRD_SPELLS.find((s) => s.id === 'sp-hex');
+  const healSp = SRD_SPELLS.find((s) => s.id === 'sp-heal');
+  assert.equal(computeUpcastSpellEffect(sleepSp, 2).damageExpr, '7d8');
+  assert.equal(computeUpcastSpellEffect(hexSp, 3).damageExpr, '1d6');
+  assert.equal(computeUpcastSpellEffect(healSp, 7).damageExpr, '80');
+
+  // 6. Unified save & ability check modifiers + defensive character JSON sanitizer
+  assert.equal(evaluateSavingThrowModifiers5e({ ability: 'dex', conditions: ['麻痹'] }).autoFail, true);
+  assert.equal(evaluateSavingThrowModifiers5e({ ability: 'dex', conditions: ['回避'] }).mode, 'advantage');
+  assert.equal(evaluateSavingThrowModifiers5e({ ability: 'dex', conditions: ['束缚'] }).mode, 'disadvantage');
+  assert.equal(evaluateAbilityCheckModifiers5e({ ability: 'dex', conditions: [], exhaustion: 1, isInitiative: true, isFeralInstinct: true }).mode, 'normal');
+  const safeSheet = sanitizeCharacterSheet5e({ name: '残缺卡', abilities: { str: 16 } });
+  assert.equal(typeof safeSheet.skills.perception, 'number');
+  assert.equal(safeSheet.skills.arcana, 0);
+  assert.equal(safeSheet.spellSlots[1].max, 0);
 });
 
 console.log(`  Summary: ${passed} passed, ${failed} failed`);

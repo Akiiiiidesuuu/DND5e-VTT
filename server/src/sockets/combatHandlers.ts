@@ -1,8 +1,10 @@
 import type { Server, Socket } from 'socket.io';
 import {
+  allocateMonsterInstanceNames,
   applyHalflingLuckyToRoll5e,
   calcTokenDistanceFt,
   canCreatureSeeTarget5e,
+  cloneMonsterStatBlock,
   computeConcentrationDc,
   computeHealthTier,
   createDefaultTurnEconomy,
@@ -14,6 +16,7 @@ import {
   getDestroyUndeadMaxCr5e,
   getEffectiveFaction,
   getExhaustionEffects5e,
+  getPrimaryClassLevel5e,
   getRacialPassives5e,
   getRacialResistances5e,
   INCAPACITATING_CONDITIONS,
@@ -27,6 +30,8 @@ import {
   parseCrNumber5e,
   resolveMonsterStatBlock,
   rollDiceExpression,
+  tryRollDiceExpression,
+  snapTokenCoordToGrid5e,
   type AbilityKey,
   type AdvantageMode,
   type AoeTemplateGeometry,
@@ -54,9 +59,11 @@ import {
   broadcastKnownNpcs,
   broadcastMap,
   broadcastMembers,
+  canSessionControlCombatant,
   clearConcentrationLinks,
   dmChannel,
   getAuthorizedRoom,
+  plChannel,
   requireDm,
   resyncSilenceZones,
   syncCombatantSheetTraits,
@@ -294,11 +301,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const ownerSummary = ownerMember?.characterSummary;
 
       const initBonus =
-        type === 'pc' && isDm && ownerSummary?.initBonus !== undefined
+        type === 'pc' && ownerSummary?.initBonus !== undefined
           ? ownerSummary.initBonus
           : Number.isFinite(payload.initBonus)
             ? payload.initBonus
-            : ownerSummary?.initBonus ?? 0;
+            : 0;
       let initiative: number | null =
         typeof payload.initiative === 'number' && Number.isFinite(payload.initiative)
           ? payload.initiative
@@ -324,17 +331,17 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
 
       const maxHp =
-        type === 'pc' && isDm && ownerSummary?.maxHp !== undefined
+        type === 'pc' && ownerSummary?.maxHp !== undefined
           ? ownerSummary.maxHp
-          : payload.maxHp ?? payload.hp ?? ownerSummary?.maxHp ?? 10;
+          : payload.maxHp ?? payload.hp ?? 10;
       const hp =
-        type === 'pc' && isDm && ownerSummary?.hp !== undefined
+        type === 'pc' && ownerSummary?.hp !== undefined
           ? ownerSummary.hp
-          : payload.hp ?? ownerSummary?.hp ?? maxHp;
+          : payload.hp ?? maxHp;
       const resolvedAc =
-        type === 'pc' && isDm && ownerSummary?.ac !== undefined
+        type === 'pc' && ownerSummary?.ac !== undefined
           ? ownerSummary.ac
-          : payload.ac ?? ownerSummary?.ac ?? 12;
+          : payload.ac ?? 12;
 
       // Auto-resolve SRD monster/NPC stat block if DM adds any monster or NPC
       const resolvedStatBlock =
@@ -351,9 +358,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           : undefined;
 
       const speed =
-        type === 'pc' && isDm && ownerSummary?.speed !== undefined
+        type === 'pc' && ownerSummary?.speed !== undefined
           ? ownerSummary.speed
-          : payload.speed ?? resolvedStatBlock?.speed ?? ownerSummary?.speed ?? 30;
+          : payload.speed ?? resolvedStatBlock?.speed ?? 30;
 
       const rawWs =
         type === 'pc'
@@ -422,11 +429,27 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           type === 'monster' || type === 'npc'
             ? inferMonsterMeleeReachFt(resolvedStatBlock?.actions)
             : ownerSummary?.meleeReachFt ?? 5,
-        resistances: resolvedStatBlock?.resistances || ownerSummary?.resistances,
-        immunities: resolvedStatBlock?.immunities || ownerSummary?.immunities,
-        vulnerabilities: resolvedStatBlock?.vulnerabilities || ownerSummary?.vulnerabilities,
-        damageAbsorption: resolvedStatBlock?.damageAbsorption,
-        conditionImmunities: resolvedStatBlock?.conditionImmunities,
+        resistances: resolvedStatBlock?.resistances
+          ? [...resolvedStatBlock.resistances]
+          : ownerSummary?.resistances
+            ? [...ownerSummary.resistances]
+            : undefined,
+        immunities: resolvedStatBlock?.immunities
+          ? [...resolvedStatBlock.immunities]
+          : ownerSummary?.immunities
+            ? [...ownerSummary.immunities]
+            : undefined,
+        vulnerabilities: resolvedStatBlock?.vulnerabilities
+          ? [...resolvedStatBlock.vulnerabilities]
+          : ownerSummary?.vulnerabilities
+            ? [...ownerSummary.vulnerabilities]
+            : undefined,
+        damageAbsorption: resolvedStatBlock?.damageAbsorption
+          ? [...resolvedStatBlock.damageAbsorption]
+          : undefined,
+        conditionImmunities: resolvedStatBlock?.conditionImmunities
+          ? [...resolvedStatBlock.conditionImmunities]
+          : undefined,
         magicResistance: resolvedStatBlock?.magicResistance,
         legendaryResistances: resolvedStatBlock?.legendaryResistancesMax
           ? {
@@ -510,7 +533,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     for (const c of targets) {
       if (session.role !== 'DM' && c.ownerClientId !== session.clientId) continue;
       const expr = `1d20${c.initBonus >= 0 ? `+${c.initBonus}` : c.initBonus}`;
-      const roll = rollDiceExpression(expr);
+      const member = c.ownerClientId ? room.members[c.ownerClientId] : undefined;
+      const sheet = member?.characterSheet;
+      const feralInstinct =
+        Boolean(sheet && /野蛮人|barbarian/i.test(sheet.className || '') && sheet.level >= 7) &&
+        !c.conditions.some((t) => ['昏迷', '麻痹', '眩晕', '石化', '失能'].includes(t));
+      const hasInitDisadv =
+        (c.exhaustion || 0) >= 1 || c.conditions.includes('中毒') || c.conditions.includes('恐慌');
+      const initAdv: 'normal' | 'advantage' | 'disadvantage' =
+        feralInstinct && hasInitDisadv
+          ? 'normal'
+          : feralInstinct
+            ? 'advantage'
+            : hasInitDisadv
+              ? 'disadvantage'
+              : 'normal';
+      const roll = rollDiceExpression(expr, initAdv);
       if (c.type === 'pc') {
         applyPcHalflingLucky(room, roll, c.ownerClientId, c.name, c.isHidden ? 'dm' : 'public');
       }
@@ -522,7 +560,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         visibility: c.isHidden ? 'dm' : 'public',
         senderName: c.name,
         senderRole: c.type === 'pc' ? 'PL' : 'DM',
-        title: '先攻检定',
+        title: `先攻检定${initAdv === 'advantage' ? '（野性本能优势）' : initAdv === 'disadvantage' ? '（状态/力竭劣势）' : ''}`,
         roll,
       });
     }
@@ -602,7 +640,24 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         // Apply any other non-HP fields in the same patch if present
         if (payload.patch.name !== undefined) combatant.name = payload.patch.name;
         if (payload.patch.initiative !== undefined) combatant.initiative = payload.patch.initiative;
-        if (payload.patch.conditions !== undefined) combatant.conditions = payload.patch.conditions;
+        if (payload.patch.conditions !== undefined) {
+        if (session.role === 'DM' && combatant.type !== 'pc') {
+          const prevSet = new Set(combatant.conditions);
+          const immSet = new Set<string>([
+            ...(combatant.conditionImmunities || []),
+            ...(combatant.statBlock?.conditionImmunities || []),
+          ]);
+          const addedImmune = payload.patch.conditions.filter(
+            (cond) => !prevSet.has(cond) && immSet.has(cond)
+          );
+          if (addedImmune.length > 0) {
+            socket.emit('error:toast', {
+              message: `⚠️ 提示：【${combatant.name}】规则上免疫【${addedImmune.join('、')}】状态（已按 DM 手动裁决强制挂载）`,
+            });
+          }
+        }
+        combatant.conditions = [...payload.patch.conditions];
+      }
         if (session.role === 'DM' && payload.patch.faction !== undefined) {
         combatant.faction = payload.patch.faction;
         const linkedTok = findTokenForCombatant(combatant, room.battleMap.tokens);
@@ -637,7 +692,24 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       if (payload.patch.maxHp !== undefined) combatant.maxHp = Math.max(1, payload.patch.maxHp);
       if (payload.patch.tempHp !== undefined) combatant.tempHp = Math.max(0, payload.patch.tempHp);
       if (payload.patch.ac !== undefined) combatant.ac = payload.patch.ac;
-      if (payload.patch.conditions !== undefined) combatant.conditions = payload.patch.conditions;
+      if (payload.patch.conditions !== undefined) {
+        if (session.role === 'DM' && combatant.type !== 'pc') {
+          const prevSet = new Set(combatant.conditions);
+          const immSet = new Set<string>([
+            ...(combatant.conditionImmunities || []),
+            ...(combatant.statBlock?.conditionImmunities || []),
+          ]);
+          const addedImmune = payload.patch.conditions.filter(
+            (cond) => !prevSet.has(cond) && immSet.has(cond)
+          );
+          if (addedImmune.length > 0) {
+            socket.emit('error:toast', {
+              message: `⚠️ 提示：【${combatant.name}】规则上免疫【${addedImmune.join('、')}】状态（已按 DM 手动裁决强制挂载）`,
+            });
+          }
+        }
+        combatant.conditions = [...payload.patch.conditions];
+      }
       if (session.role === 'DM' && (payload.patch.surprised !== undefined || payload.patch.conditions !== undefined)) {
         const wantsSurp =
           payload.patch.surprised !== undefined
@@ -845,24 +917,39 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     const idx = room.combat.combatants.findIndex((c) => c.id === payload.combatantId);
     if (idx === -1) return;
 
+    const wasActive = room.combat.activeTurnIndex === idx;
     const [removed] = room.combat.combatants.splice(idx, 1);
     if (removed) {
       clearConcentrationLinks(io, room, removed, '已离开战场');
     }
     if (room.combat.combatants.length === 0) {
       room.combat.activeTurnIndex = -1;
-    } else if (room.combat.activeTurnIndex >= 0) {
-      if (idx < room.combat.activeTurnIndex) {
-        room.combat.activeTurnIndex = Math.max(0, room.combat.activeTurnIndex - 1);
-      } else if (room.combat.activeTurnIndex >= room.combat.combatants.length) {
-        room.combat.activeTurnIndex = 0;
+      broadcastCombat(io, room);
+      return;
+    }
+
+    if (wasActive) {
+      // Removed the active combatant: advance properly to the next living combatant (handles round++, Lair Action, turn economy reset!)
+      if (idx >= room.combat.combatants.length) {
+        // Was the last combatant in the order -> wrap to new round
+        room.combat.activeTurnIndex = room.combat.combatants.length - 1;
+        advanceTurn(room, { skipEndingTurnLifecycle: true });
+      } else {
+        // Next combatant shifted into `idx`: place pointer at `idx - 1` (or -1 if idx === 0) so advanceTurn enters `idx` cleanly!
+        room.combat.activeTurnIndex = idx - 1;
+        advanceTurn(room, { skipEndingTurnLifecycle: true });
       }
+      return;
+    }
+
+    if (room.combat.activeTurnIndex >= 0 && idx < room.combat.activeTurnIndex) {
+      room.combat.activeTurnIndex = Math.max(0, room.combat.activeTurnIndex - 1);
     }
 
     broadcastCombat(io, room);
   });
 
-  const advanceTurn = (room: ServerRoomState) => {
+  const advanceTurn = (room: ServerRoomState, opts?: { skipEndingTurnLifecycle?: boolean }) => {
     const count = room.combat.combatants.length;
     if (count === 0) return;
 
@@ -875,7 +962,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       (c.type !== 'pc' && (c.hp ?? 0) <= 0 && !canReviveAtZero(c)) || Boolean(c.banished);
 
     // V24+V25: End-of-Turn Lifecycle (Surprise expiry, Haste Lethargy expiry & End-of-Turn Repeat Saves!)
-    if (room.combat.activeTurnIndex >= 0 && room.combat.activeTurnIndex < count) {
+    if (!opts?.skipEndingTurnLifecycle && room.combat.activeTurnIndex >= 0 && room.combat.activeTurnIndex < count) {
       const ending = room.combat.combatants[room.combat.activeTurnIndex];
       if (ending && !isDeadMonster(ending)) {
         if (ending.surprised || ending.conditions.includes('受惊')) {
@@ -962,6 +1049,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           }
           ending.endOfTurnSaves = remainingSaves;
         }
+        // Trigger end-of-turn persistent hazard zones (e.g. Hunger of Hadar 2d6 Acid DEX save!)
+        if ((room.battleMap.hazardZones || []).length > 0 && (ending.hp ?? 1) > 0) {
+          triggerHazardZonesForCombatant(io, room, ending, 'turn_end');
+        }
       }
     }
 
@@ -989,26 +1080,43 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     room.combat.activeTurnIndex = idx;
 
     // V26 Tier-3: Boss Lair Action trigger at Initiative 20 (losing ties) once per round!
+    // Also handles all-initiative >= 20 rounds by firing when wrapping to the next round!
     const lair = room.combat.lairAction;
-    if (lair?.enabled && lair.lastTriggeredRound !== room.combat.round) {
+    if (lair?.enabled) {
       const nextInit = room.combat.combatants[idx]?.initiative ?? 0;
-      const crossed20SameRound =
-        room.combat.round === prevRound && prevActiveInit >= 20 && nextInit < 20;
-      const wrappedRoundBelow20 =
-        (room.combat.round > prevRound || prevActiveInit === 999) && nextInit < 20;
-      if (crossed20SameRound || wrappedRoundBelow20) {
-        lair.lastTriggeredRound = room.combat.round;
+      if (room.combat.round > prevRound && lair.lastTriggeredRound !== prevRound) {
+        lair.lastTriggeredRound = prevRound;
         appendLog(io, room, {
-          id: `lair-trig-${Date.now()}`,
+          id: `lair-trig-prev-${Date.now()}`,
           timestamp: Date.now(),
           kind: 'system',
           visibility: 'public',
           senderName: '🌋 巢穴动作（先攻 20）',
           senderRole: 'DM',
-          content: `⚡ 第 ${room.combat.round} 轮先攻 20 到达！触发首领巢穴动作：【${lair.name}】${
+          content: `⚡ 第 ${prevRound} 轮先攻 20 到达！触发首领巢穴动作：【${lair.name}】${
             lair.description ? ` — ${lair.description}` : ''
           }`,
         });
+      }
+      if (lair.lastTriggeredRound !== room.combat.round) {
+        const crossed20SameRound =
+          room.combat.round === prevRound && prevActiveInit >= 20 && nextInit < 20;
+        const wrappedRoundBelow20 =
+          (room.combat.round > prevRound || prevActiveInit === 999) && nextInit < 20;
+        if (crossed20SameRound || wrappedRoundBelow20) {
+          lair.lastTriggeredRound = room.combat.round;
+          appendLog(io, room, {
+            id: `lair-trig-${Date.now()}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: 'public',
+            senderName: '🌋 巢穴动作（先攻 20）',
+            senderRole: 'DM',
+            content: `⚡ 第 ${room.combat.round} 轮先攻 20 到达！触发首领巢穴动作：【${lair.name}】${
+              lair.description ? ` — ${lair.description}` : ''
+            }`,
+          });
+        }
       }
     }
 
@@ -1020,12 +1128,13 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       for (const victim of room.combat.combatants) {
         if (victim.swallowedBy?.combatantId === active.id && (victim.hp ?? 1) > 0) {
           victim.swallowedBy.damageDealtThisTurn = 0;
-          const acidRoll = rollDiceExpression(victim.swallowedBy.acidDamageExpr || '3d6');
+          const acidRes = tryRollDiceExpression(victim.swallowedBy.acidDamageExpr || '3d6');
+          const acidRoll = acidRes.ok ? acidRes.result : rollDiceExpression('3d6');
           appendLog(io, room, {
             id: `sw-acid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             timestamp: Date.now(),
             kind: 'roll',
-            visibility: 'public',
+            visibility: victim.isHidden && active.isHidden ? 'dm' : 'public',
             senderName: active.name,
             senderRole: 'DM',
             title: `吞咽消化 · ${victim.name} 承受${victim.swallowedBy.acidDamageType}`,
@@ -1628,10 +1737,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
     );
     if (deadMonsters.length === 0) return;
 
+    const oldActiveIdx = room.combat.activeTurnIndex;
     const activeId =
-      room.combat.activeTurnIndex >= 0
-        ? room.combat.combatants[room.combat.activeTurnIndex]?.id
-        : undefined;
+      oldActiveIdx >= 0 ? room.combat.combatants[oldActiveIdx]?.id : undefined;
     const deadIds = new Set(deadMonsters.map((m) => m.id));
     const deadTokens = new Set<string>();
     if (payload?.removeTokens !== false) {
@@ -1641,12 +1749,48 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
     }
 
+    // If the currently active combatant is being cleared, locate the next surviving combatant AFTER oldActiveIdx!
+    let nextSurvivingAfterActiveId: string | undefined;
+    let wrappedToNewRound = false;
+    if (activeId && deadIds.has(activeId)) {
+      for (let i = oldActiveIdx + 1; i < room.combat.combatants.length; i++) {
+        if (!deadIds.has(room.combat.combatants[i].id)) {
+          nextSurvivingAfterActiveId = room.combat.combatants[i].id;
+          break;
+        }
+      }
+      if (!nextSurvivingAfterActiveId) {
+        wrappedToNewRound = true;
+        for (let i = 0; i < oldActiveIdx; i++) {
+          if (!deadIds.has(room.combat.combatants[i].id)) {
+            nextSurvivingAfterActiveId = room.combat.combatants[i].id;
+            break;
+          }
+        }
+      }
+    }
+
     room.combat.combatants = room.combat.combatants.filter((c) => !deadIds.has(c.id));
+    let advancedViaTurn = false;
     if (room.combat.combatants.length === 0) {
       room.combat.activeTurnIndex = -1;
     } else if (activeId) {
       const nextIdx = room.combat.combatants.findIndex((c) => c.id === activeId);
-      room.combat.activeTurnIndex = nextIdx >= 0 ? nextIdx : 0;
+      if (nextIdx >= 0) {
+        room.combat.activeTurnIndex = nextIdx;
+      } else if (nextSurvivingAfterActiveId) {
+        const targetIdx = room.combat.combatants.findIndex((c) => c.id === nextSurvivingAfterActiveId);
+        if (wrappedToNewRound) {
+          // Place pointer at end so advanceTurn wraps round++ & triggers start-of-turn cleanly!
+          room.combat.activeTurnIndex = room.combat.combatants.length - 1;
+        } else {
+          room.combat.activeTurnIndex = targetIdx - 1;
+        }
+        advanceTurn(room, { skipEndingTurnLifecycle: true });
+        advancedViaTurn = true;
+      } else {
+        room.combat.activeTurnIndex = 0;
+      }
     }
 
     if (deadTokens.size > 0) {
@@ -1654,7 +1798,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       broadcastMap(io, room);
     }
 
-    broadcastCombat(io, room);
+    if (!advancedViaTurn) {
+      broadcastCombat(io, room);
+    }
     appendLog(io, room, {
       id: `clear-dead-${Date.now()}`,
       timestamp: Date.now(),
@@ -1730,17 +1876,17 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room } = ctx;
-      const count = Math.max(1, Math.min(6, Math.floor(payload.count || 1)));
+      const count = Math.max(1, Math.min(10, Math.floor(payload.count || 1)));
       const baseName = payload.name.trim();
       const isMonster = payload.kind !== 'NPC';
       const gridSize = room.battleMap.gridSize || 64;
       const baseStatBlock = payload.statBlock
-        ? {
+        ? cloneMonsterStatBlock({
             ...payload.statBlock,
             hp: payload.hp ?? payload.statBlock.hp,
             ac: payload.ac ?? payload.statBlock.ac,
             initBonus: payload.initBonus ?? payload.statBlock.initBonus,
-          }
+          })
         : resolveMonsterStatBlock({
             id: `custom-${Date.now()}`,
             name: baseName,
@@ -1749,6 +1895,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             ac: payload.ac ?? 13,
             initBonus: payload.initBonus ?? 1,
           });
+      const existingNames = [
+        ...room.battleMap.tokens.map((t) => t.name),
+        ...room.combat.combatants.map((c) => c.name),
+      ];
+      const allocatedNames = allocateMonsterInstanceNames(baseName, count, existingNames);
       const sizeInCells = inferMonsterSizeInCells(
         baseStatBlock.sizeAndType,
         payload.sizeInCells ?? baseStatBlock.sizeInCells
@@ -1786,12 +1937,17 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       let combatChanged = false;
 
       for (let i = 0; i < count; i++) {
-        const instanceName = count > 1 ? `${baseName} ${i + 1}` : baseName;
+        const instanceName = allocatedNames[i];
         const instanceEntityId = `inst-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        const instanceStatBlock: MonsterStatBlock = {
+        const instanceStatBlock: MonsterStatBlock = cloneMonsterStatBlock({
           ...baseStatBlock,
+          id: instanceEntityId,
           name: instanceName,
-        };
+        });
+        const numMatch = /#(\d+)$/.exec(instanceName);
+        const tokenLabel = numMatch
+          ? `${baseName.slice(0, 1)}#${numMatch[1]}`
+          : baseName.slice(0, 2);
 
         if (payload.addToMap !== false) {
           const pos = pickSpawnPosition(i);
@@ -1799,6 +1955,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             id: `tok-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
             name: instanceName,
             kind: isMonster ? 'Monster' : 'NPC',
+            faction: isMonster ? 'hostile' : 'neutral',
             entityId: instanceEntityId,
             monsterPresetId: payload.statBlock?.id,
             x: pos.x,
@@ -1806,7 +1963,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             sizeInCells,
             color: tokenColor,
             isHidden,
-            label: count > 1 ? `${baseName.slice(0, 1)}${i + 1}` : baseName.slice(0, 2),
+            label: tokenLabel,
           };
           room.battleMap.tokens.push(token);
           mapChanged = true;
@@ -1822,7 +1979,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
               id: `init-sp-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
               timestamp: Date.now(),
               kind: 'roll',
-              visibility: isMonster && isHidden ? 'dm' : 'public',
+              visibility: isHidden ? 'dm' : 'public',
               senderName: instanceName,
               senderRole: 'DM',
               title: '先攻检定',
@@ -1835,6 +1992,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             id: `cmb-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
             name: instanceName,
             type: isMonster ? 'monster' : 'npc',
+            faction: isMonster ? 'hostile' : 'neutral',
             entityId: instanceEntityId,
             initiative,
             initBonus,
@@ -1845,11 +2003,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             tempAcBonus: 0,
             hasEvasion: Boolean(instanceStatBlock.hasEvasion),
             meleeReachFt: inferMonsterMeleeReachFt(instanceStatBlock.actions),
-            resistances: instanceStatBlock.resistances,
-            immunities: instanceStatBlock.immunities,
-            vulnerabilities: instanceStatBlock.vulnerabilities,
-            damageAbsorption: instanceStatBlock.damageAbsorption,
-            conditionImmunities: instanceStatBlock.conditionImmunities,
+            resistances: instanceStatBlock.resistances ? [...instanceStatBlock.resistances] : undefined,
+            immunities: instanceStatBlock.immunities ? [...instanceStatBlock.immunities] : undefined,
+            vulnerabilities: instanceStatBlock.vulnerabilities ? [...instanceStatBlock.vulnerabilities] : undefined,
+            damageAbsorption: instanceStatBlock.damageAbsorption ? [...instanceStatBlock.damageAbsorption] : undefined,
+            conditionImmunities: instanceStatBlock.conditionImmunities ? [...instanceStatBlock.conditionImmunities] : undefined,
             magicResistance: instanceStatBlock.magicResistance,
             legendaryResistances: instanceStatBlock.legendaryResistancesMax
               ? {
@@ -2037,7 +2195,18 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const escapeDc = c.grappledBy?.escapeDc ?? 13;
       const skillLabel = payload.skill === 'acrobatics' ? '体操' : '运动';
       const expr = `1d20${payload.bonus >= 0 ? `+${payload.bonus}` : payload.bonus}`;
-      const roll = rollDiceExpression(expr, 'normal');
+      const hasRageStrAdv = payload.skill !== 'acrobatics' && c.conditions.includes('狂暴');
+      const hasCheckDisadv =
+        (c.exhaustion || 0) >= 1 || c.conditions.includes('中毒') || c.conditions.includes('恐慌');
+      const escAdv: 'normal' | 'advantage' | 'disadvantage' =
+        hasRageStrAdv && hasCheckDisadv
+          ? 'normal'
+          : hasRageStrAdv
+            ? 'advantage'
+            : hasCheckDisadv
+              ? 'disadvantage'
+              : 'normal';
+      const roll = rollDiceExpression(expr, escAdv);
       if (c.type === 'pc') {
         applyPcHalflingLucky(room, roll, c.ownerClientId, c.name, c.isHidden ? 'dm' : 'public');
       }
@@ -2251,6 +2420,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       // Find highest Passive Perception among living hostile combatants
       let maxPP = 10;
       let observerName = '';
+      let observerIsHidden = false;
       for (const other of room.combat.combatants) {
         if (other.id === actor.id) continue;
         if (isTargetAllyOf(actor, other)) continue;
@@ -2261,6 +2431,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         if (pp >= maxPP) {
           maxPP = pp;
           observerName = other.name;
+          observerIsHidden = Boolean(other.isHidden);
         }
       }
 
@@ -2277,9 +2448,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         senderRole: session.role,
         title: payload.label || '躲藏 (隐匿检定)',
         roll,
-        meta: { dcTarget: maxPP, dcSuccess: hidden },
+        meta: { dcTarget: session.role === 'DM' ? maxPP : undefined, dcSuccess: hidden },
       });
 
+      // Public log hides exact enemy Passive Perception & hidden enemy names to prevent spoilers!
       appendLog(io, room, {
         id: `hide-res-${Date.now()}`,
         timestamp: Date.now(),
@@ -2288,11 +2460,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         senderName: '躲藏判定',
         senderRole: session.role,
         content: hidden
-          ? `🥷【${actor.name}】隐匿检定 ${roll.total} ≥ 敌方最高被动察觉 ${maxPP}${observerName ? `（${observerName}）` : ''} → 躲藏成功！下一次攻击自动获得【隐匿优势】（攻击后自动破隐）！`
-          : `👀【${actor.name}】隐匿检定 ${roll.total} < 敌方最高被动察觉 ${maxPP}${observerName ? `（${observerName}）` : ''} → 行踪暴露，未能成功隐匿。`,
+          ? `🥷【${actor.name}】隐匿检定 ${roll.total} 躲藏成功！下一次攻击自动获得【隐匿优势】（攻击后自动破隐）！`
+          : `👀【${actor.name}】隐匿检定 ${roll.total} 未能避开敌方警戒，行踪暴露。`,
       });
+      if (session.role !== 'DM' || observerIsHidden) {
+        appendLog(io, room, {
+          id: `hide-dm-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'dm',
+          senderName: 'DM 躲藏详情',
+          senderRole: 'DM',
+          content: `👁️【${actor.name}】隐匿 ${roll.total} vs 敌方最高被动察觉 ${maxPP}${observerName ? `（${observerName}${observerIsHidden ? '·隐藏单位' : ''}）` : ''} → ${hidden ? '成功' : '失败'}`,
+        });
+      }
 
-      ack?.({ ok: true, hidden, total: roll.total, maxPP, luckyRerolled });
+      ack?.({ ok: true, hidden, total: roll.total, ...(session.role === 'DM' ? { maxPP } : {}), luckyRerolled });
     }
   );
 
@@ -2326,7 +2509,16 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
-      const lvl = Math.max(1, payload.castLevel || 1);
+      if (session.role !== 'DM') {
+        const ownsPc = room.combat.combatants.some(
+          (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+        );
+        if (!ownsPc) {
+          ack?.({ ok: false, error: '你尚未在先攻表中拥有己方角色' });
+          return;
+        }
+      }
+      const lvl = Math.max(1, Math.min(9, Math.floor(payload.castLevel || 1)));
       const diceCount = 5 + (lvl - 1) * 2;
       const poolRoll = rollDiceExpression(`${diceCount}d8`, 'normal');
       let remainingPool = poolRoll.total;
@@ -2398,7 +2590,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           }
           if (t.isHidden) {
             sleptHiddenDmNames.push(t.name);
-            sleptNames.push(session.role === 'DM' ? t.name : '未知隐藏目标');
+            // NEVER leak hidden unit presence ("未知隐藏目标") into public logs or PL ack (prevents Sleep radar)!
           } else {
             sleptNames.push(t.name);
           }
@@ -2431,7 +2623,12 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             : '未能令范围内任何目标陷入睡眠。'
         }${skippedReasons.length > 0 ? `（免疫跳过：${skippedReasons.join('、')}）` : ''}`,
       });
-      ack?.({ ok: true, poolTotal: poolRoll.total, sleptNames, skippedReasons });
+      ack?.({
+        ok: true,
+        poolTotal: poolRoll.total,
+        sleptNames: session.role === 'DM' ? [...sleptNames, ...sleptHiddenDmNames] : sleptNames,
+        skippedReasons,
+      });
     }
   );
 
@@ -2453,7 +2650,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
-      const destroyMaxCr = getDestroyUndeadMaxCr5e(payload.clericLevel || 1);
+      let effectiveClericLevel = Math.max(1, Math.min(20, Math.floor(payload.clericLevel || 1)));
+      let effectiveSaveDc = Math.max(8, Math.min(30, Math.floor(payload.saveDc || 13)));
+      if (session.role !== 'DM') {
+        const sheet = room.members[session.clientId]?.characterSheet;
+        if (sheet) {
+          const clericEntry = (sheet.multiclassLevels || []).find((m) => /牧师|cleric/i.test(m.className));
+          const isPrimaryCleric = /牧师|cleric/i.test(sheet.className || '');
+          effectiveClericLevel = isPrimaryCleric
+            ? getPrimaryClassLevel5e(sheet)
+            : clericEntry?.level ?? Math.max(1, sheet.level);
+          const pb = Math.ceil(Math.max(1, sheet.level) / 4) + 1;
+          const wisMod = Math.floor(((sheet.abilities?.wis ?? 10) - 10) / 2);
+          effectiveSaveDc = 8 + pb + wisMod;
+        }
+      }
+      const destroyMaxCr = getDestroyUndeadMaxCr5e(effectiveClericLevel);
       const turned: string[] = [];
       const destroyed: string[] = [];
       const ignored: string[] = [];
@@ -2469,7 +2681,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         const wisMod = Math.floor(((sb.abilities?.wis ?? 10) - 10) / 2);
         const wisSave = sb.savingThrows?.wis ?? wisMod;
         const roll = rollDiceExpression(`1d20${wisSave >= 0 ? `+${wisSave}` : wisSave}`, 'normal');
-        const passed = roll.total >= payload.saveDc;
+        const passed = roll.total >= effectiveSaveDc;
         appendLog(io, room, {
           id: `turn-sv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           timestamp: Date.now(),
@@ -2477,9 +2689,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           visibility: target.isHidden ? 'dm' : 'public',
           senderName: target.name,
           senderRole: 'DM',
-          title: `感知豁免（对抗驱散不死生物 DC ${payload.saveDc}）`,
+          title: `感知豁免（对抗驱散不死生物 DC ${effectiveSaveDc}）`,
           roll,
-          meta: { dcTarget: payload.saveDc, dcSuccess: passed },
+          meta: { dcTarget: effectiveSaveDc, dcSuccess: passed },
         });
         if (!passed) {
           const targetCr = parseCrNumber5e(sb.cr);
@@ -2505,8 +2717,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         visibility: 'public',
         senderName: '驱散不死生物',
         senderRole: session.role,
-        content: `☀️【${payload.casterName}】高举圣徽施展【驱散不死生物】（DC ${payload.saveDc}）：${
-          destroyed.length > 0 ? `💥 直接摧毁（Lv.${payload.clericLevel} 摧毁不死）：${destroyed.join('、')}！` : ''
+        content: `☀️【${payload.casterName}】高举圣徽施展【驱散不死生物】（DC ${effectiveSaveDc}）：${
+          destroyed.length > 0 ? `💥 直接摧毁（Lv.${effectiveClericLevel} 摧毁不死）：${destroyed.join('、')}！` : ''
         }${turned.length > 0 ? `😱 成功驱散（陷入恐慌逃离）：${turned.join('、')}！` : ''}${
           destroyed.length === 0 && turned.length === 0 ? '范围内没有不死生物豁免失败。' : ''
         }${ignored.length > 0 ? `（非不死生物免疫跳过：${ignored.join('、')}）` : ''}`,
@@ -2587,7 +2799,17 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         ack?.({ ok: false });
         return;
       }
-      const adv: AdvantageMode = actor.helpedCheckBy ? 'advantage' : 'normal';
+      const hasSearchAdv = Boolean(actor.helpedCheckBy);
+      const hasSearchDisadv =
+        (actor.exhaustion ?? 0) >= 1 ||
+        actor.conditions.includes('中毒') ||
+        actor.conditions.includes('恐慌');
+      const adv: AdvantageMode =
+        hasSearchAdv && !hasSearchDisadv
+          ? 'advantage'
+          : hasSearchDisadv && !hasSearchAdv
+            ? 'disadvantage'
+            : 'normal';
       if (actor.helpedCheckBy) actor.helpedCheckBy = undefined;
       const b = payload.bonus || 0;
       const roll = rollDiceExpression(`1d20${b >= 0 ? `+${b}` : b}`, adv);
@@ -2699,6 +2921,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
+      if (session.role !== 'DM') {
+        if (
+          payload.casterCombatantId &&
+          !canSessionControlCombatant(session, room, payload.casterCombatantId)
+        ) {
+          ack?.({ ok: false });
+          return;
+        }
+        const ownsPc = room.combat.combatants.some(
+          (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+        );
+        if (!ownsPc) {
+          ack?.({ ok: false });
+          return;
+        }
+      }
       const target = room.combat.combatants.find((x) => x.id === payload.targetCombatantId);
       if (!target) {
         ack?.({ ok: false });
@@ -2717,7 +2955,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           id: `dispel-chk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           timestamp: Date.now(),
           kind: 'roll',
-          visibility: 'public',
+          visibility: target.isHidden ? 'dm' : 'public',
           senderName: payload.casterName,
           senderRole: session.role,
           title: `解除魔法检定 · 驱散 ${effectSpellLevel} 环【${effectLabel}】(DC ${dc})`,
@@ -2759,6 +2997,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         const tok = findTokenForCombatant(target, room.battleMap.tokens);
         if (tok && tok.sizeInCells !== 1) {
           tok.sizeInCells = 1;
+          const g = Math.max(16, room.battleMap.gridSize || 64);
+          tok.x = snapTokenCoordToGrid5e(tok.x, 1, g);
+          tok.y = snapTokenCoordToGrid5e(tok.y, 1, g);
           broadcastMap(io, room);
         }
         if (target.type === 'pc' && target.ownerClientId) {
@@ -2854,6 +3095,22 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
+      if (session.role !== 'DM') {
+        if (
+          payload.casterCombatantId &&
+          !canSessionControlCombatant(session, room, payload.casterCombatantId)
+        ) {
+          ack?.({ ok: false });
+          return;
+        }
+        const ownsPc = room.combat.combatants.some(
+          (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+        );
+        if (!ownsPc) {
+          ack?.({ ok: false });
+          return;
+        }
+      }
       const target = room.combat.combatants.find((x) => x.id === payload.targetCombatantId);
       if (!target) {
         ack?.({ ok: false });
@@ -2861,8 +3118,11 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
       target.wildShapeForm = { ...payload.beastForm };
       const tok = findTokenForCombatant(target, room.battleMap.tokens);
-      if (tok && payload.beastForm.sizeInCells) {
+      if (tok && payload.beastForm.sizeInCells && tok.sizeInCells !== payload.beastForm.sizeInCells) {
         tok.sizeInCells = payload.beastForm.sizeInCells;
+        const g = Math.max(16, room.battleMap.gridSize || 64);
+        tok.x = snapTokenCoordToGrid5e(tok.x, tok.sizeInCells, g);
+        tok.y = snapTokenCoordToGrid5e(tok.y, tok.sizeInCells, g);
         broadcastMap(io, room);
       }
       if (payload.casterCombatantId) {
@@ -2887,7 +3147,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         id: `poly-${Date.now()}`,
         timestamp: Date.now(),
         kind: 'system',
-        visibility: 'public',
+        visibility: target.isHidden ? 'dm' : 'public',
         senderName: '变形术',
         senderRole: session.role,
         content: `🦖【${payload.casterName}】施放【变形术】，将【${target.name}】化身为【${payload.beastForm.name}】（独立野兽 HP ${payload.beastForm.hp}/${payload.beastForm.maxHp} · AC ${payload.beastForm.ac}）！`,
@@ -3232,6 +3492,14 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
+      if (
+        session.role !== 'DM' &&
+        payload.actorCombatantId &&
+        !canSessionControlCombatant(session, room, payload.actorCombatantId)
+      ) {
+        ack?.({ ok: false, error: '无权代他人角色使用战斗消耗品' });
+        return;
+      }
       const actor = payload.actorCombatantId
         ? room.combat.combatants.find((x) => x.id === payload.actorCombatantId)
         : undefined;
@@ -3276,7 +3544,12 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           });
           return;
         }
-        const roll = rollDiceExpression(payload.diceExpr || '2d4+2', 'normal');
+        const rollRes = tryRollDiceExpression(payload.diceExpr || '2d4+2', 'normal');
+        if (!rollRes.ok) {
+          ack?.({ ok: false, error: `道具治疗公式无效：${rollRes.error}` });
+          return;
+        }
+        const roll = rollRes.result;
         appendLog(io, room, {
           id: `item-roll-${Date.now()}`,
           timestamp: Date.now(),
@@ -3306,13 +3579,18 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       }
 
       if (payload.effectType === 'temp_hp') {
-        const roll = rollDiceExpression(payload.diceExpr || '10', 'normal');
+        const rollRes = tryRollDiceExpression(payload.diceExpr || '10', 'normal');
+        if (!rollRes.ok) {
+          ack?.({ ok: false, error: `临时生命值公式无效：${rollRes.error}` });
+          return;
+        }
+        const roll = rollRes.result;
         const nextTemp = Math.max(target.tempHp || 0, roll.total);
         target.tempHp = nextTemp;
         broadcastCombat(io, room);
         if (target.type === 'pc' && target.ownerClientId) {
+          syncMemberFromCombatant(io, room, target);
           const member = room.members[target.ownerClientId];
-          if (member?.characterSummary) member.characterSummary.tempHp = nextTemp;
           if (member?.socketId) {
             io.to(member.socketId).emit('character:hp-synced', {
               hp: target.hp ?? 0,
@@ -3340,8 +3618,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         target.conditions = target.conditions.filter((c) => c !== '中毒');
         broadcastCombat(io, room);
         if (target.type === 'pc' && target.ownerClientId) {
+          syncMemberFromCombatant(io, room, target);
           const member = room.members[target.ownerClientId];
-          if (member?.characterSummary) member.characterSummary.conditions = target.conditions;
           if (member?.socketId) {
             io.to(member.socketId).emit('character:condition-delta', {
               add: [],
@@ -3422,7 +3700,12 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
             return;
           }
         }
-        const roll = rollDiceExpression(payload.diceExpr || '2d6', 'normal');
+        const rollRes = tryRollDiceExpression(payload.diceExpr || '2d6', 'normal');
+        if (!rollRes.ok) {
+          ack?.({ ok: false, error: `投掷伤害公式无效：${rollRes.error}` });
+          return;
+        }
+        const roll = rollRes.result;
         appendLog(io, room, {
           id: `item-dmg-${Date.now()}`,
           timestamp: Date.now(),
@@ -3584,7 +3867,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       if (p.speed !== undefined) {
         if (!c.turnEconomy) c.turnEconomy = createDefaultTurnEconomy(p.speed);
         c.turnEconomy.maxMovement = Math.max(0, Math.floor(p.speed));
-        if (c.statBlock) c.statBlock.speed = Math.max(0, Math.floor(p.speed));
+        if (c.statBlock) {
+          c.statBlock = { ...cloneMonsterStatBlock(c.statBlock), speed: Math.max(0, Math.floor(p.speed)) };
+        }
       }
       if (p.turnEconomy) {
         if (!c.turnEconomy) c.turnEconomy = createDefaultTurnEconomy(c.statBlock?.speed || 30);
@@ -3747,6 +4032,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         attackerCombatantId?: string;
         attackerName?: string;
         attackRollTotal?: number;
+        attackBonus?: number;
         targetAcBefore?: number;
         damageAmount?: number;
         damageType?: string;
@@ -3766,6 +4052,14 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const caster = payload.casterCombatantId
         ? room.combat.combatants.find((x) => x.id === payload.casterCombatantId)
         : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+
+      // Ownership check: PLs can only trigger reactions for their own PC combatant!
+      if (session.role !== 'DM') {
+        if (!caster || caster.type !== 'pc' || caster.ownerClientId !== session.clientId) {
+          ack?.({ ok: false, error: '无权代他人或怪物触发反应' });
+          return;
+        }
+      }
 
       if (caster?.turnEconomy && caster.turnEconomy.reactions > 0) {
         caster.turnEconomy.reactions -= 1;
@@ -3812,10 +4106,17 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           if (rb.rolledBack) {
             rolledBackDmg = rb.refundedDamage;
           }
-          io.to(allChannel(room.roomCode)).emit('combat:shield-deflected', {
+          io.to(dmChannel(room.roomCode)).emit('combat:shield-deflected', {
             casterName: payload.casterName,
             casterCombatantId: caster.id,
             newAc,
+            attackRollTotal: payload.attackRollTotal,
+            rolledBackDmg,
+          });
+          io.to(plChannel(room.roomCode)).emit('combat:shield-deflected', {
+            casterName: payload.casterName,
+            casterCombatantId: caster.id,
+            ...(isDmMonsterShield ? {} : { newAc }),
             attackRollTotal: payload.attackRollTotal,
             rolledBackDmg,
           });
@@ -3823,6 +4124,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
 
         const rollbackNote =
           rolledBackDmg > 0 ? `（并自动退回已结算的 ${rolledBackDmg} 点伤害）` : '';
+        const acDisplay = isDmMonsterShield ? '+5 AC' : `+5 AC → ${newAc}`;
         appendLog(io, room, {
           id: `rx-shield-${Date.now()}`,
           timestamp: Date.now(),
@@ -3831,10 +4133,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           senderName: '反应法术 · 护盾术',
           senderRole: session.role,
           content: isMagicMissile
-            ? `🛡️【${payload.casterName}】以反应施放【护盾术】(+5 AC → ${newAc})，奥术力场彻底免疫了【魔法飞弹】${rollbackNote}！`
+            ? `🛡️【${payload.casterName}】以反应施放【护盾术】(${acDisplay})，奥术力场彻底免疫了【魔法飞弹】${rollbackNote}！`
             : deflected
-              ? `🛡️【${payload.casterName}】以反应施放【护盾术】(+5 AC → ${newAc})，正面挡下了 ${payload.attackerName || '敌人'} 的攻击（命中 ${payload.attackRollTotal} < AC ${newAc}，攻击落空）${rollbackNote}！`
-              : `🛡️【${payload.casterName}】以反应施放【护盾术】，AC 临时提升 +5（当前 ${newAc}，持续至下回合开始）！`,
+              ? `🛡️【${payload.casterName}】以反应施放【护盾术】(${acDisplay})，正面挡下了 ${payload.attackerName || '敌人'} 的攻击${rollbackNote}！`
+              : `🛡️【${payload.casterName}】以反应施放【护盾术】，AC 临时提升 +5（持续至下回合开始）！`,
         });
         ack?.({ ok: true, deflected, refundedHp: rolledBackDmg });
         return;
@@ -4086,11 +4388,20 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
 
       if (payload.spellKind === 'protection') {
         if (caster) broadcastCombat(io, room);
-        const reroll = rollDiceExpression('1d20', 'normal');
+        // Use real attacker hit bonus (from payload or monster statBlock) instead of bare 1d20!
+        const attackerCmb = payload.attackerCombatantId
+          ? room.combat.combatants.find((x) => x.id === payload.attackerCombatantId)
+          : undefined;
+        const atkBonus =
+          typeof payload.attackBonus === 'number' && Number.isFinite(payload.attackBonus)
+            ? payload.attackBonus
+            : attackerCmb?.statBlock?.actions?.find((a) => typeof a.attackBonus === 'number')?.attackBonus ?? 0;
+        const rerollExpr = atkBonus === 0 ? '1d20' : `1d20${atkBonus > 0 ? `+${atkBonus}` : atkBonus}`;
+        const reroll = rollDiceExpression(rerollExpr, 'normal');
         const origTotal = payload.attackRollTotal ?? 15;
         const targetAc = payload.targetAcBefore ?? 15;
-        // Estimate bonus from original roll (or treat reroll vs AC directly if lower)
-        const deflected = reroll.total < targetAc && origTotal >= targetAc;
+        const effectiveTotal = Math.min(origTotal, reroll.total);
+        const deflected = effectiveTotal < targetAc && origTotal >= targetAc;
         appendLog(io, room, {
           id: `rx-prot-${Date.now()}`,
           timestamp: Date.now(),
@@ -4098,7 +4409,7 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           visibility: 'public',
           senderName: payload.casterName,
           senderRole: session.role,
-          title: `战斗风格 · 护卫（举盾施加劣势重骰 → 对抗 AC ${targetAc}）`,
+          title: `战斗风格 · 护卫（举盾施加劣势重骰 ${rerollExpr} → 对抗 AC ${targetAc}）`,
           roll: reroll,
         });
         appendLog(io, room, {
@@ -4109,8 +4420,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           senderName: '战斗风格 · 护卫',
           senderRole: session.role,
           content: deflected
-            ? `🛡️【${payload.casterName}】以反应举盾掩护 5 尺内盟友，迫使【${payload.attackerName || '敌人'}】劣势重掷出 ${reroll.total}，成功偏折了这次攻击！`
-            : `🛡️【${payload.casterName}】举盾施展【护卫】迫使敌人劣势重掷（${reroll.total}），请 DM 按较低结果裁定命中！`,
+            ? `🛡️【${payload.casterName}】以反应举盾掩护 5 尺内盟友，迫使【${payload.attackerName || '敌人'}】劣势重掷出 ${reroll.total}（< AC ${targetAc}），成功偏折了这次攻击！`
+            : `🛡️【${payload.casterName}】举盾施展【护卫】迫使敌人劣势重掷（${reroll.total}，取低值 ${effectiveTotal} ≥ AC ${targetAc}），攻击仍穿透了防线！`,
         });
         ack?.({ ok: true, deflected });
         return;
@@ -4184,10 +4495,16 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         if (deflected && caster) {
           const rb = rollbackRecentDamageForShield(io, room, caster.id);
           if (rb.rolledBack) rolledBackDmg = rb.refundedDamage;
-          io.to(allChannel(room.roomCode)).emit('combat:shield-deflected', {
+          io.to(dmChannel(room.roomCode)).emit('combat:shield-deflected', {
             casterName: payload.casterName,
             casterCombatantId: caster.id,
             newAc,
+            attackRollTotal: payload.attackRollTotal,
+            rolledBackDmg,
+          });
+          io.to(plChannel(room.roomCode)).emit('combat:shield-deflected', {
+            casterName: payload.casterName,
+            casterCombatantId: caster.id,
             attackRollTotal: payload.attackRollTotal,
             rolledBackDmg,
           });
@@ -4202,8 +4519,8 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           senderName: '怪物反应 · 格挡/招架',
           senderRole: session.role,
           content: deflected
-            ? `⚔️【${payload.casterName}】举刃【格挡】(+2 AC → ${newAc})，险险架开了 ${payload.attackerName || '攻击者'} 的近战斩击（命中 ${payload.attackRollTotal} < AC ${newAc}）${rollbackNote}！`
-            : `⚔️【${payload.casterName}】举刃【格挡】(+2 AC → ${newAc})，但仍未能架住这次近战攻击！`,
+            ? `⚔️【${payload.casterName}】举刃【格挡】(+2 AC)，险险架开了 ${payload.attackerName || '攻击者'} 的近战斩击${rollbackNote}！`
+            : `⚔️【${payload.casterName}】举刃【格挡】(+2 AC)，但仍未能架住这次近战攻击！`,
         });
         ack?.({ ok: true, deflected, refundedHp: rolledBackDmg });
         return;
@@ -4390,6 +4707,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const c = payload.combatantId
         ? room.combat.combatants.find((x) => x.id === payload.combatantId)
         : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+      if (session.role !== 'DM' && c && (c.type !== 'pc' || c.ownerClientId !== session.clientId)) {
+        ack?.({ ok: false });
+        return;
+      }
       const cleanDs: DeathSavesState = {
         successes: Math.max(0, Math.min(3, Math.floor(payload.deathSaves.successes || 0))),
         failures: Math.max(0, Math.min(3, Math.floor(payload.deathSaves.failures || 0))),
@@ -4460,6 +4781,10 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       const c = payload.combatantId
         ? room.combat.combatants.find((x) => x.id === payload.combatantId)
         : room.combat.combatants.find((x) => x.type === 'pc' && x.ownerClientId === session.clientId);
+      if (session.role !== 'DM' && c && (c.type !== 'pc' || c.ownerClientId !== session.clientId)) {
+        ack?.({ ok: false });
+        return;
+      }
       // V24 Security: Verify ownership on combat:wild-shape!
       if (c && session.role !== 'DM' && c.ownerClientId !== session.clientId) {
         ack?.({ ok: false, error: '无权操作他人角色的荒野形态' });
@@ -4481,6 +4806,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           const tok = findTokenForCombatant(c, room.battleMap.tokens);
           if (tok && tok.sizeInCells !== ws.sizeInCells) {
             tok.sizeInCells = ws.sizeInCells;
+            const g = Math.max(16, room.battleMap.gridSize || 64);
+            tok.x = snapTokenCoordToGrid5e(tok.x, tok.sizeInCells, g);
+            tok.y = snapTokenCoordToGrid5e(tok.y, tok.sizeInCells, g);
             broadcastMap(io, room);
           }
           syncMemberFromCombatant(io, room, c);
@@ -4499,6 +4827,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           );
           if (pcTok && pcTok.sizeInCells !== ws.sizeInCells) {
             pcTok.sizeInCells = ws.sizeInCells;
+            const g = Math.max(16, room.battleMap.gridSize || 64);
+            pcTok.x = snapTokenCoordToGrid5e(pcTok.x, pcTok.sizeInCells, g);
+            pcTok.y = snapTokenCoordToGrid5e(pcTok.y, pcTok.sizeInCells, g);
             broadcastMap(io, room);
           }
           broadcastMembers(io, room);
@@ -4532,6 +4863,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           const tok = findTokenForCombatant(c, room.battleMap.tokens);
           if (tok && tok.sizeInCells !== 1) {
             tok.sizeInCells = 1;
+            const g = Math.max(16, room.battleMap.gridSize || 64);
+            tok.x = snapTokenCoordToGrid5e(tok.x, 1, g);
+            tok.y = snapTokenCoordToGrid5e(tok.y, 1, g);
             broadcastMap(io, room);
           }
           syncMemberFromCombatant(io, room, c);
@@ -4550,6 +4884,9 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           );
           if (pcTok && pcTok.sizeInCells !== 1) {
             pcTok.sizeInCells = 1;
+            const g = Math.max(16, room.battleMap.gridSize || 64);
+            pcTok.x = snapTokenCoordToGrid5e(pcTok.x, 1, g);
+            pcTok.y = snapTokenCoordToGrid5e(pcTok.y, 1, g);
             broadcastMap(io, room);
           }
           broadcastMembers(io, room);
@@ -4931,17 +5268,24 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
           conditions: [],
           isHidden: tok.isHidden,
           meleeReachFt: inferMonsterMeleeReachFt(sb.actions || []),
-          resistances: sb.resistances,
-          immunities: sb.immunities,
-          vulnerabilities: sb.vulnerabilities,
-          damageAbsorption: sb.damageAbsorption,
-          conditionImmunities: sb.conditionImmunities,
+          resistances: sb.resistances ? [...sb.resistances] : undefined,
+          immunities: sb.immunities ? [...sb.immunities] : undefined,
+          vulnerabilities: sb.vulnerabilities ? [...sb.vulnerabilities] : undefined,
+          damageAbsorption: sb.damageAbsorption ? [...sb.damageAbsorption] : undefined,
+          conditionImmunities: sb.conditionImmunities ? [...sb.conditionImmunities] : undefined,
           magicResistance: sb.magicResistance,
           statBlock: sb,
           turnEconomy: createDefaultTurnEconomy(sb.speed || 30),
         };
+        const activeIdBefore =
+          room.combat.activeTurnIndex >= 0
+            ? room.combat.combatants[room.combat.activeTurnIndex]?.id
+            : undefined;
         room.combat.combatants.push(created);
-        room.combat.combatants.sort((a, b) => (b.initiative ?? -99) - (a.initiative ?? -99));
+        sortCombatantsDesc(room.combat.combatants);
+        if (activeIdBefore) {
+          room.combat.activeTurnIndex = room.combat.combatants.findIndex((c) => c.id === activeIdBefore);
+        }
         joinedId = created.id;
         return created;
       };
@@ -4994,11 +5338,15 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
       broadcastCombat(io, room);
       broadcastMap(io, room);
       const fMeta = FACTION_META[payload.faction];
+      const allHidden =
+        (targetCmb ? Boolean(targetCmb.isHidden) : true) &&
+        (targetTok ? Boolean(targetTok.isHidden) : true) &&
+        !payload.applyToGroup;
       appendLog(io, room, {
         id: `fac-${Date.now()}`,
         timestamp: Date.now(),
         kind: 'system',
-        visibility: 'public',
+        visibility: allHidden ? 'dm' : 'public',
         senderName: '阵营变动',
         senderRole: 'DM',
         content: `${fMeta.emoji}【${updatedNames.join('、')}】的立场已转变为【${fMeta.label}】${
@@ -5006,6 +5354,57 @@ export function registerCombatHandlers(io: Server, socket: Socket): void {
         }${joinedId ? '，并已投掷先攻加入战斗！' : '！'}`,
       });
       ack?.({ ok: true, affectedCount: updatedNames.length, joinedId });
+    }
+  );
+
+  // DM 1-Click Batch Reveal ALL Hidden Monsters & Tokens (great for ambush openings!)
+  socket.on(
+    'combat:reveal-all-hidden',
+    (arg1?: unknown, arg2?: (res: { ok: boolean; revealedCount: number }) => void) => {
+      const ack = (typeof arg1 === 'function' ? arg1 : arg2) as
+        | ((res: { ok: boolean; revealedCount: number }) => void)
+        | undefined;
+      const ctx = requireDm(socket);
+      if (!ctx) {
+        ack?.({ ok: false, revealedCount: 0 });
+        return;
+      }
+      const { room } = ctx;
+      const revealedNames = new Set<string>();
+      let mapChanged = false;
+      let combatChanged = false;
+
+      for (const tok of room.battleMap.tokens) {
+        if (tok.isHidden) {
+          tok.isHidden = false;
+          revealedNames.add(tok.name);
+          mapChanged = true;
+        }
+      }
+      for (const cmb of room.combat.combatants) {
+        if (cmb.isHidden) {
+          cmb.isHidden = false;
+          revealedNames.add(cmb.name);
+          combatChanged = true;
+        }
+      }
+
+      if (mapChanged) broadcastMap(io, room);
+      if (combatChanged) broadcastCombat(io, room);
+      if (revealedNames.size > 0) {
+        appendLog(io, room, {
+          id: `rev-all-${Date.now()}`,
+          timestamp: Date.now(),
+          kind: 'system',
+          visibility: 'public',
+          senderName: '遭遇现形',
+          senderRole: 'DM',
+          content: `👁️ 埋伏现形！${Array.from(revealedNames)
+            .map((n) => `【${n}】`)
+            .join('、')} 现身于战场！`,
+        });
+      }
+      ack?.({ ok: true, revealedCount: revealedNames.size });
     }
   );
 }

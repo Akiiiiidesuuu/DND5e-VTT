@@ -5,6 +5,7 @@ import {
   findTokenForCombatant,
   parseCreatureSenses5e,
   rollDiceExpression,
+  type ConditionTag,
   type FactionType,
   type KnownNpcEntry,
   type MapTrap,
@@ -21,6 +22,7 @@ import {
   broadcastContainers,
   broadcastKnownNpcs,
   broadcastMap,
+  broadcastMapPatch,
   broadcastQuests,
   broadcastSessionStats,
   getAuthorizedRoom,
@@ -52,6 +54,30 @@ export function computeVisionRadiusForToken(room: ServerRoomState, token: { id: 
     }
   }
   return Math.max(10, Math.min(120, radiusFt));
+}
+
+export function revealAutoFogForToken(
+  room: ServerRoomState,
+  tok: { id: string; kind: string; x: number; y: number; ownerClientId?: string }
+): boolean {
+  if (!room.battleMap.fog?.enabled || !room.battleMap.autoFogVision) return false;
+  if (tok.kind !== 'PC' && tok.kind !== 'Companion') return false;
+  const set = new Set(room.battleMap.fog.revealedCells || []);
+  const before = set.size;
+  const visionRadiusFt = computeVisionRadiusForToken(room, tok);
+  const cells = computeAutoRevealFogCells5e({
+    originX: tok.x,
+    originY: tok.y,
+    visionRadiusFt,
+    gridSize: room.battleMap.gridSize,
+    walls: room.battleMap.walls,
+  });
+  for (const c of cells) set.add(c);
+  if (set.size !== before) {
+    room.battleMap.fog.revealedCells = Array.from(set);
+    return true;
+  }
+  return false;
 }
 
 export function revealAutoFogForAllPartyTokens(room: ServerRoomState): boolean {
@@ -236,10 +262,17 @@ export function registerV27Handlers(io: Server, socket: Socket): void {
           damageExpr: trap.damageExpr,
           damageType: trap.damageType || '穿刺',
           saveHalfOnSuccess: trap.saveHalfOnSuccess !== false,
-          applyConditionOnFail: trap.applyConditionOnFail as any,
+          applyConditionOnFail: trap.applyConditionOnFail as ConditionTag | undefined,
         });
       } else if (victims.length > 0 && trap.damageExpr) {
-        const dmg = rollDiceExpression(trap.damageExpr).total;
+        let dmg = 0;
+        try {
+          dmg = rollDiceExpression(trap.damageExpr).total;
+        } catch {
+          socket.emit('error:toast', { message: `陷阱伤害公式无效：${trap.damageExpr}` });
+          ack?.({ ok: false });
+          return;
+        }
         for (const v of victims) {
           applyHpDeltaToCombatant(io, room, v, -dmg, `陷阱 · ${trap.name}`, {
             damageType: trap.damageType || '穿刺',
@@ -293,8 +326,9 @@ export function registerV27Handlers(io: Server, socket: Socket): void {
       }
       const { room } = ctx;
       room.battleMap.walls = (room.battleMap.walls || []).filter((w) => w.id !== payload.wallId);
-      revealAutoFogForAllPartyTokens(room);
+      const fogChanged = revealAutoFogForAllPartyTokens(room);
       broadcastMap(io, room);
+      if (fogChanged) broadcastCombat(io, room);
       ack?.({ ok: true });
     }
   );
@@ -308,8 +342,9 @@ export function registerV27Handlers(io: Server, socket: Socket): void {
     }
     const { room } = ctx;
     room.battleMap.walls = [];
-    revealAutoFogForAllPartyTokens(room);
+    const fogChanged = revealAutoFogForAllPartyTokens(room);
     broadcastMap(io, room);
+    if (fogChanged) broadcastCombat(io, room);
     ack?.({ ok: true });
   });
 
@@ -358,10 +393,12 @@ export function registerV27Handlers(io: Server, socket: Socket): void {
       }
 
       wall.isOpen = !wall.isOpen;
+      let fogChanged = false;
       if (wall.isOpen) {
-        revealAutoFogForAllPartyTokens(room);
+        fogChanged = revealAutoFogForAllPartyTokens(room);
       }
       broadcastMap(io, room);
+      if (fogChanged) broadcastCombat(io, room);
       appendLog(io, room, {
         id: `door-${Date.now()}`,
         timestamp: Date.now(),
@@ -387,13 +424,15 @@ export function registerV27Handlers(io: Server, socket: Socket): void {
       }
       const { room } = ctx;
       room.battleMap.autoFogVision = Boolean(payload?.enabled);
+      let fogChanged = false;
       if (room.battleMap.autoFogVision) {
         if (!room.battleMap.fog) {
           room.battleMap.fog = { enabled: true, revealedCells: [] };
         }
-        revealAutoFogForAllPartyTokens(room);
+        fogChanged = revealAutoFogForAllPartyTokens(room);
       }
       broadcastMap(io, room);
+      if (fogChanged) broadcastCombat(io, room);
       ack?.({ ok: true });
     }
   );

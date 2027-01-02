@@ -286,6 +286,8 @@ export interface WildShapeFormState {
 }
 
 export interface CharacterSheet {
+  /** Schema version for backwards-compatible save migration (current: 2) */
+  schemaVersion?: number;
   id: string;
   name: string;
   race: string;
@@ -310,6 +312,8 @@ export interface CharacterSheet {
     current: number;
     max: number;
   };
+  /** Optional per-die-size hit dice pool for multiclassed characters (backwards-compatible) */
+  hitDiceBySize?: Partial<Record<HitDieSize, { current: number; max: number }>>;
   hp: {
     current: number;
     max: number;

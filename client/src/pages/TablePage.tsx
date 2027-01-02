@@ -15,9 +15,11 @@ import {
   VolumeX,
   WifiOff,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { formatGameClock5e } from '@dnd-vtt/shared';
 import { useVttStore } from '../stores/useVttStore';
 import { ambientAudioEngine } from '../utils/ambientAudioEngine';
+import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { LeftSidebar } from '../components/layout/LeftSidebar';
 import { RightSidebar } from '../components/layout/RightSidebar';
 import { BattleMapCanvas } from '../components/map/BattleMapCanvas';
@@ -61,6 +63,10 @@ const LazyFallback: React.FC = () => (
 export const TablePage: React.FC = () => {
   const {
     connected,
+    reconnectingAttempt,
+    reconnectFailed,
+    retryConnection,
+    leaveRoom,
     role,
     activeTab,
     setActiveTab,
@@ -73,14 +79,41 @@ export const TablePage: React.FC = () => {
     dmToolboxOpen,
     partyHubOpen,
     roomSettingsOpen,
-    containers,
+    containersCount,
     gameClock,
     ambientAudio,
     localAudioMuted,
     setLocalAudioMuted,
     localSfxMuted,
     setLocalSfxMuted,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      connected: s.connected,
+      reconnectingAttempt: s.reconnectingAttempt,
+      reconnectFailed: s.reconnectFailed,
+      retryConnection: s.retryConnection,
+      leaveRoom: s.leaveRoom,
+      role: s.role,
+      activeTab: s.activeTab,
+      setActiveTab: s.setActiveTab,
+      setCharacterDrawerOpen: s.setCharacterDrawerOpen,
+      setRequestCheckModalOpen: s.setRequestCheckModalOpen,
+      setDmToolboxOpen: s.setDmToolboxOpen,
+      setPartyHubOpen: s.setPartyHubOpen,
+      bestiaryModalOpen: s.bestiaryModalOpen,
+      inspectedPlayerClientId: s.inspectedPlayerClientId,
+      dmToolboxOpen: s.dmToolboxOpen,
+      partyHubOpen: s.partyHubOpen,
+      roomSettingsOpen: s.roomSettingsOpen,
+      containersCount: s.containers.length,
+      gameClock: s.gameClock,
+      ambientAudio: s.ambientAudio,
+      localAudioMuted: s.localAudioMuted,
+      setLocalAudioMuted: s.setLocalAudioMuted,
+      localSfxMuted: s.localSfxMuted,
+      setLocalSfxMuted: s.setLocalSfxMuted,
+    }))
+  );
 
   useEffect(() => {
     ambientAudioEngine.sync(
@@ -124,6 +157,7 @@ export const TablePage: React.FC = () => {
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
     };
   }, []);
 
@@ -241,9 +275,9 @@ export const TablePage: React.FC = () => {
             >
               <Compass className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               <span>冒险志</span>
-              {containers.length > 0 && (
+              {containersCount > 0 && (
                 <span className="rounded-full bg-gold-400 px-1 text-[9px] font-extrabold text-obsidian-950">
-                  {containers.length}
+                  {containersCount}
                 </span>
               )}
             </button>
@@ -317,29 +351,69 @@ export const TablePage: React.FC = () => {
 
         {/* Connection Drop Reconnect Banner */}
         {!connected && (
-          <div className="flex shrink-0 items-center justify-center gap-2 border-b border-amber-500/40 bg-amber-950/90 px-3 py-1.5 text-xs font-bold text-amber-200">
-            <WifiOff className="h-3.5 w-3.5 animate-pulse text-amber-400" />
-            与桌台服务器连接暂时中断，正在自动重连并同步最新房间状态…
+          <div
+            className={`flex shrink-0 flex-wrap items-center justify-center gap-2 border-b px-3 py-1.5 text-xs font-bold ${
+              reconnectFailed
+                ? 'border-crimson-500/60 bg-crimson-950/90 text-rose-200'
+                : 'border-amber-500/40 bg-amber-950/90 text-amber-200'
+            }`}
+          >
+            <WifiOff
+              className={`h-3.5 w-3.5 ${
+                reconnectFailed ? 'text-rose-400' : 'animate-pulse text-amber-400'
+              }`}
+            />
+            <span>
+              {reconnectFailed
+                ? '与桌台服务器断开连接，自动重连已停止，请检查网络后重试。'
+                : `与桌台服务器连接暂时中断，正在自动重连${reconnectingAttempt > 0 ? `（第 ${reconnectingAttempt} 次）` : ''}…`}
+            </span>
+            <button
+              type="button"
+              onClick={retryConnection}
+              className="rounded-md border border-gold-400/60 bg-gold-500/20 px-2 py-0.5 text-[11px] font-bold text-gold-200 hover:bg-gold-500/35"
+            >
+              立即重连
+            </button>
+            {reconnectFailed && (
+              <button
+                type="button"
+                onClick={() => leaveRoom({ silent: true })}
+                className="rounded-md border border-obsidian-600 bg-obsidian-900 px-2 py-0.5 text-[11px] font-semibold text-slate-300 hover:text-white"
+              >
+                返回大厅
+              </button>
+            )}
           </div>
         )}
 
         {/* Active Center View */}
         <div className="relative flex-1 min-h-0 overflow-hidden">
-          {activeTab === 'map' && <BattleMapCanvas />}
+          {activeTab === 'map' && (
+            <ErrorBoundary>
+              <BattleMapCanvas />
+            </ErrorBoundary>
+          )}
           {activeTab === 'character' && (
-            <Suspense fallback={<LazyFallback />}>
-              <CharacterSheetView />
-            </Suspense>
+            <ErrorBoundary>
+              <Suspense fallback={<LazyFallback />}>
+                <CharacterSheetView />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {activeTab === 'dm' && role === 'DM' && (
-            <Suspense fallback={<LazyFallback />}>
-              <DmConsole />
-            </Suspense>
+            <ErrorBoundary>
+              <Suspense fallback={<LazyFallback />}>
+                <DmConsole />
+              </Suspense>
+            </ErrorBoundary>
           )}
         </div>
 
         {/* BG3-Style Bottom Tactical Combat Turn Dock (PL Turn & DM Monster Stat Block) */}
-        <CombatTurnDock />
+        <ErrorBoundary>
+          <CombatTurnDock />
+        </ErrorBoundary>
       </main>
 
       {/* Right Sidebar: Dice & Log Feed */}
@@ -360,19 +434,21 @@ export const TablePage: React.FC = () => {
       )}
 
       {/* Overlays: Floating Character Drawer, Handout Modal, Concentration Alert, Reaction Banner, Toasts */}
-      <ReactionOverlayBanner />
-      <CharacterDrawer />
-      <WildShapeModal />
-      <HandoutAndOverlays />
-      <Suspense fallback={null}>
-        {bestiaryModalOpen && <BestiaryPickerModal />}
-        {inspectedPlayerClientId && <DmPlayerSheetModal />}
-        {dmToolboxOpen && <DmToolboxModal />}
-        {partyHubOpen && <PartyHubModal />}
-        {roomSettingsOpen && <RoomSettingsModal />}
-      </Suspense>
-      <DmOverrideModal />
-      <DmBuffModal />
+      <ErrorBoundary>
+        <ReactionOverlayBanner />
+        <CharacterDrawer />
+        <WildShapeModal />
+        <HandoutAndOverlays />
+        <Suspense fallback={null}>
+          {bestiaryModalOpen && <BestiaryPickerModal />}
+          {inspectedPlayerClientId && <DmPlayerSheetModal />}
+          {dmToolboxOpen && <DmToolboxModal />}
+          {partyHubOpen && <PartyHubModal />}
+          {roomSettingsOpen && <RoomSettingsModal />}
+        </Suspense>
+        <DmOverrideModal />
+        <DmBuffModal />
+      </ErrorBoundary>
     </div>
   );
 };

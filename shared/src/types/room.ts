@@ -53,6 +53,8 @@ export interface CharacterSummary {
   ac: number;
   tempAcBonus?: number;
   speed?: number;
+  /** Variant Encumbrance speed penalty in feet (synced to server turn movement when enabled) */
+  encumbranceSpeedPenaltyFt?: number;
   initBonus: number;
   passivePerception?: number;
   /** V26 Tier-3: Passive Investigation (10 + Investigation bonus) */
@@ -202,7 +204,7 @@ export interface ActorRecapStats {
 export interface SessionRecapStats {
   startedAt: number;
   byActor: Record<string, ActorRecapStats>;
-  highlights: Array<{ timestamp: number; text: string }>;
+  highlights: Array<{ timestamp: number; text: string; dmOnly?: boolean }>;
 }
 
 export interface RoomSecurityView {
@@ -221,6 +223,8 @@ export interface ServerRoomState {
   lastActiveAt?: number;
   /** Primary DM creator clientId; prevents unauthorized DM spoofing */
   dmClientId?: string;
+  /** Server-only opaque session tokens keyed by clientId (NEVER sent in room broadcasts!) */
+  memberTokens?: Record<string, string>;
   /** Optional passcode required for new members to join the room */
   roomPasscode?: string;
   /** Optional passcode allowing a second user to join as co-DM */
@@ -248,6 +252,8 @@ export interface ServerRoomState {
   // Protected DM-only data
   module: ModulePackage | null;
   activeSceneId: string | null;
+  /** Per-map persisted tactical layers (Fog of War, walls, traps, terrain, drawings, lighting, non-PC tokens) */
+  mapStatesById?: Record<string, BattleMapState>;
 }
 
 export interface ClientRoomState {
@@ -272,20 +278,34 @@ export interface ClientRoomState {
   activeSceneId?: string | null;
 }
 
+export interface SavedMemberSnapshot {
+  clientId: string;
+  nickname: string;
+  role: MemberRole;
+  levelUpQuota?: number;
+  characterSummary?: CharacterSummary;
+  characterSheet?: CharacterSheet;
+}
+
 export interface RoomSnapshotExport {
-  version: 1;
+  version: 1 | 2;
   exportedAt: number;
   battleMap: BattleMapState;
   combat: CombatState;
   logs: LogEntry[];
   publishedHandouts: PublishedHandout[];
   houseRules?: RoomHouseRules;
+  gameClock?: GameClockState;
+  ambientAudio?: AmbientAudioState;
   containers?: RoomContainer[];
   quests?: QuestEntry[];
   knownNpcs?: KnownNpcEntry[];
   sessionStats?: SessionRecapStats;
   module: ModulePackage | null;
   activeSceneId: string | null;
+  mapStatesById?: Record<string, BattleMapState>;
+  /** V2+: Full archived member character sheets & summaries for complete campaign disaster recovery */
+  savedMembers?: SavedMemberSnapshot[];
 }
 
 export interface ConcentrationPromptPayload {

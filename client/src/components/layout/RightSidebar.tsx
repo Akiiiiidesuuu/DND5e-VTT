@@ -1,11 +1,17 @@
 import React from 'react';
 import { Dices, Sparkles } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useVttStore } from '../../stores/useVttStore';
 import { LogFeed } from '../log/LogFeed';
 import { DiceComposer } from '../log/DiceComposer';
 
 export const RightSidebar: React.FC = () => {
-  const { inspirationArmed, setInspirationArmed } = useVttStore();
+  const { inspirationArmed, setInspirationArmed } = useVttStore(
+    useShallow((s) => ({
+      inspirationArmed: s.inspirationArmed,
+      setInspirationArmed: s.setInspirationArmed,
+    }))
+  );
 
   return (
     <div className="flex h-full flex-col bg-obsidian-900/95">

@@ -5,12 +5,14 @@ import {
   buildRacialFeatureKit,
   calcAbilityMod,
   calcProficiencyBonus,
+  computeEncumbrancePenalty5e,
   computeEquipmentDerivedStats5e,
   createDefaultCharacter,
   createDefaultTurnEconomy,
   createStarterInventory,
   DEFAULT_ROOM_HOUSE_RULES,
   evaluateActionRange5e,
+  evaluateAttunementChange5e,
   formatSigned,
   getBarbarianRageDamageBonus,
   getBardInspirationDie,
@@ -22,6 +24,7 @@ import {
   getDragonbornElement5e,
   getExtraAttackCountForClassLevel,
   getMonkUnarmedDamageExpr,
+  getMulticlassExtraAttackCount5e,
   getSuperiorityDie,
   hasEvasion5e,
   hasReliableTalent5e,
@@ -32,6 +35,8 @@ import {
   isCombatantHostileToParty,
   isCombatantIncapacitated,
   SAMPLE_GOBLIN_MODULE,
+  sanitizeCharacterSheet5e,
+  sanitizeModulePackage5e,
   validateAndApplyEquipHands5e,
   validateTargetDisposition5e,
   type AbilityKey,
@@ -85,6 +90,173 @@ const LS_PROFILE = 'dnd5e_vtt_profile';
 const LS_CHARACTER = 'dnd5e_vtt_character_v1';
 const LS_CHARACTER_BUILT = 'dnd5e_vtt_character_built_v1';
 const LS_DM_MODULE = 'dnd5e_vtt_dm_module_v1';
+const LS_ROOM_TOKENS = 'dnd5e_vtt_room_tokens_v1';
+
+interface StoredRoomAuth {
+  sessionToken: string;
+  role: MemberRole;
+}
+
+export function getStoredRoomAuth(roomCode: string): StoredRoomAuth | null {
+  try {
+    const raw = localStorage.getItem(LS_ROOM_TOKENS);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, StoredRoomAuth>;
+    return map[roomCode.trim().toUpperCase()] || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredRoomAuth(roomCode: string, token: string, role: MemberRole): void {
+  try {
+    const raw = localStorage.getItem(LS_ROOM_TOKENS);
+    const map = raw ? (JSON.parse(raw) as Record<string, StoredRoomAuth>) : {};
+    map[roomCode.trim().toUpperCase()] = { sessionToken: token, role };
+    const entries = Object.entries(map).slice(-20);
+    localStorage.setItem(LS_ROOM_TOKENS, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+let lastQuotaWarnAt = 0;
+
+function markLocalSaveStatus(status: 'saved' | 'saving' | 'error'): void {
+  try {
+    useVttStore.setState(
+      status === 'saved'
+        ? { saveStatus: 'saved', lastSavedAt: Date.now() }
+        : { saveStatus: status }
+    );
+  } catch {
+    // store not initialized yet
+  }
+}
+
+function safeSaveLocalStorage(
+  key: string,
+  value: string,
+  opts?: { critical?: boolean; label?: string }
+): boolean {
+  const warnQuota = () => {
+    markLocalSaveStatus('error');
+    const now = Date.now();
+    if (now - lastQuotaWarnAt > 20_000) {
+      lastQuotaWarnAt = now;
+      try {
+        useVttStore
+          .getState()
+          .pushToast(
+            `⚠️ 浏览器本地存储空间（5MB）不足，${opts?.label || '本地存档'}未能写入，请及时点击「导出 JSON」备份！`,
+            'error'
+          );
+      } catch {
+        // store not initialized yet
+      }
+    }
+  };
+  try {
+    localStorage.setItem(key, value);
+    markLocalSaveStatus('saved');
+    return true;
+  } catch {
+    // If saving critical data (e.g. Character Sheet), evict non-critical DM module cache and retry once!
+    if (opts?.critical && key !== LS_DM_MODULE) {
+      try {
+        localStorage.removeItem(LS_DM_MODULE);
+        localStorage.setItem(key, value);
+        markLocalSaveStatus('saved');
+        return true;
+      } catch {
+        warnQuota();
+        return false;
+      }
+    }
+    warnQuota();
+    return false;
+  }
+}
+
+let pendingCharSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingCharToPersist: CharacterSheet | null = null;
+let beforeUnloadBound = false;
+
+export function flushPendingCharacterSave(): void {
+  if (pendingCharSaveTimer) {
+    clearTimeout(pendingCharSaveTimer);
+    pendingCharSaveTimer = null;
+  }
+  if (pendingCharToPersist) {
+    const toWrite = pendingCharToPersist;
+    pendingCharToPersist = null;
+    safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(toWrite), {
+      critical: true,
+      label: '角色卡',
+    });
+  }
+}
+
+function scheduleDebouncedCharacterPersist(sheet: CharacterSheet): void {
+  pendingCharToPersist = sheet;
+  markLocalSaveStatus('saving');
+  if (!beforeUnloadBound && typeof window !== 'undefined') {
+    beforeUnloadBound = true;
+    window.addEventListener('beforeunload', flushPendingCharacterSave);
+  }
+  if (pendingCharSaveTimer) clearTimeout(pendingCharSaveTimer);
+  pendingCharSaveTimer = setTimeout(() => {
+    pendingCharSaveTimer = null;
+    const latest = pendingCharToPersist;
+    pendingCharToPersist = null;
+    if (latest) {
+      safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(latest), {
+        critical: true,
+        label: '角色卡',
+      });
+      try {
+        useVttStore.getState().syncCharacterSummary();
+      } catch {
+        // ignore
+      }
+    }
+  }, 300);
+}
+
+let hasNotifiedModuleStrip = false;
+
+/** Strips large base64 data:image strings (maps, avatars, AND handouts) before caching DM module into 5MB localStorage */
+function serializeLightweightModule(mod: ModulePackage): { json: string; strippedCount: number } {
+  let strippedCount = 0;
+  const light: ModulePackage = {
+    ...mod,
+    maps: (mod.maps || []).map((m) => {
+      if (m.imageUrl && m.imageUrl.length > 50_000) {
+        strippedCount += 1;
+        return { ...m, imageUrl: '' };
+      }
+      return m;
+    }),
+    entities: (mod.entities || []).map((e) => {
+      if (e.avatar && e.avatar.length > 20_000) {
+        strippedCount += 1;
+        return { ...e, avatar: '' };
+      }
+      return e;
+    }),
+    scenes: (mod.scenes || []).map((sc) => ({
+      ...sc,
+      handouts: (sc.handouts || []).map((ho) => {
+        if (ho.imageUrl && ho.imageUrl.length > 30_000) {
+          strippedCount += 1;
+          return { ...ho, imageUrl: undefined };
+        }
+        return ho;
+      }),
+    })),
+  };
+  return { json: JSON.stringify(light), strippedCount };
+}
 
 function loadCharacterBuiltFlag(): boolean {
   try {
@@ -130,29 +302,13 @@ function loadSavedCharacter(): CharacterSheet {
   try {
     const raw = localStorage.getItem(LS_CHARACTER);
     if (raw) {
-      const parsed = JSON.parse(raw) as CharacterSheet;
-      if (parsed && parsed.abilities && parsed.hp) {
-        return {
-          ...base,
-          ...parsed,
-          abilities: { ...base.abilities, ...parsed.abilities },
-          hp: { ...base.hp, ...parsed.hp },
-          currency: { ...base.currency, ...(parsed.currency || {}) },
-          savingThrows: { ...base.savingThrows, ...(parsed.savingThrows || {}) },
-          skills: { ...base.skills, ...(parsed.skills || {}) },
-          spellSlots: { ...base.spellSlots, ...(parsed.spellSlots || {}) },
-          hitDice: parsed.hitDice || { current: parsed.level || 1, max: parsed.level || 1 },
-          deathSaves: parsed.deathSaves || { successes: 0, failures: 0, stable: false },
-          pactSlots: parsed.pactSlots || { level: 1, max: 0, used: 0 },
-          resources: Array.isArray(parsed.resources) ? parsed.resources : [],
-          attacks: Array.isArray(parsed.attacks) ? parsed.attacks : [],
-          knownSpells: Array.isArray(parsed.knownSpells) ? parsed.knownSpells : [],
-          featureActions: Array.isArray(parsed.featureActions) ? parsed.featureActions : [],
-          conditions: Array.isArray(parsed.conditions) ? parsed.conditions : [],
-          customBuffs: Array.isArray(parsed.customBuffs) ? parsed.customBuffs : [],
-          exhaustion: typeof parsed.exhaustion === 'number' ? parsed.exhaustion : 0,
-          inventory: Array.isArray(parsed.inventory) ? parsed.inventory : createStarterInventory(),
-        };
+      const parsed = JSON.parse(raw) as Partial<CharacterSheet>;
+      if (parsed && typeof parsed === 'object' && (parsed.abilities || parsed.hp || parsed.name)) {
+        const clean = sanitizeCharacterSheet5e(parsed, parsed.name || base.name);
+        if (!Array.isArray(parsed.inventory)) {
+          clean.inventory = createStarterInventory();
+        }
+        return clean;
       }
     }
   } catch {
@@ -169,7 +325,7 @@ export function loadSavedDmModule(): ModulePackage | null {
   try {
     const raw = localStorage.getItem(LS_DM_MODULE);
     if (raw) {
-      return JSON.parse(raw) as ModulePackage;
+      return sanitizeModulePackage5e(JSON.parse(raw));
     }
   } catch {
     // ignore
@@ -223,6 +379,8 @@ export interface PendingHitAttack {
   /** 'hit' | 'miss' | 'untargeted' */
   outcome: 'hit' | 'miss' | 'untargeted';
   rollTotal: number;
+  /** Real attack roll bonus (used for accurate Lucky feat rerolls!) */
+  attackBonus?: number;
   isCrit: boolean;
   isAutoCrit?: boolean;
   damageExpr: string;
@@ -244,9 +402,11 @@ export interface PendingHitAttack {
   /** Secondary on-hit save extra damage (e.g. Giant Spider / Assassin CON save for poison) */
   extraSaveDamageExpr?: string;
   extraSaveDamageType?: string;
-  /** Extra dice added by hit riders (Smite / Sneak Attack / Maneuver) */
+  /** Extra dice added by hit riders matching weapon damage type (Sneak Attack / Hunter's Mark / Maneuver) */
   riderLabel?: string;
   riderExtraDice?: string;
+  /** Extra damage riders with their OWN independent 5e damage type (e.g. Divine Smite 光耀, Hex 暗蚀) */
+  typedRiders?: Array<{ label: string; diceExpr: string; damageType: string }>;
   riderSaveAbility?: AbilityKey;
   riderSaveDc?: number;
   riderFailCondition?: ConditionTag;
@@ -266,6 +426,7 @@ export interface ActiveStrikeQueue {
     | 'riposte'
     | 'eldritch_blast'
     | 'scorching_ray'
+    | 'spell_beam'
     | 'magic_missile';
   label: string;
   remaining: number;
@@ -339,6 +500,8 @@ export interface AoePlacementDraft {
 interface VttStore {
   clientId: string;
   connected: boolean;
+  reconnectingAttempt: number;
+  reconnectFailed: boolean;
   nickname: string;
   role: MemberRole;
   roomCode: string | null;
@@ -370,6 +533,18 @@ interface VttStore {
   handoutHistoryOpen: boolean;
   activeHandout: PublishedHandout | null;
   concentrationPrompt: ConcentrationPromptPayload | null;
+  concentrationPrompts: ConcentrationPromptPayload[];
+  confirmDialog: {
+    mode: 'confirm' | 'prompt';
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    tone?: 'danger' | 'gold';
+    defaultValue?: string;
+    placeholder?: string;
+    onResolve: (confirmed: boolean, value?: string) => void;
+  } | null;
   pendingCheckRequests: CheckRequestPayload[];
   requestCheckModalOpen: boolean;
   bestiaryModalOpen: boolean;
@@ -382,6 +557,7 @@ interface VttStore {
   absorbElementsCharge: { damageType: string; extraDice: string } | null;
   deathSaveRolledThisTurn: boolean;
   sneakAttackUsedThisTurn: boolean;
+  colossusSlayerUsedThisTurn: boolean;
   /** V23: True after attacking with a Light melee weapon this turn -> unlocks Two-Weapon Fighting off-hand Bonus Action */
   usedLightMainhandAttackThisTurn: boolean;
   wildShapeModalOpen: boolean;
@@ -407,6 +583,8 @@ interface VttStore {
   extraAttacksRemaining: number;
   characterBuilt: boolean;
   setCharacterBuilt: (built: boolean) => void;
+  saveStatus: 'saved' | 'saving' | 'error';
+  lastSavedAt: number | null;
   toasts: ToastItem[];
 
   // Local 5e Character Sheet
@@ -419,6 +597,22 @@ interface VttStore {
   setHandoutHistoryOpen: (open: boolean) => void;
   setActiveHandout: (h: PublishedHandout | null) => void;
   setConcentrationPrompt: (p: ConcentrationPromptPayload | null) => void;
+  setColossusSlayerUsedThisTurn: (used: boolean) => void;
+  requestConfirm: (opts: {
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    tone?: 'danger' | 'gold';
+  }) => Promise<boolean>;
+  requestPrompt: (opts: {
+    title: string;
+    message: string;
+    defaultValue?: string;
+    placeholder?: string;
+    confirmLabel?: string;
+  }) => Promise<string | null>;
+  closeConfirmDialog: (confirmed: boolean, value?: string) => void;
   dismissCheckRequest: (id: string) => void;
   setRequestCheckModalOpen: (open: boolean) => void;
   setBestiaryModalOpen: (open: boolean) => void;
@@ -504,16 +698,22 @@ interface VttStore {
   roomSecurity: RoomSecurityView | null;
   lastPasscodes: { roomPasscode?: string; dmPasscode?: string };
   updateRoomSecurity: (patch: { dmLocked?: boolean; roomPasscode?: string; dmPasscode?: string }) => Promise<boolean>;
-  leaveRoom: () => void;
+  leaveRoom: (opts?: { silent?: boolean }) => void;
+  retryConnection: () => void;
+  optimisticMoveToken: (tokenId: string, x: number, y: number) => void;
 
   updateCharacter: (updater: (prev: CharacterSheet) => CharacterSheet) => void;
   replaceCharacter: (next: CharacterSheet) => void;
   syncCharacterSummary: () => void;
+  lastPreLevelUpSnapshot: CharacterSheet | null;
+  savePreLevelUpSnapshot: (sheet: CharacterSheet) => void;
+  undoLastLevelUp: () => Promise<void>;
   rollDice: (opts: {
     expression: string;
     label?: string;
     advantage?: AdvantageMode;
     isSecret?: boolean;
+    isPrivate?: boolean;
     senderOverride?: string;
     meta?: LogEntry['meta'];
     consumeInspiration?: boolean;
@@ -526,6 +726,8 @@ const initialProfile = loadSavedProfile();
 export const useVttStore = create<VttStore>((set, get) => ({
   clientId: getOrCreateClientId(),
   connected: false,
+  reconnectingAttempt: 0,
+  reconnectFailed: false,
   nickname: initialProfile.nickname,
   role: initialProfile.role,
   roomCode: null,
@@ -565,7 +767,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
   characterDrawerOpen: false,
   handoutHistoryOpen: false,
   activeHandout: null,
+  lastPreLevelUpSnapshot: null,
   concentrationPrompt: null,
+  concentrationPrompts: [],
+  confirmDialog: null,
   pendingCheckRequests: [],
   requestCheckModalOpen: false,
   bestiaryModalOpen: false,
@@ -578,6 +783,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
   absorbElementsCharge: null,
   deathSaveRolledThisTurn: false,
   sneakAttackUsedThisTurn: false,
+  colossusSlayerUsedThisTurn: false,
   usedLightMainhandAttackThisTurn: false,
   wildShapeModalOpen: false,
   inspectedMonsterId: null,
@@ -605,6 +811,8 @@ export const useVttStore = create<VttStore>((set, get) => ({
   inspirationArmed: false,
   critAttackIds: {},
   extraAttacksRemaining: 0,
+  saveStatus: 'saved',
+  lastSavedAt: null,
   toasts: [],
 
   character: loadSavedCharacter(),
@@ -625,10 +833,11 @@ export const useVttStore = create<VttStore>((set, get) => ({
     const socket = getSocket();
 
     socket.on('connect', () => {
-      set({ connected: true });
+      set({ connected: true, reconnectingAttempt: 0, reconnectFailed: false });
       // Auto-rejoin room if reconnecting after brief drop
       const { roomCode, nickname, role, clientId, lastPasscodes } = get();
       if (roomCode && nickname) {
+        const storedAuth = getStoredRoomAuth(roomCode);
         socket.emit(
           'room:join',
           {
@@ -636,14 +845,25 @@ export const useVttStore = create<VttStore>((set, get) => ({
             nickname,
             role,
             clientId,
+            sessionToken: storedAuth?.sessionToken,
             roomPasscode: lastPasscodes.roomPasscode,
             dmPasscode: lastPasscodes.dmPasscode,
           },
-          (res: { ok: boolean; state?: ClientRoomState }) => {
+          (res: { ok: boolean; error?: string; state?: ClientRoomState; sessionToken?: string }) => {
             if (res?.ok && res.state) {
+              if (res.sessionToken) {
+                saveStoredRoomAuth(res.state.roomCode, res.sessionToken, role);
+              }
               applyRoomSnapshot(res.state, set);
+              reconcileCharacterFromRoomState(res.state, role, clientId, set);
               get().syncCharacterSummary();
               get().pushToast('🔌 已重新连接并同步最新房间状态', 'gold');
+            } else {
+              get().leaveRoom({ silent: true });
+              get().pushToast(
+                `⚠️ 重连房间失败：${res?.error || '房间已失效或需要重新验证'}`,
+                'error'
+              );
             }
           }
         );
@@ -652,6 +872,15 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     socket.on('disconnect', () => {
       set({ connected: false });
+    });
+
+    socket.io.on('reconnect_attempt', (attempt: number) => {
+      set({ reconnectingAttempt: attempt, reconnectFailed: false });
+    });
+
+    socket.io.on('reconnect_failed', () => {
+      set({ reconnectFailed: true });
+      get().pushToast('⚠️ 自动重连已达到最大次数，请检查网络后点击「立即重连」', 'error');
     });
 
     socket.on('room:security-updated', ({ security }: { security: RoomSecurityView }) => {
@@ -855,7 +1084,24 @@ export const useVttStore = create<VttStore>((set, get) => ({
     );
 
     socket.on('map:updated', ({ map }: { map: BattleMapState }) => {
-      set({ battleMap: map });
+      set((s) => {
+        const switchedMap = Boolean(s.battleMap && s.battleMap.id !== map.id);
+        return switchedMap
+          ? {
+              battleMap: map,
+              mapPings: [],
+              aoePlacement: null,
+              pendingTeleport: null,
+            }
+          : { battleMap: map };
+      });
+    });
+
+    socket.on('map:patched', ({ patch }: { patch: Partial<BattleMapState> }) => {
+      set((s) => {
+        if (!s.battleMap || !patch) return s;
+        return { battleMap: { ...s.battleMap, ...patch } };
+      });
     });
 
     socket.on('token:upserted', ({ token }: { token: MapToken }) => {
@@ -940,6 +1186,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
         turnChanged
           ? {
               combat,
+              inspectedMonsterId: null,
               extraAttacksRemaining: 0,
               attackedThisTurn: false,
               pendingHitAttack: null,
@@ -949,6 +1196,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
               reactionWindow: null,
               deathSaveRolledThisTurn: false,
               sneakAttackUsedThisTurn: false,
+              colossusSlayerUsedThisTurn: false,
               usedLightMainhandAttackThisTurn: false,
               bardicInspirationDie: syncedBardDie ?? null,
               activeCombatBuffs: {
@@ -981,10 +1229,14 @@ export const useVttStore = create<VttStore>((set, get) => ({
         if (get().role !== 'DM') return;
         set({ module, activeSceneId });
         if (module) {
-          try {
-            localStorage.setItem(LS_DM_MODULE, JSON.stringify(module));
-          } catch {
-            // ignore quota errors
+          const { json, strippedCount } = serializeLightweightModule(module);
+          const saved = safeSaveLocalStorage(LS_DM_MODULE, json, { label: 'DM 模组本地草稿' });
+          if (saved && strippedCount > 0 && !hasNotifiedModuleStrip) {
+            hasNotifiedModuleStrip = true;
+            get().pushToast(
+              `💾 模组已缓存（为防超出浏览器 5MB 配额，本地草稿已略过 ${strippedCount} 张大图；服务端仍保留完整图，离线备份请点「导出模组 JSON」）`,
+              'info'
+            );
           }
         }
       }
@@ -997,7 +1249,13 @@ export const useVttStore = create<VttStore>((set, get) => ({
         ? role === 'PL' && payload.targetClientId === clientId
         : role === 'DM';
       if (shouldShow) {
-        set({ concentrationPrompt: payload });
+        set((s) => {
+          const nextQueue = [...s.concentrationPrompts, payload].slice(-8);
+          return {
+            concentrationPrompts: nextQueue,
+            concentrationPrompt: nextQueue[0] || null,
+          };
+        });
       }
     });
 
@@ -1112,11 +1370,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
     socket.on('dm:sheet-updated', (payload: { sheet: CharacterSheet; note?: string }) => {
       if (!payload?.sheet) return;
-      try {
-        localStorage.setItem(LS_CHARACTER, JSON.stringify(payload.sheet));
-      } catch {
-        // ignore
-      }
+      safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(payload.sheet), {
+        critical: true,
+        label: '角色卡',
+      });
       set({ character: payload.sheet });
       get().pushToast(
         `👑 DM 更新了你的角色卡：${payload.note || '属性或物品已同步'}`,
@@ -1133,11 +1390,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
           conditions: (s.character.conditions || []).filter((c) => c !== '昏迷'),
           updatedAt: Date.now(),
         };
-        try {
-          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-        } catch {
-          // ignore
-        }
+        safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+          critical: true,
+          label: '角色卡',
+        });
         return { character: nextChar };
       });
       get().pushToast(
@@ -1185,11 +1441,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
             concentrationSpell: nextConcentrating ? s.character.concentrationSpell : '',
             updatedAt: Date.now(),
           };
-          try {
-            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-          } catch {
-            // ignore
-          }
+          safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+            critical: true,
+            label: '角色卡',
+          });
           return {
             character: nextChar,
             ...(nextChar.concentrating
@@ -1240,11 +1495,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
                 : s.character.deathSaves,
             updatedAt: Date.now(),
           };
-          try {
-            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-          } catch {
-            // ignore
-          }
+          safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+            critical: true,
+            label: '角色卡',
+          });
           return {
             character: nextChar,
             ...(nextChar.concentrating
@@ -1328,11 +1582,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
             },
             updatedAt: Date.now(),
           };
-          try {
-            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-          } catch {
-            // ignore
-          }
+          safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+            critical: true,
+            label: '角色卡',
+          });
           return {
             character: nextChar,
             ...(nextChar.concentrating
@@ -1360,11 +1613,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
           tempAcBonus: 0,
           updatedAt: Date.now(),
         };
-        try {
-          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-        } catch {
-          // ignore
-        }
+        safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+          critical: true,
+          label: '角色卡',
+        });
         return { character: nextChar };
       });
       if (payload?.reason) {
@@ -1382,11 +1634,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
           },
           updatedAt: Date.now(),
         };
-        try {
-          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-        } catch {
-          // ignore
-        }
+        safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+          critical: true,
+          label: '角色卡',
+        });
         return { character: nextChar };
       });
       get().pushToast(
@@ -1403,11 +1654,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
           deathSaves: { successes: 0, failures: 3, stable: false },
           updatedAt: Date.now(),
         };
-        try {
-          localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-        } catch {
-          // ignore
-        }
+        safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+          critical: true,
+          label: '角色卡',
+        });
         return { character: nextChar };
       });
       get().pushToast(`☠️ ${payload?.reason || '巨额伤害导致角色当场陨落！'}`, 'error');
@@ -1475,11 +1725,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
                 : prev.deathSaves,
             updatedAt: Date.now(),
           };
-          try {
-            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-          } catch {
-            // ignore
-          }
+          safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+            critical: true,
+            label: '角色卡',
+          });
           return { character: nextChar };
         });
         const msgs: string[] = [];
@@ -1514,8 +1763,16 @@ export const useVttStore = create<VttStore>((set, get) => ({
     });
 
     socket.on('room:kicked', ({ reason }: { reason?: string }) => {
-      get().leaveRoom();
+      get().leaveRoom({ silent: true });
       get().pushToast(`🚫 ${reason || '你已被 DM 请出房间'}`, 'error');
+    });
+
+    socket.on('room:replaced', ({ reason }: { reason?: string }) => {
+      get().leaveRoom({ silent: true });
+      get().pushToast(
+        `🔄 ${reason || '你已在另一标签页重新进入该房间，当前标签页已安全断开同步'}`,
+        'warn'
+      );
     });
 
     socket.on(
@@ -1537,11 +1794,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
             customBuffs: customBuffs || [],
             updatedAt: Date.now(),
           };
-          try {
-            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-          } catch {
-            // ignore
-          }
+          safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+            critical: true,
+            label: '角色卡',
+          });
           return { character: nextChar };
         });
       }
@@ -1556,11 +1812,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
             wildShapeForm: form,
             updatedAt: Date.now(),
           };
-          try {
-            localStorage.setItem(LS_CHARACTER, JSON.stringify(nextChar));
-          } catch {
-            // ignore
-          }
+          safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(nextChar), {
+            critical: true,
+            label: '角色卡',
+          });
           return { character: nextChar };
         });
         if (!form) {
@@ -1574,7 +1829,44 @@ export const useVttStore = create<VttStore>((set, get) => ({
   setCharacterDrawerOpen: (characterDrawerOpen) => set({ characterDrawerOpen }),
   setHandoutHistoryOpen: (handoutHistoryOpen) => set({ handoutHistoryOpen }),
   setActiveHandout: (activeHandout) => set({ activeHandout }),
-  setConcentrationPrompt: (concentrationPrompt) => set({ concentrationPrompt }),
+  setConcentrationPrompt: (p) =>
+    set((s) => {
+      if (p === null) {
+        const rest = s.concentrationPrompts.slice(1);
+        return {
+          concentrationPrompts: rest,
+          concentrationPrompt: rest[0] || null,
+        };
+      }
+      const nextQueue = [p, ...s.concentrationPrompts.filter((x) => x !== p)];
+      return { concentrationPrompts: nextQueue, concentrationPrompt: p };
+    }),
+  setColossusSlayerUsedThisTurn: (colossusSlayerUsedThisTurn) => set({ colossusSlayerUsedThisTurn }),
+  requestConfirm: (opts) =>
+    new Promise<boolean>((resolve) => {
+      set({
+        confirmDialog: {
+          mode: 'confirm',
+          ...opts,
+          onResolve: (confirmed) => resolve(confirmed),
+        },
+      });
+    }),
+  requestPrompt: (opts) =>
+    new Promise<string | null>((resolve) => {
+      set({
+        confirmDialog: {
+          mode: 'prompt',
+          ...opts,
+          onResolve: (confirmed, value) => resolve(confirmed ? value ?? '' : null),
+        },
+      });
+    }),
+  closeConfirmDialog: (confirmed, value) => {
+    const dlg = get().confirmDialog;
+    set({ confirmDialog: null });
+    dlg?.onResolve(confirmed, value);
+  },
   dismissCheckRequest: (id) =>
     set((s) => ({
       pendingCheckRequests: s.pendingCheckRequests.filter((r) => r.id !== id),
@@ -1892,29 +2184,19 @@ export const useVttStore = create<VttStore>((set, get) => ({
   },
   toggleAttuneItem: (itemId) => {
     const state = get();
-    const inv = state.character.inventory || [];
-    const target = inv.find((i) => i.id === itemId);
+    const target = (state.character.inventory || []).find((i) => i.id === itemId);
     if (!target || !target.requiresAttunement) return;
-    const nextAttune = !target.attuned;
-    const curCount = inv.filter((i) => i.attuned).length;
-    if (nextAttune && curCount >= 3) {
-      state.pushToast('🚫 5e 规则：每名角色最多同时同调 3 件魔法物品！', 'error');
+    const res = evaluateAttunementChange5e(state.character, itemId);
+    if (!res.ok || !res.nextCharacter) {
+      state.pushToast(`🚫 ${res.error || '无法切换同调状态'}`, 'error');
       return;
     }
-    state.updateCharacter((prev) => {
-      const prevDerived = computeEquipmentDerivedStats5e(prev);
-      const nextInv = (prev.inventory || []).map((i) =>
-        i.id === itemId ? { ...i, attuned: nextAttune } : i
-      );
-      const nextChar: CharacterSheet = { ...prev, inventory: nextInv };
-      const nextDerived = computeEquipmentDerivedStats5e(nextChar);
-      if (nextDerived.computedAc !== null) nextChar.ac = nextDerived.computedAc;
-      const speedDelta = nextDerived.speedBonus - prevDerived.speedBonus;
-      if (speedDelta !== 0) nextChar.speed = Math.max(5, (prev.speed || 30) + speedDelta);
-      return nextChar;
-    });
+    const nextChar = res.nextCharacter;
+    state.updateCharacter(() => nextChar);
     state.pushToast(
-      nextAttune ? `✨ 已同调【${target.name}】（${curCount + 1}/3）` : `已解除【${target.name}】同调`,
+      res.attuned
+        ? `✨ 已同调【${target.name}】（${res.attunedCount}/3）`
+        : `已解除【${target.name}】同调`,
       'gold'
     );
   },
@@ -2175,10 +2457,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
     }
     state.spendTurnEconomy(myId, 'action', -1);
     if (opts?.isWeaponAttack) {
-      const totalAttacks = getExtraAttackCountForClassLevel(
-        state.character.className,
-        state.character.level
-      );
+      const totalAttacks = getMulticlassExtraAttackCount5e(state.character);
       set({
         attackedThisTurn: true,
         ...(totalAttacks > 1 ? { extraAttacksRemaining: totalAttacks - 1 } : {}),
@@ -2494,6 +2773,17 @@ export const useVttStore = create<VttStore>((set, get) => ({
     }
 
     if (inferredKind === 'arcaneRecovery') {
+      if (character.arcaneRecoveryUsed) {
+        state.pushToast('⚠️ 本次长休内已使用过【奥术回想/自然复苏】，须长休后恢复！', 'warn');
+        // Refund the resource decrement that occurred above
+        state.updateCharacter((prev) => ({
+          ...prev,
+          resources: prev.resources.map((r) =>
+            r.id === res.id ? { ...r, current: Math.min(r.max, r.current + 1) } : r
+          ),
+        }));
+        return;
+      }
       let remainingBudget = Math.ceil(character.level / 2);
       const recoveredDesc: string[] = [];
       state.updateCharacter((prev) => {
@@ -2511,7 +2801,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
             recoveredDesc.push(`${lvl}环×${count}`);
           }
         });
-        return { ...prev, spellSlots: nextSlots };
+        return { ...prev, spellSlots: nextSlots, arcaneRecoveryUsed: true };
       });
       socket.emit('log:system-note', {
         title: '奥术回想',
@@ -3199,7 +3489,14 @@ export const useVttStore = create<VttStore>((set, get) => ({
     return new Promise((resolve) => {
       const socket = getSocket();
       const { clientId } = get();
-      localStorage.setItem(LS_PROFILE, JSON.stringify({ nickname, role }));
+      safeSaveLocalStorage(LS_PROFILE, JSON.stringify({ nickname, role }));
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({ ok: false, error: '连接超时，请检查服务端是否运行或稍后重试' });
+        }
+      }, 8000);
       socket.emit(
         'room:create',
         {
@@ -3209,8 +3506,14 @@ export const useVttStore = create<VttStore>((set, get) => ({
           roomPasscode: opts?.roomPasscode,
           dmPasscode: opts?.dmPasscode,
         },
-        (res: { ok: boolean; error?: string; state?: ClientRoomState }) => {
+        (res: { ok: boolean; error?: string; state?: ClientRoomState; sessionToken?: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           if (res?.ok && res.state) {
+            if (res.sessionToken) {
+              saveStoredRoomAuth(res.state.roomCode, res.sessionToken, role);
+            }
             const needBuild = role === 'PL' && !get().characterBuilt;
             set({
               nickname,
@@ -3222,6 +3525,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
               },
             });
             applyRoomSnapshot(res.state, set);
+            reconcileCharacterFromRoomState(res.state, role, clientId, set);
             const url = new URL(window.location.href);
             url.searchParams.set('room', res.state.roomCode);
             window.history.replaceState({}, '', url.toString());
@@ -3242,7 +3546,15 @@ export const useVttStore = create<VttStore>((set, get) => ({
       const socket = getSocket();
       const { clientId } = get();
       const normalizedCode = roomCode.trim().toUpperCase();
-      localStorage.setItem(LS_PROFILE, JSON.stringify({ nickname, role }));
+      const storedAuth = getStoredRoomAuth(normalizedCode);
+      safeSaveLocalStorage(LS_PROFILE, JSON.stringify({ nickname, role }));
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({ ok: false, error: '加入房间超时，请检查网络连接后重试' });
+        }
+      }, 8000);
       socket.emit(
         'room:join',
         {
@@ -3250,6 +3562,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
           nickname,
           role,
           clientId,
+          sessionToken: storedAuth?.sessionToken,
           roomPasscode: opts?.roomPasscode,
           dmPasscode: opts?.dmPasscode,
         },
@@ -3259,8 +3572,15 @@ export const useVttStore = create<VttStore>((set, get) => ({
           needRoomPasscode?: boolean;
           needDmPasscode?: boolean;
           state?: ClientRoomState;
+          sessionToken?: string;
         }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           if (res?.ok && res.state) {
+            if (res.sessionToken) {
+              saveStoredRoomAuth(res.state.roomCode, res.sessionToken, role);
+            }
             const needBuild = role === 'PL' && !get().characterBuilt;
             set({
               nickname,
@@ -3272,6 +3592,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
               },
             });
             applyRoomSnapshot(res.state, set);
+            reconcileCharacterFromRoomState(res.state, role, clientId, set);
             const url = new URL(window.location.href);
             url.searchParams.set('room', res.state.roomCode);
             window.history.replaceState({}, '', url.toString());
@@ -3294,7 +3615,18 @@ export const useVttStore = create<VttStore>((set, get) => ({
 
   updateRoomSecurity: (patch) => {
     return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          get().pushToast('更新房间安全设置超时', 'error');
+          resolve(false);
+        }
+      }, 6000);
       getSocket().emit('room:update-security', patch, (res: { ok: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         if (res?.ok) {
           get().pushToast('🔒 房间安全设置已更新', 'gold');
           resolve(true);
@@ -3348,23 +3680,63 @@ export const useVttStore = create<VttStore>((set, get) => ({
     return { ok: true };
   },
 
-  leaveRoom: () => {
+  retryConnection: () => {
+    set({ reconnectingAttempt: 1, reconnectFailed: false });
+    const socket = getSocket();
+    if (!socket.connected) {
+      socket.connect();
+    }
+  },
+
+  optimisticMoveToken: (tokenId, x, y) => {
+    set((s) => {
+      if (!s.battleMap) return s;
+      return {
+        battleMap: {
+          ...s.battleMap,
+          tokens: s.battleMap.tokens.map((t) =>
+            t.id === tokenId ? { ...t, x: Math.round(x), y: Math.round(y) } : t
+          ),
+        },
+      };
+    });
+  },
+
+  leaveRoom: (opts) => {
+    if (!opts?.silent && get().roomCode) {
+      getSocket().emit('room:leave');
+    }
     const url = new URL(window.location.href);
     url.searchParams.delete('room');
     window.history.replaceState({}, '', url.toString());
     set({
       roomCode: null,
+      roomSecurity: null,
+      lastPasscodes: {},
       members: [],
       battleMap: null,
       combat: { round: 1, activeTurnIndex: -1, combatants: [] },
       logs: [],
       publishedHandouts: [],
       houseRules: { ...DEFAULT_ROOM_HOUSE_RULES },
+      gameClock: { totalMinutes: 480 },
+      ambientAudio: { presetId: 'none', playing: false, volume: 0.35 },
+      activeGroupCheck: null,
+      containers: [],
+      quests: [],
+      knownNpcs: [],
+      sessionStats: { startedAt: Date.now(), byActor: {}, highlights: [] },
+      neutralProvocations: [],
+      trapPrompts: [],
+      dmToolboxOpen: false,
+      partyHubOpen: false,
       module: null,
       activeSceneId: null,
       activeHandout: null,
+      lastPreLevelUpSnapshot: null,
       handoutHistoryOpen: false,
       concentrationPrompt: null,
+      concentrationPrompts: [],
       pendingCheckRequests: [],
       requestCheckModalOpen: false,
       bestiaryModalOpen: false,
@@ -3394,6 +3766,7 @@ export const useVttStore = create<VttStore>((set, get) => ({
       absorbElementsCharge: null,
       deathSaveRolledThisTurn: false,
       sneakAttackUsedThisTurn: false,
+      colossusSlayerUsedThisTurn: false,
       usedLightMainhandAttackThisTurn: false,
       extraAttacksRemaining: 0,
       attackedThisTurn: false,
@@ -3406,28 +3779,54 @@ export const useVttStore = create<VttStore>((set, get) => ({
   },
 
   updateCharacter: (updater) => {
+    let nextSheet: CharacterSheet | null = null;
     set((s) => {
       const next = { ...updater(s.character), updatedAt: Date.now() };
-      try {
-        localStorage.setItem(LS_CHARACTER, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
+      nextSheet = next;
       return { character: next };
     });
-    get().syncCharacterSummary();
+    if (nextSheet) {
+      scheduleDebouncedCharacterPersist(nextSheet);
+    }
   },
 
   replaceCharacter: (next) => {
-    const stamped = { ...next, updatedAt: Date.now() };
-    try {
-      localStorage.setItem(LS_CHARACTER, JSON.stringify(stamped));
-      localStorage.setItem(LS_CHARACTER_BUILT, '1');
-    } catch {
-      // ignore
-    }
+    flushPendingCharacterSave();
+    const stamped = sanitizeCharacterSheet5e(next, next?.name || '冒险者');
+    safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(stamped), { critical: true, label: '角色卡' });
+    safeSaveLocalStorage(LS_CHARACTER_BUILT, '1');
     set({ character: stamped, characterBuilt: true });
     get().syncCharacterSummary();
+  },
+
+  savePreLevelUpSnapshot: (sheet) => {
+    try {
+      const cloned = JSON.parse(JSON.stringify(sheet)) as CharacterSheet;
+      set({ lastPreLevelUpSnapshot: cloned });
+    } catch {
+      set({ lastPreLevelUpSnapshot: { ...sheet } });
+    }
+  },
+
+  undoLastLevelUp: async () => {
+    const snap = get().lastPreLevelUpSnapshot;
+    if (!snap) {
+      get().pushToast('没有可撤销的升级快照', 'warn');
+      return;
+    }
+    const prevLvl = get().character.level;
+    const stamped = sanitizeCharacterSheet5e(snap, snap.name || '冒险者');
+    safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(stamped), { critical: true, label: '角色卡' });
+    set({ character: stamped, lastPreLevelUpSnapshot: null });
+    get().syncCharacterSummary();
+    if (get().roomCode) {
+      getSocket().emit('character:refund-level-up', {}, () => {});
+      getSocket().emit('log:system-note', {
+        title: '撤销升级',
+        content: `↩️【${stamped.name}】撤销了刚才的升级操作（Lv.${prevLvl} → 回退至 Lv.${stamped.level}）。`,
+      });
+    }
+    get().pushToast(`↩️ 已回退至升级前快照（Lv.${stamped.level}）`, 'gold');
   },
 
   syncCharacterSummary: () => {
@@ -3459,6 +3858,10 @@ export const useVttStore = create<VttStore>((set, get) => ({
       hasEvasion: hasEvasion5e(character),
       meleeReachFt: getCharacterMeleeReachFt(character),
       speed: character.speed,
+      encumbranceSpeedPenaltyFt: computeEncumbrancePenalty5e(
+        character,
+        get().houseRules.encumbranceSpeedPenalty
+      ).speedPenaltyFt,
       initBonus,
       passivePerception: 10 + getCharacterSkillBonus5e(character, 'perception').bonus,
       passiveInvestigation: 10 + getCharacterSkillBonus5e(character, 'investigation').bonus,
@@ -3510,6 +3913,13 @@ export const useVttStore = create<VttStore>((set, get) => ({
         getSocket().emit('combat:consume-bardic-inspiration');
       }
 
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, 6000);
       getSocket().emit(
         'dice:roll',
         {
@@ -3517,16 +3927,81 @@ export const useVttStore = create<VttStore>((set, get) => ({
           label,
           advantage,
           isSecret: opts.isSecret,
+          isPrivate: opts.isPrivate,
           senderOverride: opts.senderOverride,
           meta: opts.meta,
         },
         (res: { ok: boolean; entry?: LogEntry }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           resolve(res?.ok && res.entry ? res.entry : null);
         }
       );
     });
   },
 }));
+
+function reconcileCharacterFromRoomState(
+  state: ClientRoomState,
+  role: MemberRole,
+  clientId: string,
+  set: (updater: (s: VttStore) => Partial<VttStore>) => void
+): void {
+  if (role !== 'PL') return;
+  const serverCmb = (state.combat?.combatants || []).find(
+    (c) => c.type === 'pc' && c.ownerClientId === clientId
+  );
+  const serverSummary = (state.members || []).find((m) => m.clientId === clientId)?.characterSummary;
+  if (!serverCmb && !serverSummary) return;
+
+  set((s) => {
+    const prev = s.character;
+    const nextHpCurrent = serverCmb?.hp ?? serverSummary?.hp ?? prev.hp.current;
+    const nextHpMax = serverCmb?.maxHp ?? serverSummary?.maxHp ?? prev.hp.max;
+    const nextHpTemp = serverCmb?.tempHp ?? serverSummary?.tempHp ?? prev.hp.temp;
+    const nextConds = serverCmb
+      ? [...serverCmb.conditions]
+      : serverSummary?.conditions
+        ? [...serverSummary.conditions]
+        : prev.conditions;
+    const nextDeathSaves = serverCmb?.deathSaves
+      ? { ...serverCmb.deathSaves }
+      : serverSummary?.deathSaves
+        ? { ...serverSummary.deathSaves }
+        : prev.deathSaves;
+    const nextExhaustion =
+      serverCmb?.exhaustion ?? serverSummary?.exhaustion ?? prev.exhaustion ?? 0;
+    const nextBuffs = serverCmb?.customBuffs
+      ? serverCmb.customBuffs.map((b) => ({ ...b }))
+      : serverSummary?.customBuffs
+        ? serverSummary.customBuffs.map((b) => ({ ...b }))
+        : prev.customBuffs;
+    const nextWildShape =
+      serverCmb && serverCmb.wildShapeForm !== undefined
+        ? serverCmb.wildShapeForm
+          ? { ...serverCmb.wildShapeForm }
+          : null
+        : prev.wildShapeForm;
+
+    const merged: CharacterSheet = {
+      ...prev,
+      hp: { current: nextHpCurrent, max: nextHpMax, temp: nextHpTemp },
+      conditions: nextConds,
+      concentrating: nextConds.includes('专注'),
+      deathSaves: nextDeathSaves,
+      exhaustion: nextExhaustion,
+      customBuffs: nextBuffs,
+      wildShapeForm: nextWildShape,
+      updatedAt: Date.now(),
+    };
+    safeSaveLocalStorage(LS_CHARACTER, JSON.stringify(merged), {
+      critical: true,
+      label: '角色卡',
+    });
+    return { character: merged };
+  });
+}
 
 function applyRoomSnapshot(
   state: ClientRoomState,

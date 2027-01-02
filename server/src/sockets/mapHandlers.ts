@@ -14,6 +14,7 @@ import {
   hasMonsterIncorporealMove5e,
   hasMonsterSpiderClimb5e,
   isTokenInsideHazardZone5e,
+  snapTokenCoordToGrid5e,
   type BattleMapState,
   type MapHazardZone,
   type MapToken,
@@ -24,6 +25,8 @@ import {
   appendLog,
   broadcastCombat,
   broadcastMap,
+  broadcastMapPatch,
+  canSessionControlCombatant,
   clearConcentrationLinks,
   dmChannel,
   getAuthorizedRoom,
@@ -33,7 +36,9 @@ import {
   resyncSilenceZones,
 } from './helpers.js';
 import { triggerHazardZonesForCombatant } from '../utils/combatResolution.js';
-import { revealAutoFogForAllPartyTokens } from './v27Handlers.js';
+import { revealAutoFogForToken } from './v27Handlers.js';
+import { roomManager } from '../store/roomManager.js';
+import { isTokenVisibleToPl, sanitizeTokenForPl } from '../utils/sanitizer.js';
 
 export function registerMapHandlers(io: Server, socket: Socket): void {
   socket.on(
@@ -43,6 +48,7 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       if (!ctx || !patch) return;
       const { room } = ctx;
 
+      const imageChanged = patch.imageUrl !== undefined && patch.imageUrl !== room.battleMap.imageUrl;
       if (patch.name !== undefined) room.battleMap.name = patch.name;
       if (patch.imageUrl !== undefined) room.battleMap.imageUrl = patch.imageUrl;
       if (patch.gridSize !== undefined) {
@@ -53,7 +59,11 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         room.battleMap.gridOpacity = Math.max(0, Math.min(1, patch.gridOpacity));
       }
 
-      broadcastMap(io, room);
+      if (imageChanged) {
+        broadcastMap(io, room);
+      } else {
+        broadcastMapPatch(io, room);
+      }
     }
   );
 
@@ -149,11 +159,11 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       };
 
       room.battleMap.tokens.push(token);
+      roomManager.markDirty(room.roomCode);
 
-      if (token.isHidden) {
-        io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
-      } else {
-        io.to(allChannel(room.roomCode)).emit('token:upserted', { token });
+      io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
+      if (isTokenVisibleToPl(token, room.battleMap)) {
+        io.to(plChannel(room.roomCode)).emit('token:upserted', { token: sanitizeTokenForPl(token) });
       }
       ack?.({ ok: true, tokenId: token.id });
     }
@@ -208,7 +218,8 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         }
         token.x = targetX;
         token.y = targetY;
-        io.to(allChannel(room.roomCode)).emit('token:moved', {
+        const compTo = typeof socket.to === 'function' ? socket.to(allChannel(room.roomCode)) : io.to(allChannel(room.roomCode));
+        compTo.emit('token:moved', {
           tokenId: token.id,
           x: token.x,
           y: token.y,
@@ -229,6 +240,38 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       }
 
       const movedCmbForOcc = findCombatantForToken(token, room.combat.combatants);
+      const isIncorporealPreCheck = hasMonsterIncorporealMove5e(movedCmbForOcc?.statBlock);
+      // Check Tactical Wall / Closed Door blocking BEFORE deducting movement or triggering Opportunity Attacks!
+      if (
+        (session.role === 'PL' || Boolean(payload.dmRuleMode)) &&
+        !payload.dmFreeMode &&
+        !isIncorporealPreCheck &&
+        (targetX !== prevX || targetY !== prevY) &&
+        (room.battleMap.walls || []).length > 0
+      ) {
+        const blockingWallPre = findBlockingWall5e(
+          prevX,
+          prevY,
+          targetX,
+          targetY,
+          room.battleMap.walls
+        );
+        if (blockingWallPre) {
+          socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+          socket.emit('error:toast', {
+            message:
+              blockingWallPre.isForceWall
+                ? '🔷 前方有【力墙术/力场监牢】阻挡，无法穿过！'
+                : blockingWallPre.kind === 'wall'
+                  ? '🧱 前方有实心墙体阻挡，无法穿过！'
+                  : blockingWallPre.kind === 'locked_door'
+                    ? '🔒 前方的门已上锁，无法穿过！'
+                    : '🚪 前方的门目前是关闭的，请先点击门打开！',
+          });
+          return;
+        }
+      }
+
       const combatActive =
         room.combat.combatants.length > 0 && room.combat.activeTurnIndex >= 0;
 
@@ -478,6 +521,30 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
               });
               return;
             }
+            // V25: Frightened condition (PHB p.290) also enforced in DM rule mode!
+            if (active.conditions.includes('恐慌') && active.frightenedBy?.combatantId) {
+              const fearSrc = room.combat.combatants.find((c) => c.id === active.frightenedBy?.combatantId);
+              const fearTok = fearSrc ? findTokenForCombatant(fearSrc, room.battleMap.tokens) : undefined;
+              if (fearSrc && fearTok && !fearTok.isHidden) {
+                const startFearDist = calcTokenDistanceFt({ ...token, x: prevX, y: prevY }, fearTok, room.battleMap.gridSize);
+                const endFearDist = calcTokenDistanceFt({ ...token, x: targetX, y: targetY }, fearTok, room.battleMap.gridSize);
+                const canSeeSrc = canCreatureSeeTarget5e({
+                  observerId: active.id,
+                  observerConditions: active.conditions,
+                  observerSensesText: active.statBlock?.senses,
+                  targetId: fearSrc.id,
+                  targetConditions: fearSrc.conditions,
+                  distanceFt: startFearDist,
+                }).canSee;
+                if (canSeeSrc && endFearDist < startFearDist) {
+                  socket.emit('token:moved', { tokenId: token.id, x: prevX, y: prevY });
+                  socket.emit('error:toast', {
+                    message: `😱【${active.name}】处于【恐慌】状态，规则模式下无法主动靠近视野内的恐惧源【${fearSrc.name}】（按住 Ctrl 可强制调整）`,
+                  });
+                  return;
+                }
+              }
+            }
             if (!active.turnEconomy) {
               active.turnEconomy = createDefaultTurnEconomy(active.statBlock?.speed || 30);
             }
@@ -623,8 +690,11 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
 
     const deltaX = targetX - prevX;
     const deltaY = targetY - prevY;
+    const wasVisibleToPl = isTokenVisibleToPl(token, room.battleMap);
     token.x = targetX;
     token.y = targetY;
+    const nowVisibleToPl = isTokenVisibleToPl(token, room.battleMap);
+    roomManager.markDirty(room.roomCode);
 
     // V28: Mounted Combat — moving a mount carries its rider; rider moving away dismounts!
     if (deltaX !== 0 || deltaY !== 0) {
@@ -632,41 +702,52 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         if (rider.mountedOnTokenId === token.id) {
           rider.x = token.x;
           rider.y = token.y;
-          const rChan = rider.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
-          io.to(rChan).emit('token:moved', { tokenId: rider.id, x: rider.x, y: rider.y });
+          io.to(dmChannel(room.roomCode)).emit('token:moved', { tokenId: rider.id, x: rider.x, y: rider.y });
+          if (isTokenVisibleToPl(rider, room.battleMap)) {
+            io.to(plChannel(room.roomCode)).emit('token:moved', { tokenId: rider.id, x: rider.x, y: rider.y });
+          }
         }
       }
       if (token.mountedOnTokenId) {
         const mount = room.battleMap.tokens.find((m) => m.id === token.mountedOnTokenId);
         if (!mount || calcTokenDistanceFt(token, mount, room.battleMap.gridSize) > 5) {
           token.mountedOnTokenId = undefined;
-          broadcastMap(io, room);
+          broadcastMapPatch(io, room, { includeTokens: true });
         }
       }
     }
 
-    if (token.isHidden) {
-      io.to(dmChannel(room.roomCode)).emit('token:moved', {
+    // Broadcast accepted token move to OTHER sockets only (prevents 45ms echo jitter on dragging client!)
+    const dmBroadcaster =
+      typeof socket.to === 'function' ? socket.to(dmChannel(room.roomCode)) : io.to(dmChannel(room.roomCode));
+    const plBroadcaster =
+      typeof socket.to === 'function' ? socket.to(plChannel(room.roomCode)) : io.to(plChannel(room.roomCode));
+    dmBroadcaster.emit('token:moved', {
+      tokenId: token.id,
+      x: token.x,
+      y: token.y,
+    });
+    if (wasVisibleToPl && nowVisibleToPl) {
+      plBroadcaster.emit('token:moved', {
         tokenId: token.id,
         x: token.x,
         y: token.y,
       });
-    } else {
-      io.to(allChannel(room.roomCode)).emit('token:moved', {
-        tokenId: token.id,
-        x: token.x,
-        y: token.y,
-      });
+    } else if (!wasVisibleToPl && nowVisibleToPl) {
+      io.to(plChannel(room.roomCode)).emit('token:upserted', { token: sanitizeTokenForPl(token) });
+    } else if (wasVisibleToPl && !nowVisibleToPl) {
+      io.to(plChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
     }
 
-    // V27: Auto-Reveal Fog of War around moving PC/Companion tokens (respecting closed walls & doors)
+    // V27: Auto-Reveal Fog of War around moving PC/Companion token (optimized single-token raycast + delta patch!)
     if (
       room.battleMap.fog?.enabled &&
       room.battleMap.autoFogVision &&
       (token.kind === 'PC' || token.kind === 'Companion')
     ) {
-      if (revealAutoFogForAllPartyTokens(room)) {
-        broadcastMap(io, room);
+      if (revealAutoFogForToken(room, token)) {
+        broadcastMapPatch(io, room, { includeTokens: true });
+        broadcastCombat(io, room);
       }
     }
 
@@ -718,10 +799,18 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         if ((victim.hp ?? 1) <= 0) continue;
         const vTok = findTokenForCombatant(victim, room.battleMap.tokens);
         if (!vTok) continue;
+        const vWasVisible = isTokenVisibleToPl(vTok, room.battleMap);
         vTok.x = Math.max(0, Math.min(1600, vTok.x + deltaX));
         vTok.y = Math.max(0, Math.min(1040, vTok.y + deltaY));
-        const vChan = vTok.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
-        io.to(vChan).emit('token:moved', { tokenId: vTok.id, x: vTok.x, y: vTok.y });
+        const vNowVisible = isTokenVisibleToPl(vTok, room.battleMap);
+        io.to(dmChannel(room.roomCode)).emit('token:moved', { tokenId: vTok.id, x: vTok.x, y: vTok.y });
+        if (vWasVisible && vNowVisible) {
+          io.to(plChannel(room.roomCode)).emit('token:moved', { tokenId: vTok.id, x: vTok.x, y: vTok.y });
+        } else if (!vWasVisible && vNowVisible) {
+          io.to(plChannel(room.roomCode)).emit('token:upserted', { token: sanitizeTokenForPl(vTok) });
+        } else if (vWasVisible && !vNowVisible) {
+          io.to(plChannel(room.roomCode)).emit('token:removed', { tokenId: vTok.id });
+        }
       }
       if ((room.battleMap.hazardZones || []).length > 0) {
         triggerHazardZonesForCombatant(io, room, movedCmbPost, 'enter');
@@ -745,7 +834,20 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       }
 
       if (session.role === 'DM') {
+        const prevSize = token.sizeInCells || 1;
         Object.assign(token, payload.patch);
+        // Re-snap center coordinate when footprint size changes (e.g. 1x1 -> 2x2) to prevent half-cell offset!
+        if (
+          payload.patch?.sizeInCells !== undefined &&
+          payload.patch.sizeInCells !== prevSize &&
+          payload.patch.x === undefined &&
+          payload.patch.y === undefined
+        ) {
+          const g = Math.max(16, room.battleMap.gridSize || 64);
+          token.sizeInCells = Math.max(1, Math.min(4, Math.round(payload.patch.sizeInCells)));
+          token.x = snapTokenCoordToGrid5e(token.x, token.sizeInCells, g);
+          token.y = snapTokenCoordToGrid5e(token.y, token.sizeInCells, g);
+        }
       } else {
         // V24 Security: PL token:update may only edit safe cosmetic fields (blocks teleport/resize/hide bypass!)
         const p = payload.patch || {};
@@ -754,10 +856,12 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         if (p.color !== undefined) token.color = p.color;
         if (p.avatarUrl !== undefined) token.avatarUrl = p.avatarUrl;
       }
-      if (token.isHidden) {
-        io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
+      roomManager.markDirty(room.roomCode);
+      io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
+      if (isTokenVisibleToPl(token, room.battleMap)) {
+        io.to(plChannel(room.roomCode)).emit('token:upserted', { token: sanitizeTokenForPl(token) });
       } else {
-        io.to(allChannel(room.roomCode)).emit('token:upserted', { token });
+        io.to(plChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
       }
     }
   );
@@ -771,14 +875,15 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
     if (!token) return;
 
     token.isHidden = Boolean(payload.isHidden);
+    roomManager.markDirty(room.roomCode);
     io.to(dmChannel(room.roomCode)).emit('token:upserted', { token });
 
-    if (token.isHidden) {
-      // Completely remove hidden token from PL clients
+    if (!isTokenVisibleToPl(token, room.battleMap)) {
+      // Completely remove hidden or fog-obscured token from PL clients
       io.to(plChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
     } else {
-      // Reveal token to PL clients
-      io.to(plChannel(room.roomCode)).emit('token:upserted', { token });
+      // Reveal sanitized token to PL clients
+      io.to(plChannel(room.roomCode)).emit('token:upserted', { token: sanitizeTokenForPl(token) });
     }
 
     // V21: Bidirectionally sync linked combatant visibility in Initiative Tracker!
@@ -868,13 +973,20 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
 
       token.x = Math.round(destX);
       token.y = Math.round(destY);
+      roomManager.markDirty(room.roomCode);
 
-      const channel = token.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
-      io.to(channel).emit('token:moved', {
+      io.to(dmChannel(room.roomCode)).emit('token:moved', {
         tokenId: token.id,
         x: token.x,
         y: token.y,
       });
+      if (isTokenVisibleToPl(token, room.battleMap)) {
+        io.to(plChannel(room.roomCode)).emit('token:moved', {
+          tokenId: token.id,
+          x: token.x,
+          y: token.y,
+        });
+      }
 
       const tpCmb = findCombatantForToken(token, room.combat.combatants);
       if (tpCmb) {
@@ -912,8 +1024,13 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       return;
     }
 
+    const wasVisibleToPl = isTokenVisibleToPl(token, room.battleMap);
     room.battleMap.tokens.splice(idx, 1);
-    io.to(allChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
+    roomManager.markDirty(room.roomCode);
+    io.to(dmChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
+    if (wasVisibleToPl) {
+      io.to(plChannel(room.roomCode)).emit('token:removed', { tokenId: token.id });
+    }
   });
 
   socket.on('map:ping', (payload: { x: number; y: number; color?: string }) => {
@@ -943,13 +1060,48 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
+      if (session.role !== 'DM') {
+        const ownedPc = room.combat.combatants.find(
+          (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+        );
+        if (!ownedPc) {
+          socket.emit('error:toast', { message: '你尚未在先攻表中拥有己方角色，无法创建持续领域' });
+          ack?.({ ok: false });
+          return;
+        }
+        if (
+          payload.zone.casterCombatantId &&
+          !canSessionControlCombatant(session, room, payload.zone.casterCombatantId)
+        ) {
+          socket.emit('error:toast', { message: '无权以他人角色身份创建持续领域' });
+          ack?.({ ok: false });
+          return;
+        }
+        const existingPlZones = (room.battleMap.hazardZones || []).filter(
+          (z) => z.casterCombatantId === ownedPc.id
+        );
+        if (existingPlZones.length >= 3) {
+          socket.emit('error:toast', { message: '每名玩家同时最多维持 3 个持续领域' });
+          ack?.({ ok: false });
+          return;
+        }
+      }
       const zone: MapHazardZone = {
         ...payload.zone,
         id: payload.zone.id || `hz-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        sizeFt: Math.max(5, Math.min(120, Math.round(payload.zone.sizeFt || 20))),
+        ...(payload.zone.saveDc !== undefined
+          ? { saveDc: Math.max(5, Math.min(30, Math.round(payload.zone.saveDc))) }
+          : {}),
       };
       if (!room.battleMap.hazardZones) room.battleMap.hazardZones = [];
       room.battleMap.hazardZones.push(zone);
       if (payload.linkConcentration && zone.casterCombatantId) {
+        if (!canSessionControlCombatant(session, room, zone.casterCombatantId)) {
+          socket.emit('error:toast', { message: '无权修改他人角色的专注状态' });
+          ack?.({ ok: false });
+          return;
+        }
         const caster = room.combat.combatants.find((c) => c.id === zone.casterCombatantId);
         if (caster) {
           clearConcentrationLinks(io, room, caster, `改施新专注领域【${zone.name}】`);
@@ -965,7 +1117,7 @@ export function registerMapHandlers(io: Server, socket: Socket): void {
       if (zone.silences) {
         resyncSilenceZones(io, room);
       }
-      broadcastMap(io, room);
+      broadcastMapPatch(io, room);
       appendLog(io, room, {
         id: `hz-add-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         timestamp: Date.now(),

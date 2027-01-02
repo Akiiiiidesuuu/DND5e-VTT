@@ -12,9 +12,11 @@ import {
   isAttackMagicalOrSilvered5e,
   parseSlashRollCommand,
   rollDiceExpression,
+  tryRollDiceExpression,
   type AbilityKey,
   type AdvantageMode,
   type AoeTemplateGeometry,
+  type Combatant,
   type ConditionTag,
   type LogEntry,
   type ReactionSpellKind,
@@ -25,14 +27,17 @@ import {
   appendLog,
   broadcastCombat,
   broadcastMap,
+  canSessionControlCombatant,
   clearConcentrationLinks,
   dmChannel,
   emitNeutralProvocation,
   getAuthorizedRoom,
+  plChannel,
   recordSessionStat,
   requireDm,
   syncMemberFromCombatant,
 } from './helpers.js';
+import { sanitizeGroupCheckForRole, sanitizeLogEntryForRole } from '../utils/sanitizer.js';
 import {
   applyConditionRespectingImmunity,
   applyDamageToSaveBatch,
@@ -48,6 +53,9 @@ import {
   useLegendaryResistanceOnSave,
 } from '../utils/combatResolution.js';
 
+// Tracks recent legitimate attacks per (room:client:target) to prevent AC binary-search probing via combat:recheck-attack-hit
+const recentAttacksByClientTarget = new Map<string, { at: number; rechecks: number }>();
+
 export function registerDiceHandlers(io: Server, socket: Socket): void {
   socket.on(
     'dice:roll',
@@ -57,6 +65,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         label?: string;
         advantage?: AdvantageMode;
         isSecret?: boolean;
+        isPrivate?: boolean;
         senderOverride?: string;
         meta?: LogEntry['meta'];
       },
@@ -70,10 +79,24 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       const { room, session } = ctx;
 
       try {
-        const result = rollDiceExpression(payload.expression, payload.advantage ?? 'normal');
+        const safeExpr = typeof payload?.expression === 'string' ? payload.expression.trim() : '';
+        const safeLabel =
+          typeof payload?.label === 'string' ? payload.label.trim().slice(0, 120) : '';
+        const result = rollDiceExpression(safeExpr, payload.advantage ?? 'normal');
         const isSecret = Boolean(payload.isSecret && session.role === 'DM');
 
         const meta = payload.meta ? { ...payload.meta } : undefined;
+        const isBlindRoll = Boolean(meta?.isBlindRoll);
+        const isPrivate = Boolean(
+          !isSecret && !isBlindRoll && (payload.isPrivate || meta?.isPrivateRoll)
+        );
+        if (isPrivate && meta) {
+          meta.isPrivateRoll = true;
+        }
+        const entryVisibility: LogEntry['visibility'] =
+          isSecret || isBlindRoll ? 'dm' : isPrivate ? 'private' : 'public';
+        const visibleToClientIds = isPrivate ? [session.clientId] : undefined;
+
         let halflingLuckyNote: string | null = null;
         let gwfNote: string | null = null;
 
@@ -125,8 +148,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           meta.dcSuccess = result.total >= meta.dcTarget;
         }
 
-        // V27: Track Nat 20 / Nat 1 milestones in Session Recap stats
-        if (!isSecret && (result.isCritSuccess || result.isCritFail)) {
+        // V27: Track Nat 20 / Nat 1 milestones in Session Recap stats (STRICTLY skip secret, blind, & private rolls to prevent leaks!)
+        if (!isSecret && !isBlindRoll && !isPrivate && (result.isCritSuccess || result.isCritFail)) {
           const rollerName = payload.senderOverride || session.nickname;
           recordSessionStat(io, room, {
             actorName: rollerName,
@@ -134,8 +157,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
             nat20s: result.isCritSuccess ? 1 : 0,
             nat1s: result.isCritFail ? 1 : 0,
             highlight: result.isCritSuccess
-              ? `🌟【${rollerName}】在「${payload.label || '检定'}」掷出大成功 NAT 20（总计 ${result.total}）！`
-              : `💀【${rollerName}】在「${payload.label || '检定'}」掷出大失败 NAT 1！`,
+              ? `🌟【${rollerName}】在「${safeLabel || '检定'}」掷出大成功 NAT 20（总计 ${result.total}）！`
+              : `💀【${rollerName}】在「${safeLabel || '检定'}」掷出大失败 NAT 1！`,
           });
         }
 
@@ -155,6 +178,12 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               : result.isCritFail
                 ? false
                 : result.total >= effectiveAc;
+            const atkKey = `${room.roomCode}:${session.clientId}:${targetCombatant.id}`;
+            recentAttacksByClientTarget.set(atkKey, { at: Date.now(), rechecks: 0 });
+            if (recentAttacksByClientTarget.size > 200) {
+              const firstKey = recentAttacksByClientTarget.keys().next().value;
+              if (firstKey) recentAttacksByClientTarget.delete(firstKey);
+            }
           }
           // V27: Provoking a Neutral NPC by attacking (even on a miss!) alerts DM immediately!
           if (
@@ -209,7 +238,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
               id: `invis-brk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               timestamp: Date.now(),
               kind: 'system',
-              visibility: 'public',
+              visibility: attackerCmb.isHidden ? 'dm' : 'public',
               senderName: '隐形术结束',
               senderRole: session.role,
               content: `👁️【${attackerCmb.name}】发动${meta.isAttack ? '攻击' : '施法'}，【隐形术】自动失效并现出身形！`,
@@ -385,18 +414,18 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
-        const isBlindRoll = Boolean(meta?.isBlindRoll);
         const entry: LogEntry = {
           id: `roll-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           timestamp: Date.now(),
           kind: 'roll',
-          visibility: isSecret || isBlindRoll ? 'dm' : 'public',
+          visibility: entryVisibility,
+          ...(visibleToClientIds ? { visibleToClientIds } : {}),
           senderName: payload.senderOverride || session.nickname,
           senderRole: session.role,
-          title: payload.label?.trim()
+          title: safeLabel
             ? isBlindRoll
-              ? `🙈 盲骰 · ${payload.label.trim()}`
-              : payload.label.trim()
+              ? `🙈 盲骰 · ${safeLabel}`
+              : safeLabel
             : isBlindRoll
               ? '🙈 玩家盲骰检定'
               : undefined,
@@ -406,18 +435,18 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
 
         appendLog(io, room, entry);
 
-        // V26 Tier-3: Blind roll confirmation for PL without revealing roll total or pass/fail!
+        // V26 Tier-3: Persisted private blind-roll receipt for the roller (survives refresh, never leaks total or shows to other PLs)
         if (isBlindRoll && session.role === 'PL') {
-          socket.emit('log:append', {
-            entry: {
-              id: `blind-ack-${Date.now()}`,
-              timestamp: Date.now(),
-              kind: 'system',
-              visibility: 'public',
-              senderName: '暗骰提交',
-              senderRole: 'PL',
-              content: `🙈【${entry.senderName}】完成了暗骰【${payload.label?.trim() || '秘密检定'}】，结果已秘密发送给 DM。`,
-            },
+          appendLog(io, room, {
+            id: `blind-ack-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'system',
+            visibility: 'private',
+            visibleToClientIds: [session.clientId],
+            senderName: '暗骰提交',
+            senderRole: 'PL',
+            content: `🙈【${entry.senderName}】完成了暗骰【${safeLabel || '秘密检定'}】，结果已秘密发送给 DM。`,
+            meta: { isBlindReceipt: true },
           });
         }
 
@@ -450,7 +479,10 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                 : `💥 全队群体检定【${gc.title}】失败！（仅 ${tally.passedCount}/${gc.targetClientIds.length} 人达标，未达到 ≥${tally.requiredPasses} 要求）`,
             });
           }
-          io.to(allChannel(room.roomCode)).emit('room:group-check-updated', { groupCheck: gc });
+          io.to(dmChannel(room.roomCode)).emit('room:group-check-updated', { groupCheck: gc });
+          io.to(plChannel(room.roomCode)).emit('room:group-check-updated', {
+            groupCheck: sanitizeGroupCheckForRole(gc, 'PL'),
+          });
         }
 
         if (halflingLuckyNote) {
@@ -458,7 +490,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
             id: `lucky-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             timestamp: Date.now(),
             kind: 'system',
-            visibility: isSecret ? 'dm' : 'public',
+            visibility: entryVisibility,
+            ...(visibleToClientIds ? { visibleToClientIds } : {}),
             senderName: '种族被动',
             senderRole: session.role,
             content: halflingLuckyNote,
@@ -470,7 +503,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
             id: `gwf-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             timestamp: Date.now(),
             kind: 'system',
-            visibility: isSecret ? 'dm' : 'public',
+            visibility: entryVisibility,
+            ...(visibleToClientIds ? { visibleToClientIds } : {}),
             senderName: '战斗风格',
             senderRole: session.role,
             content: gwfNote,
@@ -680,22 +714,38 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         // Automated Target Damage / Healing / SaveBatch Resolution!
         if (meta && !isSecret) {
           if (meta.saveBatchId && meta.applyEffect === 'damage' && result.total > 0) {
-            applyDamageToSaveBatch(io, room, meta.saveBatchId, result.total, meta.damageType);
+            applyDamageToSaveBatch(
+              io,
+              room,
+              meta.saveBatchId,
+              result.total,
+              meta.damageType,
+              result.breakdownByType
+            );
           } else if (meta.targetCombatantIds && meta.targetCombatantIds.length > 0 && meta.applyEffect === 'damage' && result.total > 0) {
             const dmgAttacker =
               (meta.attackerCombatantId
                 ? room.combat.combatants.find((c) => c.id === meta.attackerCombatantId)
                 : undefined) ||
               room.combat.combatants.find((c) => c.name === entry.senderName);
+            const multiDmgEntries: Array<[string | undefined, number]> =
+              result.breakdownByType && Object.keys(result.breakdownByType).length > 0
+                ? Object.entries(result.breakdownByType).filter(([, amt]) => amt > 0)
+                : [[meta.damageType, result.total]];
             for (const tid of meta.targetCombatantIds) {
               const t = room.combat.combatants.find((c) => c.id === tid);
               if (t) {
-                applyHpDeltaToCombatant(io, room, t, -result.total, `${meta.damageType || ''}伤害`, {
-                  damageType: meta.damageType,
-                  isCrit: meta.isCritDamage,
-                  attackerCombatantId: dmgAttacker?.id,
-                  attackerName: dmgAttacker?.name || entry.senderName,
-                });
+                for (const [dtype, amt] of multiDmgEntries) {
+                  applyHpDeltaToCombatant(io, room, t, -amt, `${dtype || ''}伤害`, {
+                    damageType: dtype,
+                    isCrit: meta.isCritDamage,
+                    isMagicalOrSilvered:
+                      meta.isMagicalOrSilvered ??
+                      isAttackMagicalOrSilvered5e(safeLabel, dtype),
+                    attackerCombatantId: dmgAttacker?.id,
+                    attackerName: dmgAttacker?.name || entry.senderName,
+                  });
+                }
               }
             }
           } else if (targetCombatant) {
@@ -707,27 +757,33 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
                 room.combat.combatants.find(
                   (c) => c.id !== targetCombatant.id && c.name === entry.senderName
                 );
-              applyHpDeltaToCombatant(
-                io,
-                room,
-                targetCombatant,
-                -result.total,
-                `${meta.damageType || ''}伤害`,
-                {
-                  damageType: meta.damageType,
-                  isCrit: meta.isCritDamage,
-                  lifestealActorId: meta.lifestealActorId,
-                  reduceMaxHp: meta.reduceMaxHp,
-                  isMagicalOrSilvered:
-                    meta.isMagicalOrSilvered ??
-                    isAttackMagicalOrSilvered5e(payload.label || '', meta.damageType),
-                  attackIsRanged: meta.attackIsRanged,
-                  attackIsMelee: meta.attackIsMelee,
-                  attackerCombatantId: dmgAttacker?.id,
-                  attackerName: dmgAttacker?.name || entry.senderName,
-                  nonLethal: meta.nonLethal,
-                }
-              );
+              const dmgEntries: Array<[string | undefined, number]> =
+                result.breakdownByType && Object.keys(result.breakdownByType).length > 0
+                  ? Object.entries(result.breakdownByType).filter(([, amt]) => amt > 0)
+                  : [[meta.damageType, result.total]];
+              for (const [dtype, amt] of dmgEntries) {
+                applyHpDeltaToCombatant(
+                  io,
+                  room,
+                  targetCombatant,
+                  -amt,
+                  `${dtype || ''}伤害`,
+                  {
+                    damageType: dtype,
+                    isCrit: meta.isCritDamage,
+                    lifestealActorId: meta.lifestealActorId,
+                    reduceMaxHp: meta.reduceMaxHp,
+                    isMagicalOrSilvered:
+                      meta.isMagicalOrSilvered ??
+                      isAttackMagicalOrSilvered5e(safeLabel, dtype),
+                    attackIsRanged: meta.attackIsRanged,
+                    attackIsMelee: meta.attackIsMelee,
+                    attackerCombatantId: dmgAttacker?.id,
+                    attackerName: dmgAttacker?.name || entry.senderName,
+                    nonLethal: meta.nonLethal,
+                  }
+                );
+              }
               // V26 Tier-3: Swallowed victim dealing damage inside swallower triggers CON save to regurgitate!
               if (dmgAttacker?.swallowedBy?.combatantId === targetCombatant.id && result.total > 0) {
                 dmgAttacker.swallowedBy.damageDealtThisTurn += result.total;
@@ -812,12 +868,23 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
-        // Automatic SaveBatch + Pending Damage + Condition lifecycle resolution when PL answers a Check Prompt
+        // Automatic SaveBatch + Pending Damage + Condition lifecycle resolution when PL/DM answers a Check Prompt
         if (meta && meta.dcTarget !== undefined && meta.dcSuccess !== undefined) {
-          const targetClientId = meta.targetClientId || session.clientId;
-          const matchingCombatants = room.combat.combatants.filter(
-            (c) => c.ownerClientId === targetClientId && c.type === 'pc'
-          );
+          // Enforce ownership: PL may only submit save/condition outcomes for their own clientId!
+          const targetClientId =
+            session.role === 'DM'
+              ? meta.targetClientId || session.clientId
+              : session.clientId;
+          // Also support DM resolving a Monster/NPC's concentration save via targetCombatantId!
+          const monsterConcTarget =
+            session.role === 'DM' && meta.isConcentrationSave && meta.targetCombatantId
+              ? room.combat.combatants.find((c) => c.id === meta.targetCombatantId && c.type !== 'pc')
+              : undefined;
+          const matchingCombatants = monsterConcTarget
+            ? [monsterConcTarget]
+            : room.combat.combatants.filter(
+                (c) => c.ownerClientId === targetClientId && c.type === 'pc'
+              );
 
           // Notify Save-First Batch if this roll answers a pending AoE / Save-First request
           if (meta.saveBatchId) {
@@ -944,12 +1011,17 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           }
         }
 
+        const ackEntry =
+          isBlindRoll && session.role === 'PL'
+            ? {
+                ...sanitizeLogEntryForRole(entry, 'PL'),
+                roll: undefined,
+                meta: { ...sanitizeLogEntryForRole(entry, 'PL').meta, dcSuccess: undefined },
+              }
+            : sanitizeLogEntryForRole(entry, session.role);
         ack?.({
           ok: true,
-          entry:
-            isBlindRoll && session.role === 'PL'
-              ? { ...entry, roll: undefined, meta: { ...entry.meta, dcSuccess: undefined } }
-              : entry,
+          entry: ackEntry,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : '掷骰公式解析失败';
@@ -959,54 +1031,70 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
     }
   );
 
-  socket.on('chat:send', (payload: { text: string; defaultAdvantage?: AdvantageMode }) => {
-    const ctx = getAuthorizedRoom(socket);
-    if (!ctx) return;
-    const { room, session } = ctx;
-    const text = (payload?.text || '').trim();
-    if (!text) return;
-
-    const parsed = parseSlashRollCommand(text);
-    if (parsed) {
-      if (parsed.isSecret && session.role !== 'DM') {
-        socket.emit('error:toast', { message: '只有 DM 可以使用 /gm 暗骰指令' });
+  socket.on(
+    'chat:send',
+    (payload: { text: string; defaultAdvantage?: AdvantageMode; isPrivate?: boolean }) => {
+      const ctx = getAuthorizedRoom(socket);
+      if (!ctx) return;
+      const { room, session } = ctx;
+      const rawText = typeof payload?.text === 'string' ? payload.text.trim() : '';
+      if (!rawText) return;
+      if (rawText.length > 1000) {
+        socket.emit('error:toast', { message: '单条消息长度不能超过 1000 字符' });
         return;
       }
-      try {
-        const adv = parsed.advantage !== 'normal' ? parsed.advantage : payload.defaultAdvantage ?? 'normal';
-        const result = rollDiceExpression(parsed.expression, adv);
-        appendLog(io, room, {
-          id: `roll-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: Date.now(),
-          kind: 'roll',
-          visibility: parsed.isSecret ? 'dm' : 'public',
-          senderName: session.nickname,
-          senderRole: session.role,
-          title: parsed.label || undefined,
-          roll: result,
-        });
-      } catch (err) {
-        socket.emit('error:toast', {
-          message: err instanceof Error ? err.message : '无效的掷骰指令',
-        });
-      }
-      return;
-    }
+      const text = rawText;
 
-    appendLog(io, room, {
-      id: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: Date.now(),
-      kind: 'chat',
-      visibility: 'public',
-      senderName: session.nickname,
-      senderRole: session.role,
-      content: text,
-    });
-  });
+      const parsed = parseSlashRollCommand(text);
+      if (parsed) {
+        if (parsed.isSecret && session.role !== 'DM') {
+          socket.emit('error:toast', { message: '只有 DM 可以使用 /gm 暗骰指令' });
+          return;
+        }
+        try {
+          const adv =
+            parsed.advantage !== 'normal' ? parsed.advantage : payload.defaultAdvantage ?? 'normal';
+          const result = rollDiceExpression(parsed.expression, adv);
+          const isPrivate = Boolean(
+            !parsed.isSecret && (parsed.isPrivate || (payload.isPrivate && session.role === 'PL'))
+          );
+          appendLog(io, room, {
+            id: `roll-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: Date.now(),
+            kind: 'roll',
+            visibility: parsed.isSecret ? 'dm' : isPrivate ? 'private' : 'public',
+            ...(isPrivate ? { visibleToClientIds: [session.clientId] } : {}),
+            senderName: session.nickname,
+            senderRole: session.role,
+            title: parsed.label.slice(0, 120) || undefined,
+            roll: result,
+            ...(isPrivate ? { meta: { isPrivateRoll: true } } : {}),
+          });
+        } catch (err) {
+          socket.emit('error:toast', {
+            message: err instanceof Error ? err.message : '无效的掷骰指令',
+          });
+        }
+        return;
+      }
+
+      const isPrivateChat = Boolean(payload.isPrivate && session.role === 'PL');
+      appendLog(io, room, {
+        id: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: Date.now(),
+        kind: 'chat',
+        visibility: isPrivateChat ? 'private' : 'public',
+        ...(isPrivateChat ? { visibleToClientIds: [session.clientId] } : {}),
+        senderName: session.nickname,
+        senderRole: session.role,
+        content: text,
+      });
+    }
+  );
 
   socket.on('log:system-note', (payload: { title?: string; content: string }) => {
     const ctx = getAuthorizedRoom(socket);
-    if (!ctx || !payload?.content) return;
+    if (!ctx || typeof payload?.content !== 'string' || !payload.content.trim()) return;
     const { room, session } = ctx;
     appendLog(io, room, {
       id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1015,8 +1103,8 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       visibility: 'public',
       senderName: session.nickname,
       senderRole: session.role,
-      title: payload.title,
-      content: payload.content,
+      title: typeof payload.title === 'string' ? payload.title.slice(0, 120) : undefined,
+      content: payload.content.slice(0, 1000),
     });
   });
 
@@ -1042,7 +1130,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         | 'pass_without_trace'
         | 'wall_of_force'
         | 'forcecage'
-        | 'monster_heal';
+        | 'monster_heal'
+        | 'summon_link';
+      summonedTokenIds?: string[];
       amount?: number;
       effectName: string;
       sourceName?: string;
@@ -1054,6 +1144,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       wakeOnDamage?: boolean;
       castLevel?: number;
       damageExpr?: string;
+      damageType?: string;
       endOfTurnSave?: { condition: ConditionTag; saveAbility: AbilityKey; saveDc: number };
       x?: number;
       y?: number;
@@ -1064,11 +1155,56 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       const target = room.combat.combatants.find((c) => c.id === payload.targetCombatantId);
       if (!target) return;
 
+      // Enforce PL authorization & sane bounds on combat:apply-target-effect
+      if (session.role !== 'DM') {
+        if (payload.kind === 'monster_heal') {
+          socket.emit('error:toast', { message: '只有 DM 可以执行怪物治疗' });
+          return;
+        }
+        if (
+          payload.casterCombatantId &&
+          !canSessionControlCombatant(session, room, payload.casterCombatantId)
+        ) {
+          socket.emit('error:toast', { message: '无权以他人角色身份发动此效果' });
+          return;
+        }
+        const selfOrOwnedKinds = new Set([
+          'remove_condition',
+          'temp_hp',
+          'agathys',
+          'spiritual_weapon',
+          'summon_link',
+          'wall_of_force',
+          'pass_without_trace',
+          'forcecage',
+        ]);
+        if (selfOrOwnedKinds.has(payload.kind)) {
+          const checkId = payload.casterCombatantId || payload.targetCombatantId;
+          if (!canSessionControlCombatant(session, room, checkId)) {
+            socket.emit('error:toast', { message: '无权修改非己方角色的该状态或效果' });
+            return;
+          }
+        } else {
+          const ownsAnyCombatant = room.combat.combatants.some(
+            (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+          );
+          if (!ownsAnyCombatant) {
+            socket.emit('error:toast', { message: '你尚未在先攻表中拥有己方角色' });
+            return;
+          }
+        }
+        if (typeof payload.amount === 'number' && Number.isFinite(payload.amount)) {
+          payload.amount = Math.max(0, Math.min(500, Math.floor(payload.amount)));
+        }
+      }
+
       const sourceName = payload.sourceName || session.nickname;
       if (payload.kind === 'heal' && payload.amount && payload.amount > 0) {
         applyHpDeltaToCombatant(io, room, target, payload.amount, payload.effectName);
       } else if (payload.kind === 'damage' && payload.amount && payload.amount > 0) {
-        applyHpDeltaToCombatant(io, room, target, -payload.amount, payload.effectName);
+        applyHpDeltaToCombatant(io, room, target, -payload.amount, payload.effectName, {
+          damageType: payload.damageType,
+        });
       } else if (payload.kind === 'agathys' && payload.amount && payload.amount > 0) {
         const nextTemp = Math.max(target.tempHp || 0, payload.amount);
         target.tempHp = nextTemp;
@@ -1188,6 +1324,10 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         if (payload.casterCombatantId) {
           const caster = room.combat.combatants.find((c) => c.id === payload.casterCombatantId);
           if (caster) {
+            if (caster.concentrationSpell !== (payload.effectName || '缓慢术')) {
+              clearConcentrationLinks(io, room, caster, '改施【缓慢术】');
+              caster.concentrationSpell = payload.effectName || '缓慢术';
+            }
             if (!caster.conditions.includes('专注')) caster.conditions = [...caster.conditions, '专注'];
             caster.concentrationLinks = [
               ...(caster.concentrationLinks || []),
@@ -1226,6 +1366,10 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         if (payload.casterCombatantId) {
           const caster = room.combat.combatants.find((c) => c.id === payload.casterCombatantId);
           if (caster) {
+            if (caster.concentrationSpell !== (payload.effectName || '放逐术')) {
+              clearConcentrationLinks(io, room, caster, '改施【放逐术】');
+              caster.concentrationSpell = payload.effectName || '放逐术';
+            }
             if (!caster.conditions.includes('专注')) caster.conditions = [...caster.conditions, '专注'];
             caster.concentrationLinks = [
               ...(caster.concentrationLinks || []),
@@ -1265,6 +1409,20 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           flyTok.elevationFt = 10;
           broadcastMap(io, room);
         }
+        if (payload.casterCombatantId) {
+          const caster = room.combat.combatants.find((c) => c.id === payload.casterCombatantId);
+          if (caster) {
+            if (caster.concentrationSpell !== '飞行术') {
+              clearConcentrationLinks(io, room, caster, '改施【飞行术】');
+              caster.concentrationSpell = '飞行术';
+            }
+            if (!caster.conditions.includes('专注')) caster.conditions = [...caster.conditions, '专注'];
+            caster.concentrationLinks = [
+              ...(caster.concentrationLinks || []),
+              { targetCombatantId: target.id, condition: '飞行术' },
+            ];
+          }
+        }
         syncMemberFromCombatant(io, room, target);
         if (target.type === 'pc' && target.ownerClientId) {
           const ownerMember = room.members[target.ownerClientId];
@@ -1292,7 +1450,9 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         const casterTok = findTokenForCombatant(caster, room.battleMap.tokens);
         const casterIsHostile = isCombatantHostileToParty(caster);
         const affected: string[] = [];
-        const links = [...(caster.concentrationLinks || [])];
+        clearConcentrationLinks(io, room, caster, '改施【行动无踪】');
+        caster.concentrationSpell = '行动无踪';
+        const links: NonNullable<Combatant['concentrationLinks']> = [];
         if (!caster.conditions.includes('专注')) {
           caster.conditions = [...caster.conditions, '专注'];
         }
@@ -1358,11 +1518,12 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           isForceWall: true,
           casterCombatantId: caster.id,
         });
+        clearConcentrationLinks(io, room, caster, '改施【力墙术】');
+        caster.concentrationSpell = '力墙术';
         if (!caster.conditions.includes('专注')) {
           caster.conditions = [...caster.conditions, '专注'];
         }
         caster.concentrationLinks = [
-          ...(caster.concentrationLinks || []),
           { targetCombatantId: caster.id, condition: '力墙', wallIds: [wallId] },
         ];
         broadcastMap(io, room);
@@ -1409,8 +1570,17 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           content: `💠【${sourceName}】施放 7 环【力场监牢】（无需专注）：在【${target.name}】四周筑起 20×20 尺不可穿透的立体力场囚笼！`,
         });
       } else if (payload.kind === 'monster_heal') {
+        if (session.role !== 'DM') {
+          socket.emit('error:toast', { message: '仅 DM 可触发怪物自我治疗' });
+          return;
+        }
         const healExpr = payload.damageExpr || '1d8+2';
-        const healRoll = rollDiceExpression(healExpr);
+        const healRes = tryRollDiceExpression(healExpr);
+        if (!healRes.ok) {
+          socket.emit('error:toast', { message: `治疗公式无效：${healRes.error}` });
+          return;
+        }
+        const healRoll = healRes.result;
         appendLog(io, room, {
           id: `mheal-roll-${Date.now()}`,
           timestamp: Date.now(),
@@ -1422,6 +1592,25 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
           roll: healRoll,
         });
         applyHpDeltaToCombatant(io, room, target, healRoll.total, payload.effectName);
+      } else if (payload.kind === 'summon_link') {
+        const caster =
+          (payload.casterCombatantId
+            ? room.combat.combatants.find((c) => c.id === payload.casterCombatantId)
+            : undefined) || target;
+        const tokIds = Array.isArray((payload as { summonedTokenIds?: string[] }).summonedTokenIds)
+          ? ((payload as { summonedTokenIds?: string[] }).summonedTokenIds || [])
+          : [];
+        if (tokIds.length > 0) {
+          clearConcentrationLinks(io, room, caster, `改施【${payload.effectName || '召唤法术'}】`);
+          caster.concentrationSpell = payload.effectName || '召唤动物';
+          if (!caster.conditions.includes('专注')) {
+            caster.conditions = [...caster.conditions, '专注'];
+          }
+          caster.concentrationLinks = [
+            { targetCombatantId: caster.id, condition: '召唤', summonedTokenIds: tokIds },
+          ];
+          broadcastCombat(io, room);
+        }
       } else if (payload.kind === 'spiritual_weapon') {
         target.spiritualWeaponActive = {
           castLevel: payload.castLevel || 2,
@@ -1559,6 +1748,7 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         aoeGeometry?: AoeTemplateGeometry;
         aoeExcludeCasterId?: string;
         aoeDispositionFilter?: 'enemy' | 'ally' | 'ally_other' | 'any';
+        carefulProtectedIds?: string[];
       },
       ack?: (res: { ok: boolean; batchId?: string; hiddenCaughtCount?: number; error?: string }) => void
     ) => {
@@ -1568,6 +1758,29 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         return;
       }
       const { room, session } = ctx;
+      let effectiveSaveDc = Math.max(5, Math.min(35, Math.floor(payload.saveDc || 12)));
+      let effectiveSourceName = payload.sourceName || session.nickname;
+      if (session.role !== 'DM') {
+        const ownedPc = room.combat.combatants.find(
+          (c) => c.type === 'pc' && c.ownerClientId === session.clientId
+        );
+        if (!ownedPc) {
+          ack?.({ ok: false, error: '你尚未在先攻表中拥有己方角色，无法发起豁免结算' });
+          return;
+        }
+        if (
+          payload.aoeExcludeCasterId &&
+          !canSessionControlCombatant(session, room, payload.aoeExcludeCasterId)
+        ) {
+          ack?.({ ok: false, error: '无权以他人角色身份发起范围豁免' });
+          return;
+        }
+        effectiveSaveDc = Math.max(8, Math.min(30, effectiveSaveDc));
+        effectiveSourceName = ownedPc.name || session.nickname;
+        if ((payload.targetCombatantIds || []).length > 20) {
+          payload.targetCombatantIds = payload.targetCombatantIds.slice(0, 20);
+        }
+      }
       const aoeMerged = collectAoeCombatantIds(
         room,
         payload.targetCombatantIds || [],
@@ -1593,11 +1806,12 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         });
       }
       const batch = initiateSaveBatch(io, room, socket.id, {
-        sourceName: payload.sourceName || session.nickname,
+        casterClientId: session.clientId,
+        sourceName: effectiveSourceName,
         effectName: payload.effectName,
         targetCombatantIds: aoeMerged.targetIds,
         saveAbility: payload.saveAbility,
-        saveDc: payload.saveDc,
+        saveDc: effectiveSaveDc,
         damageExpr: payload.damageExpr,
         damageType: payload.damageType,
         saveHalfOnSuccess: payload.saveHalfOnSuccess,
@@ -1606,12 +1820,18 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
         reduceMaxHpOnFail: payload.reduceMaxHpOnFail,
         reduceMaxHpAmount: payload.reduceMaxHpAmount,
         contestedKind: payload.contestedKind,
+        carefulProtectedIds: payload.carefulProtectedIds,
       });
       if (!batch) {
         ack?.({ ok: false, error: '未找到有效目标' });
         return;
       }
-      ack?.({ ok: true, batchId: batch.id, hiddenCaughtCount: aoeMerged.hiddenCaughtCount });
+      ack?.({
+        ok: true,
+        batchId: batch.id,
+        // Never leak hiddenCaughtCount to PL clients (prevents AoE hidden-enemy radar!)
+        ...(session.role === 'DM' ? { hiddenCaughtCount: aoeMerged.hiddenCaughtCount } : {}),
+      });
     }
   );
 
@@ -1631,6 +1851,16 @@ export function registerDiceHandlers(io: Server, socket: Socket): void {
       if (!target || target.ac === undefined) {
         ack?.({ ok: false });
         return;
+      }
+      // Anti-AC-oracle guard: PLs can only recheck an attack they genuinely rolled against this target within 45s (max 3 rechecks)!
+      if (ctx.session.role !== 'DM') {
+        const atkKey = `${ctx.room.roomCode}:${ctx.session.clientId}:${target.id}`;
+        const rec = recentAttacksByClientTarget.get(atkKey);
+        if (!rec || Date.now() - rec.at > 45_000 || rec.rechecks >= 3) {
+          ack?.({ ok: false });
+          return;
+        }
+        rec.rechecks += 1;
       }
       const hit = payload.newTotal >= getEffectiveAc(target);
       ack?.({ ok: true, hit });

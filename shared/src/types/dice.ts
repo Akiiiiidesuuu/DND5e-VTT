@@ -9,6 +9,8 @@ export interface DiceTermResult {
   rolls: number[];
   kept: number[];
   dropped: number[];
+  rerolled?: number[];
+  damageType?: string;
   sign: 1 | -1;
 }
 
@@ -20,13 +22,17 @@ export interface RollResult {
   total: number;
   isCritSuccess: boolean;
   isCritFail: boolean;
+  /** Optional damage breakdown grouped by [damageType] tags, e.g. { 挥砍: 7, 火焰: 4 } */
+  breakdownByType?: Record<string, number>;
 }
 
 export interface LogEntry {
   id: string;
   timestamp: number;
   kind: LogKind;
-  visibility: 'public' | 'dm';
+  visibility: 'public' | 'dm' | 'private';
+  /** For visibility === 'private', the PL clientIds allowed to view this entry alongside DM */
+  visibleToClientIds?: string[];
   senderName: string;
   senderRole: MemberRole;
   title?: string;
@@ -91,6 +97,10 @@ export interface LogEntry {
     isMeleeWeapon?: boolean;
     /** V26 Tier-3: Blind roll submitted by PL (result delivered ONLY to DM) */
     isBlindRoll?: boolean;
+    /** Private receipt stored for the roller of a blind roll (visible only to roller, not duplicated to DM) */
+    isBlindReceipt?: boolean;
+    /** Private roll visible only to roller + DM */
+    isPrivateRoll?: boolean;
     /** V26 Tier-3: Group Check ID linked to this roll */
     groupCheckId?: string;
     pushDistanceFt?: number;

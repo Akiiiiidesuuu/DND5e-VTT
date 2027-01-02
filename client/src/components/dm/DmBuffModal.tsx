@@ -1,11 +1,21 @@
 import React, { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Clock, Plus, Sparkles, Trash2, Wand2, X } from 'lucide-react';
 import { DM_BUFF_PRESETS, type CustomBuff } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
 import { useVttStore } from '../../stores/useVttStore';
 
 export const DmBuffModal: React.FC = () => {
-  const { role, combat, members, dmBuffTarget, setDmBuffTarget, pushToast } = useVttStore();
+  const { role, combat, members, dmBuffTarget, setDmBuffTarget, pushToast } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      combat: s.combat,
+      members: s.members,
+      dmBuffTarget: s.dmBuffTarget,
+      setDmBuffTarget: s.setDmBuffTarget,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [tab, setTab] = useState<'presets' | 'custom'>('presets');
   const [name, setName] = useState('');
@@ -139,7 +149,7 @@ export const DmBuffModal: React.FC = () => {
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => setDmBuffTarget(null)}
     >
       <div
@@ -201,13 +211,21 @@ export const DmBuffModal: React.FC = () => {
               {liveBuffs.length > 0 && (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={async () => {
+                    const ok = await useVttStore.getState().requestConfirm({
+                      title: '清空全部 Buff / Debuff？',
+                      message: `确定要清除【${dmBuffTarget.name}】身上全部 ${liveBuffs.length} 项增益与减益吗？`,
+                      confirmLabel: '确认清空',
+                      tone: 'danger',
+                    });
+                    if (!ok) return;
                     getSocket().emit('combat:manage-buff', {
                       action: 'clear',
                       combatantId: dmBuffTarget.combatantId,
                       targetClientId: dmBuffTarget.targetClientId,
-                    })
-                  }
+                    });
+                    useVttStore.getState().pushToast(`已清空【${dmBuffTarget.name}】的全部增益/减益`, 'info');
+                  }}
                   className="text-[11px] text-rose-400 hover:underline"
                 >
                   全部清空

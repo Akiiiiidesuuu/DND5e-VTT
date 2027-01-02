@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowUpCircle,
   Coffee,
@@ -35,12 +36,19 @@ import {
   convertCurrencyToGp5e,
   doubleDamageDiceExpression,
   evaluateActionRange5e,
+  evaluateAbilityCheckModifiers5e,
+  applyConChangeRetroactiveHp5e,
+  applyLongRest5e,
+  calcPassivePerception5e,
   evaluateArmorProficiencyPenalty5e,
   evaluateCustomBuffModifiers5e,
+  evaluateDeathSaveRoll5e,
+  evaluateSavingThrowModifiers5e,
   evaluateSneakAttack5e,
   extractSingleWeaponDie5e,
   formatSigned,
   getBarbarianRageDamageBonus,
+  getBrutalCriticalExtraDice5e,
   getChampionCritThreshold5e,
   getCharacterFeatsAndInvocations5e,
   getCharacterInitBonus5e,
@@ -50,9 +58,11 @@ import {
   getPaladinAuraBonus5e,
   getPreparedSpellRule5e,
   getRacialPassives5e,
+  getSpellcastingStats5e,
   hasBarbarianDangerSense5e,
   hasBarbarianFeralInstinct5e,
   hasEvasion5e,
+  hasImprovedDivineSmite5e,
   hasJackOfAllTrades5e,
   hasReliableTalent5e,
   INCAPACITATING_CONDITIONS,
@@ -64,6 +74,7 @@ import {
   resolveClassIdByName,
   resolveWeaponAttackProfile5e,
   rollDiceExpression,
+  sanitizeCharacterSheet5e,
   SKILL_LIST,
   SRD_ALIGNMENTS,
   SRD_ATTACK_PRESETS,
@@ -141,8 +152,63 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     setUsedLightMainhandAttackThisTurn,
     absorbElementsCharge,
     setAbsorbElementsCharge,
+    lastPreLevelUpSnapshot,
+    undoLastLevelUp,
+    requestConfirm,
+    saveStatus,
+    lastSavedAt,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      nickname: s.nickname,
+      character: s.character,
+      characterBuilt: s.characterBuilt,
+      members: s.members,
+      clientId: s.clientId,
+      houseRules: s.houseRules,
+      canPlFreeEdit: s.canPlFreeEdit,
+      updateCharacter: s.updateCharacter,
+      replaceCharacter: s.replaceCharacter,
+      rollDice: s.rollDice,
+      inspirationArmed: s.inspirationArmed,
+      setInspirationArmed: s.setInspirationArmed,
+      bardicInspirationDie: s.bardicInspirationDie,
+      bardicInspirationArmed: s.bardicInspirationArmed,
+      setBardicInspirationArmed: s.setBardicInspirationArmed,
+      setCharacterExhaustion: s.setCharacterExhaustion,
+      critAttackIds: s.critAttackIds,
+      setCritAttack: s.setCritAttack,
+      setConcentrationPrompt: s.setConcentrationPrompt,
+      canAffordMyAction: s.canAffordMyAction,
+      tryConsumeMyAction: s.tryConsumeMyAction,
+      triggerClassResource: s.triggerClassResource,
+      canAffordFeatureAction: s.canAffordFeatureAction,
+      triggerFeatureAction: s.triggerFeatureAction,
+      syncClassFeatureKit: s.syncClassFeatureKit,
+      revertWildShape: s.revertWildShape,
+      setWildShapeModalOpen: s.setWildShapeModalOpen,
+      selectedTargetId: s.selectedTargetId,
+      combat: s.combat,
+      battleMap: s.battleMap,
+      defaultAdvantage: s.defaultAdvantage,
+      pendingHitAttack: s.pendingHitAttack,
+      setPendingHitAttack: s.setPendingHitAttack,
+      isMyPcActiveTurn: s.isMyPcActiveTurn,
+      deathSaveRolledThisTurn: s.deathSaveRolledThisTurn,
+      setDeathSaveRolledThisTurn: s.setDeathSaveRolledThisTurn,
+      sneakAttackUsedThisTurn: s.sneakAttackUsedThisTurn,
+      setUsedLightMainhandAttackThisTurn: s.setUsedLightMainhandAttackThisTurn,
+      absorbElementsCharge: s.absorbElementsCharge,
+      setAbsorbElementsCharge: s.setAbsorbElementsCharge,
+      lastPreLevelUpSnapshot: s.lastPreLevelUpSnapshot,
+      undoLastLevelUp: s.undoLastLevelUp,
+      requestConfirm: s.requestConfirm,
+      saveStatus: s.saveStatus,
+      lastSavedAt: s.lastSavedAt,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [builderOpen, setBuilderOpen] = useState(false);
   const [levelUpOpen, setLevelUpOpen] = useState(false);
@@ -190,11 +256,14 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     };
   }, [sheetMoreOpen]);
 
-  const pb = character.proficiencyBonusOverride ?? calcProficiencyBonus(character.level);
+  const spellStats = getSpellcastingStats5e(character);
+  const pb = spellStats.proficiencyBonus;
   const initBonus = getCharacterInitBonus5e(character);
 
-  const perceptionMod = getCharacterSkillBonus5e(character, 'perception').bonus;
-  const passivePerception = 10 + perceptionMod;
+  const passivePerception = calcPassivePerception5e(character, {
+    advantage: defaultAdvantage === 'advantage',
+    disadvantage: defaultAdvantage === 'disadvantage',
+  });
 
   const hasJackOfAllTrades = hasJackOfAllTrades5e(character);
   const paladinAuraBonus = getPaladinAuraBonus5e(character);
@@ -202,11 +271,9 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   const hasReliableTalent = hasReliableTalent5e(character);
   const hasEvasion = hasEvasion5e(character);
 
-  const spellMod = character.spellcastingAbility
-    ? calcAbilityMod(character.abilities[character.spellcastingAbility])
-    : null;
-  const spellSaveDc = spellMod !== null ? 8 + pb + spellMod : null;
-  const spellAtkBonus = spellMod !== null ? pb + spellMod : null;
+  const spellMod = spellStats.spellMod;
+  const spellSaveDc = spellStats.spellSaveDc;
+  const spellAtkBonus = spellStats.spellAttackBonus;
 
   // HP adjustment with Concentration Check, 0 HP unconscious/prone, and Death Save auto-handling!
   const adjustHp = (delta: number) => {
@@ -409,25 +476,37 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     const nat = d20Term?.kept?.[0] ?? (entry.roll.isCritSuccess ? 20 : entry.roll.isCritFail ? 1 : entry.roll.total);
     const total = entry.roll.total;
 
-    if (nat === 20) {
+    const dsEval = evaluateDeathSaveRoll5e(character.deathSaves, nat, {
+      totalRoll: total,
+      threeSuccessHealHouseRule: houseRules.deathSaveThreeSuccessHeal,
+    });
+
+    if (dsEval.hpRestored > 0) {
       updateCharacter((prev) => {
         const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
         if (!nextConds.includes('倒地')) nextConds.push('倒地');
         return {
           ...prev,
-          hp: { ...prev.hp, current: 1 },
+          hp: { ...prev.hp, current: dsEval.hpRestored },
           conditions: nextConds,
-          deathSaves: { successes: 0, failures: 0, stable: false },
+          deathSaves: dsEval.deathSaves,
         };
       });
       getSocket().emit('combat:death-save-wake', {
         combatantId: myPcCombatant?.id,
-        reason: '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒',
+        reason:
+          nat === 20
+            ? '死亡豁免掷出自然 20，奇迹恢复 1 HP 并苏醒'
+            : '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
       });
-      pushToast('🌟 NAT 20 奇迹生还！恢复 1 点生命值并苏醒（可消耗半速起身）！', 'gold');
-    } else if (nat === 1) {
-      const nextFails = Math.min(3, character.deathSaves.failures + 2);
-      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
+      pushToast(
+        nat === 20
+          ? '🌟 NAT 20 奇迹生还！恢复 1 点生命值并苏醒（可消耗半速起身）！'
+          : '✨ 累计 3 次成功（房规生效）！恢复 1 HP 并恢复意识！',
+        'gold'
+      );
+    } else if (!dsEval.noRollNeeded) {
+      const nextDs = dsEval.deathSaves;
       updateCharacter((prev) => ({
         ...prev,
         deathSaves: nextDs,
@@ -436,64 +515,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         combatantId: myPcCombatant?.id,
         deathSaves: nextDs,
         naturalRoll: nat,
-        outcome: nextFails >= 3 ? 'dead' : 'crit_fail',
+        outcome: dsEval.outcome === 'none' ? undefined : dsEval.outcome,
       });
-      pushToast(nextFails >= 3 ? '☠️ NAT 1 大失败！累计 3 次失败，角色阵亡……' : '💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
-    } else if (total >= 10) {
-      const nextSucc = Math.min(3, character.deathSaves.successes + 1);
-      if (nextSucc >= 3 && houseRules.deathSaveThreeSuccessHeal) {
-        updateCharacter((prev) => {
-          const nextConds = (prev.conditions || []).filter((c) => c !== '昏迷');
-          if (!nextConds.includes('倒地')) nextConds.push('倒地');
-          return {
-            ...prev,
-            hp: { ...prev.hp, current: 1 },
-            conditions: nextConds,
-            deathSaves: { successes: 0, failures: 0, stable: false },
-          };
-        });
-        getSocket().emit('combat:death-save-wake', {
-          combatantId: myPcCombatant?.id,
-          reason: '累计 3 次死亡豁免成功（房规）恢复 1 HP 并苏醒',
-        });
-        pushToast('✨ 累计 3 次成功（房规生效）！恢复 1 HP 并恢复意识！', 'gold');
-      } else {
-        const nextDs = {
-          ...character.deathSaves,
-          successes: nextSucc,
-          stable: nextSucc >= 3,
-        };
-        updateCharacter((prev) => ({
-          ...prev,
-          deathSaves: nextDs,
-        }));
-        getSocket().emit('combat:record-death-save', {
-          combatantId: myPcCombatant?.id,
-          deathSaves: nextDs,
-          naturalRoll: nat,
-          outcome: nextSucc >= 3 ? 'stable' : 'success',
-        });
+      if (dsEval.outcome === 'dead') {
         pushToast(
-          nextSucc >= 3
-            ? '🩹 累计 3 次成功，伤势已稳定（5e 标准规则维持 0 HP 昏迷）！'
-            : `✅ 死亡豁免成功 (${total} ≥ 10 · ${nextSucc}/3)！`,
-          'gold'
+          nat === 1
+            ? '☠️ NAT 1 大失败！累计 3 次失败，角色阵亡……'
+            : '☠️ 累计 3 次死亡豁免失败，角色阵亡……',
+          'error'
         );
+      } else if (dsEval.outcome === 'crit_fail') {
+        pushToast('💀 NAT 1 大失败！记入 2 次死亡豁免失败！', 'error');
+      } else if (dsEval.outcome === 'stable') {
+        pushToast('🩹 累计 3 次成功，伤势已稳定（5e 标准规则维持 0 HP 昏迷）！', 'gold');
+      } else if (dsEval.outcome === 'success') {
+        pushToast(`✅ 死亡豁免成功 (${total} ≥ 10 · ${nextDs.successes}/3)！`, 'gold');
+      } else {
+        pushToast(`❌ 死亡豁免失败 (${total} < 10 · ${nextDs.failures}/3)`, 'error');
       }
-    } else {
-      const nextFails = Math.min(3, character.deathSaves.failures + 1);
-      const nextDs = { ...character.deathSaves, failures: nextFails, stable: false };
-      updateCharacter((prev) => ({
-        ...prev,
-        deathSaves: nextDs,
-      }));
-      getSocket().emit('combat:record-death-save', {
-        combatantId: myPcCombatant?.id,
-        deathSaves: nextDs,
-        naturalRoll: nat,
-        outcome: nextFails >= 3 ? 'dead' : 'fail',
-      });
-      pushToast(nextFails >= 3 ? '☠️ 累计 3 次死亡豁免失败，角色阵亡……' : `❌ 死亡豁免失败 (${total} < 10 · ${nextFails}/3)`, 'error');
     }
   };
 
@@ -507,8 +546,18 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       pushToast('☠️ 角色处于 0 HP 昏迷或阵亡状态（至少需要 1 HP 才能受益于长休，请先接受治疗或回生术）！', 'error');
       return;
     }
-    const recoverDice = Math.max(1, Math.ceil(character.hitDice.max / 2));
+    // PHB p.186 + p.7: Recover HALF of max Hit Dice rounded DOWN (minimum 1)
+    const recoverDice = Math.max(1, Math.floor(character.hitDice.max / 2));
     const nextHitDice = Math.min(character.hitDice.max, character.hitDice.current + recoverDice);
+    const clk = useVttStore.getState().gameClock;
+    if (
+      !freeEditAllowed &&
+      clk?.lastLongRestMinute !== undefined &&
+      clk.totalMinutes - clk.lastLongRestMinute < 24 * 60
+    ) {
+      const remHrs = Math.ceil((24 * 60 - (clk.totalMinutes - clk.lastLongRestMinute)) / 60);
+      pushToast(`⏳ 距离上次长休不足 24 小时（还需约 ${remHrs} 小时）；若 DM 允许推进时间请告知 DM`, 'warn');
+    }
 
     if (character.wildShapeForm) {
       const myCmbId = combat.combatants.find(
@@ -518,11 +567,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     }
 
     updateCharacter((prev) => {
-      const resetSlots = { ...prev.spellSlots };
-      for (const lvl of SPELL_LEVELS) {
-        resetSlots[lvl] = { ...resetSlots[lvl], used: 0 };
-      }
-      const nextExhaustion = Math.max(0, (prev.exhaustion || 0) - 1);
+      const rested = applyLongRest5e(prev).nextCharacter;
       const nextInventory = (prev.inventory || []).map((item) => {
         if (!item.charges) return item;
         let recovered = item.charges.max - item.charges.current;
@@ -542,24 +587,8 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         };
       });
       return {
-        ...prev,
-        hp: { current: prev.hp.max, max: prev.hp.max, temp: 0 },
-        hitDice: { ...prev.hitDice, current: nextHitDice },
-        spellSlots: resetSlots,
-        pactSlots: { ...prev.pactSlots, used: 0 },
-        resources: prev.resources.map((r) => ({ ...r, current: r.max })),
+        ...rested,
         inventory: nextInventory,
-        arcaneRecoveryUsed: false,
-        deathSaves: { successes: 0, failures: 0, stable: false },
-        relentlessEnduranceUsed: false,
-        exhaustion: nextExhaustion,
-        wildShapeForm: null,
-        tempAcBonus: 0,
-        concentrating: false,
-        concentrationSpell: '',
-        conditions: (prev.conditions || []).filter(
-          (c) => c !== '专注' && c !== '昏迷' && (nextExhaustion > 0 || c !== '力竭')
-        ),
       };
     });
 
@@ -586,9 +615,15 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
     let baseDice = isCrit
       ? doubleDamageDiceExpression(profile.effectiveDamageDiceExpr)
       : profile.effectiveDamageDiceExpr;
-    if (isCrit && atk.attackType === 'melee' && racialPassives.savageAttacks) {
+    if (isCrit && atk.attackType === 'melee') {
       const extraDie = extractSingleWeaponDie5e(profile.effectiveDamageDiceExpr);
-      if (extraDie) baseDice = `${baseDice}+${extraDie}`;
+      if (extraDie) {
+        const extraCount =
+          (racialPassives.savageAttacks ? 1 : 0) + getBrutalCriticalExtraDice5e(character);
+        for (let k = 0; k < extraCount; k++) {
+          baseDice = `${baseDice}+${extraDie}`;
+        }
+      }
     }
     let totalMod = profile.effectiveDamageBonus;
     if (
@@ -724,6 +759,7 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         targetName: primaryTarget?.name,
         outcome,
         rollTotal: entry.roll.total,
+        attackBonus: bonus,
         isCrit,
         isAutoCrit: outcome === 'hit' && condEval.autoCritOnHit,
         damageExpr: getDamageFormula(atk, false),
@@ -750,19 +786,27 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
   };
 
   const handleRollAttackDamage = async (atk: CharacterAttack) => {
-    const isCrit = Boolean(critAttackIds[atk.id]);
+    const matchedPending =
+      pendingHitAttack?.attackId === atk.id && pendingHitAttack.outcome !== 'miss'
+        ? pendingHitAttack
+        : null;
+    const isCrit = Boolean(
+      critAttackIds[atk.id] || matchedPending?.isCrit || matchedPending?.isAutoCrit
+    );
     const profile = resolveWeaponAttackProfile5e(character, atk);
     let expr = getDamageFormula(atk, isCrit);
-    const useAbsorb = Boolean(absorbElementsCharge && atk.attackType === 'melee');
-    if (useAbsorb && absorbElementsCharge) {
-      const bonusDice = isCrit
-        ? doubleDamageDiceExpression(absorbElementsCharge.extraDice)
-        : absorbElementsCharge.extraDice;
-      expr = `${expr}+${bonusDice}`;
+    const riderExpr = matchedPending?.riderExtraDice
+      ? isCrit
+        ? doubleDamageDiceExpression(matchedPending.riderExtraDice)
+        : matchedPending.riderExtraDice
+      : '';
+    if (riderExpr) {
+      expr = `${expr}+${riderExpr}`;
     }
+
     await rollDice({
       expression: expr,
-      label: `${atk.name} · ${isCrit ? '重击' : ''}${atk.damageType}伤害${useAbsorb && absorbElementsCharge ? ` (+吸收元素 ${absorbElementsCharge.damageType})` : ''}`,
+      label: `${atk.name}${matchedPending?.riderLabel ? ` + ${matchedPending.riderLabel}` : ''} · ${isCrit ? '重击' : ''}${atk.damageType}伤害`,
       advantage: 'normal',
       senderOverride: character.name,
       consumeInspiration: false,
@@ -772,15 +816,83 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
         attackIsMelee: atk.attackType === 'melee',
         attackIsRanged: atk.attackType === 'ranged',
         gwfReroll12: profile.gwfEligible || undefined,
-        isMagicalOrSilvered: isAttackMagicalOrSilvered5e(atk.name, atk.damageType) || undefined,
+        isMagicalOrSilvered:
+          isAttackMagicalOrSilvered5e(atk.name, atk.damageType, character) || undefined,
         targetCombatantId: selectedTargetId || undefined,
         applyEffect: selectedTargetId ? 'damage' : undefined,
         damageType: atk.damageType,
       },
     });
-    if (useAbsorb) {
+
+    if (matchedPending?.riderLabel?.includes('偷袭')) {
+      useVttStore.getState().setSneakAttackUsedThisTurn(true);
+    }
+
+    // Roll typed riders (Divine Smite / Hex) separately with their own damageType!
+    if (matchedPending?.typedRiders?.length) {
+      for (const tr of matchedPending.typedRiders) {
+        const trExpr = isCrit ? doubleDamageDiceExpression(tr.diceExpr) : tr.diceExpr;
+        await rollDice({
+          expression: trExpr,
+          label: `${atk.name} · ${tr.label} · ${isCrit ? '重击' : ''}${tr.damageType}伤害`,
+          advantage: 'normal',
+          senderOverride: character.name,
+          consumeInspiration: false,
+          meta: {
+            isCritDamage: isCrit,
+            attackerCombatantId: myPcCombatant?.id,
+            targetCombatantId: selectedTargetId || undefined,
+            applyEffect: selectedTargetId ? 'damage' : undefined,
+            damageType: tr.damageType,
+            isMagicalOrSilvered: true,
+          },
+        });
+      }
+    }
+
+    // Roll Absorb Elements separately with its own elemental damageType!
+    const useAbsorb = Boolean(absorbElementsCharge && atk.attackType === 'melee');
+    if (useAbsorb && absorbElementsCharge) {
+      const bonusDice = isCrit
+        ? doubleDamageDiceExpression(absorbElementsCharge.extraDice)
+        : absorbElementsCharge.extraDice;
+      await rollDice({
+        expression: bonusDice,
+        label: `吸收元素附魔 · ${isCrit ? '重击' : ''}${absorbElementsCharge.damageType}伤害`,
+        advantage: 'normal',
+        senderOverride: character.name,
+        consumeInspiration: false,
+        meta: {
+          isCritDamage: isCrit,
+          attackerCombatantId: myPcCombatant?.id,
+          targetCombatantId: selectedTargetId || undefined,
+          applyEffect: selectedTargetId ? 'damage' : undefined,
+          damageType: absorbElementsCharge.damageType,
+          isMagicalOrSilvered: true,
+        },
+      });
       setAbsorbElementsCharge(null);
     }
+
+    // Paladin Lv.11 Improved Divine Smite (+1d8 Radiant on every melee weapon hit)
+    if (atk.attackType === 'melee' && hasImprovedDivineSmite5e(character)) {
+      await rollDice({
+        expression: isCrit ? '2d8' : '1d8',
+        label: `精通至圣斩 · ${isCrit ? '重击' : ''}光耀伤害`,
+        advantage: 'normal',
+        senderOverride: character.name,
+        consumeInspiration: false,
+        meta: {
+          isCritDamage: isCrit,
+          attackerCombatantId: myPcCombatant?.id,
+          targetCombatantId: selectedTargetId || undefined,
+          applyEffect: selectedTargetId ? 'damage' : undefined,
+          damageType: '光耀',
+          isMagicalOrSilvered: true,
+        },
+      });
+    }
+
     if (isCrit) {
       setCritAttack(atk.id, false);
     }
@@ -837,12 +949,26 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
       return;
     }
     try {
-      const parsed = JSON.parse(await file.text()) as CharacterSheet;
-      if (!parsed.abilities || !parsed.hp) throw new Error('缺少人物卡关键字段');
-      replaceCharacter(parsed);
-      pushToast(`已导入人物卡：${parsed.name}`, 'gold');
-    } catch {
-      pushToast('人物卡 JSON 解析失败', 'error');
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (!parsed || typeof parsed !== 'object') throw new Error('无效 JSON 对象');
+      const rawObj = parsed as Partial<CharacterSheet>;
+      if (!rawObj.abilities && !rawObj.hp && !rawObj.name) {
+        throw new Error('缺少人物卡关键字段');
+      }
+      const clean = sanitizeCharacterSheet5e(parsed, rawObj.name || '冒险者');
+      if (characterBuilt) {
+        const ok = await requestConfirm({
+          title: '覆盖当前人物卡？',
+          message: `确定要用导入的【${clean.name}（Lv.${clean.level} ${clean.className}）】覆盖当前角色【${character.name}】吗？建议先导出当前角色备份。`,
+          confirmLabel: '确认覆盖导入',
+          tone: 'danger',
+        });
+        if (!ok) return;
+      }
+      replaceCharacter(clean);
+      pushToast(`已导入人物卡：${clean.name}`, 'gold');
+    } catch (err) {
+      pushToast(err instanceof Error ? `人物卡 JSON 解析失败：${err.message}` : '人物卡 JSON 解析失败', 'error');
     }
   };
 
@@ -1069,6 +1195,30 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                 {freeEditAllowed ? '🔓 已授权自由 DIY' : '🔒 5e 规则模式'}
               </span>
             </RichTooltip>
+            <span
+              title={
+                saveStatus === 'error'
+                  ? '本地存储配额不足，请及时导出 JSON 备份！'
+                  : saveStatus === 'saving'
+                    ? '正在自动保存并同步角色卡…'
+                    : '角色卡已自动保存至本地缓存'
+              }
+              className={`inline-flex items-center gap-1 rounded-xl border px-2 py-1 text-[10px] font-semibold ${
+                saveStatus === 'error'
+                  ? 'border-rose-500/60 bg-crimson-950/60 text-rose-200'
+                  : saveStatus === 'saving'
+                    ? 'border-amber-500/50 bg-amber-950/40 text-amber-200'
+                    : 'border-obsidian-700/80 bg-obsidian-950 text-slate-400'
+              }`}
+            >
+              {saveStatus === 'error'
+                ? '⚠️ 保存失败'
+                : saveStatus === 'saving'
+                  ? '⏳ 保存中…'
+                  : lastSavedAt
+                    ? `✓ 已保存 ${new Date(lastSavedAt).toTimeString().slice(0, 5)}`
+                    : '✓ 自动保存'}
+            </span>
           </div>
 
           <div ref={sheetMoreRef} className="relative flex flex-wrap items-center gap-1.5">
@@ -1528,6 +1678,24 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                     <ArrowUpCircle className="h-3.5 w-3.5" />
                     {myLevelUpQuota > 0 ? `升级 (${myLevelUpQuota})` : '升级'}
                   </button>
+                  {lastPreLevelUpSnapshot && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await requestConfirm({
+                          title: `撤销升级（回退至 Lv.${lastPreLevelUpSnapshot.level}）？`,
+                          message: `将恢复升级前的角色卡完整快照（含 HP、属性、专长、法术与职业资源），并尝试返还刚才消耗的 1 次升级额度。`,
+                          confirmLabel: '确认撤销升级',
+                          tone: 'danger',
+                        });
+                        if (ok) await undoLastLevelUp();
+                      }}
+                      title={`撤销刚才的升级，回退至 Lv.${lastPreLevelUpSnapshot.level} 快照`}
+                      className="rounded-lg border border-amber-500/45 bg-amber-500/15 px-2 py-1.5 text-[11px] font-bold text-amber-200 transition hover:bg-amber-500/25"
+                    >
+                      ↩️ 撤销
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -2093,38 +2261,27 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   onClick={() => {
                     const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                     const conds = character.conditions || [];
-                    const exh = getExhaustionEffects5e(character.exhaustion);
                     const armorPen = evaluateArmorProficiencyPenalty5e(character);
+                    const encPen = computeEncumbrancePenalty5e(character, houseRules.encumbranceSpeedPenalty);
                     const joat = hasJackOfAllTrades ? Math.floor(pb / 2) : 0;
-                    const rageStrAdv = ab.key === 'str' && conds.includes('狂暴');
-                    const armorDisadv =
-                      armorPen.strDexDisadvantage && (ab.key === 'str' || ab.key === 'dex');
-                    const hasDisadv =
-                      conds.includes('中毒') ||
-                      conds.includes('恐慌') ||
-                      exh.abilityCheckDisadv ||
-                      armorDisadv;
-                    const advMode =
-                      rageStrAdv && hasDisadv
-                        ? 'normal'
-                        : rageStrAdv
-                          ? 'advantage'
-                          : hasDisadv
-                            ? 'disadvantage'
-                            : undefined;
+                    const chkEval = evaluateAbilityCheckModifiers5e({
+                      ability: ab.key,
+                      conditions: conds,
+                      exhaustion: character.exhaustion,
+                      unproficientArmor: armorPen.strDexDisadvantage,
+                      encumbranceDisadvantage: encPen.physicalDisadvantage,
+                      isRageStr: ab.key === 'str' && conds.includes('狂暴'),
+                    });
                     const lbls = [
                       ...cb.checkLabels,
                       joat > 0 ? `万事通 +${joat}` : '',
-                      rageStrAdv ? '狂暴力量优势' : '',
-                      armorDisadv ? '未熟练护甲劣势' : '',
-                      conds.includes('中毒') || conds.includes('恐慌') || exh.abilityCheckDisadv
-                        ? '状态/力竭劣势'
-                        : '',
+                      ...chkEval.advReasons,
+                      ...chkEval.disReasons,
                     ].filter(Boolean);
                     rollDice({
                       expression: `1d20${formatSigned(mod + joat)}${cb.checkExprSuffix}`,
                       label: `${ab.label}属性检定${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
-                      advantage: advMode,
+                      advantage: chkEval.mode !== 'normal' ? chkEval.mode : undefined,
                       senderOverride: character.name,
                     });
                   }}
@@ -2138,38 +2295,27 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   onClick={() => {
                     const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
                     const conds = character.conditions || [];
-                    const exh = getExhaustionEffects5e(character.exhaustion);
                     const armorPen = evaluateArmorProficiencyPenalty5e(character);
+                    const encPen = computeEncumbrancePenalty5e(character, houseRules.encumbranceSpeedPenalty);
                     const joat = hasJackOfAllTrades ? Math.floor(pb / 2) : 0;
-                    const rageStrAdv = ab.key === 'str' && conds.includes('狂暴');
-                    const armorDisadv =
-                      armorPen.strDexDisadvantage && (ab.key === 'str' || ab.key === 'dex');
-                    const hasDisadv =
-                      conds.includes('中毒') ||
-                      conds.includes('恐慌') ||
-                      exh.abilityCheckDisadv ||
-                      armorDisadv;
-                    const advMode =
-                      rageStrAdv && hasDisadv
-                        ? 'normal'
-                        : rageStrAdv
-                          ? 'advantage'
-                          : hasDisadv
-                            ? 'disadvantage'
-                            : undefined;
+                    const chkEval = evaluateAbilityCheckModifiers5e({
+                      ability: ab.key,
+                      conditions: conds,
+                      exhaustion: character.exhaustion,
+                      unproficientArmor: armorPen.strDexDisadvantage,
+                      encumbranceDisadvantage: encPen.physicalDisadvantage,
+                      isRageStr: ab.key === 'str' && conds.includes('狂暴'),
+                    });
                     const lbls = [
                       ...cb.checkLabels,
                       joat > 0 ? `万事通 +${joat}` : '',
-                      rageStrAdv ? '狂暴力量优势' : '',
-                      armorDisadv ? '未熟练护甲劣势' : '',
-                      conds.includes('中毒') || conds.includes('恐慌') || exh.abilityCheckDisadv
-                        ? '状态/力竭劣势'
-                        : '',
+                      ...chkEval.advReasons,
+                      ...chkEval.disReasons,
                     ].filter(Boolean);
                     rollDice({
                       expression: `1d20${formatSigned(mod + joat)}${cb.checkExprSuffix}`,
                       label: `${ab.label}属性检定${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
-                      advantage: advMode,
+                      advantage: chkEval.mode !== 'normal' ? chkEval.mode : undefined,
                       senderOverride: character.name,
                     });
                   }}
@@ -2185,10 +2331,30 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                   title={freeEditAllowed ? '自由修改属性值' : '5e 规则模式下请通过「车卡向导」或「升级 ASI」调整六维属性'}
                   value={score}
                   onChange={(e) =>
-                    updateCharacter((p) => ({
-                      ...p,
-                      abilities: { ...p.abilities, [ab.key]: Number(e.target.value) || 10 },
-                    }))
+                    updateCharacter((p) => {
+                      const nextScore = Math.max(1, Math.min(30, Number(e.target.value) || 10));
+                      const nextAb = { ...p.abilities, [ab.key]: nextScore };
+                      const prevDerived = computeEquipmentDerivedStats5e(p);
+                      let nextHpState = p.hp;
+                      if (ab.key === 'con' && nextScore !== p.abilities.con) {
+                        const retro = applyConChangeRetroactiveHp5e({
+                          currentMaxHp: p.hp.max,
+                          currentHp: p.hp.current,
+                          level: p.level,
+                          oldConScore: p.abilities.con,
+                          newConScore: nextScore,
+                        });
+                        nextHpState = { ...p.hp, max: retro.maxHp, current: retro.hp };
+                      }
+                      const nextDraft = { ...p, abilities: nextAb, hp: nextHpState };
+                      const nextDerived = computeEquipmentDerivedStats5e(nextDraft);
+                      const speedDelta = nextDerived.speedBonus - prevDerived.speedBonus;
+                      return {
+                        ...nextDraft,
+                        ac: nextDerived.computedAc ?? p.ac,
+                        speed: Math.max(5, p.speed + speedDelta),
+                      };
+                    })
                   }
                   className="w-12 rounded-md border border-obsidian-700 bg-obsidian-950 py-0.5 text-center font-mono text-xs text-slate-300 disabled:cursor-not-allowed disabled:opacity-70"
                 />
@@ -2281,43 +2447,40 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                           onClick={() => {
                             const bb = computeBlessBaneRollModifier5e(character.conditions);
                             const cb = evaluateCustomBuffModifiers5e(character.customBuffs);
-                            const exh = getExhaustionEffects5e(character.exhaustion);
                             const conds = character.conditions || [];
                             const armorPen = evaluateArmorProficiencyPenalty5e(character);
-                            const rageStrAdv = ab.key === 'str' && conds.includes('狂暴');
-                            const dangerSenseAdv =
-                              ab.key === 'dex' &&
-                              hasBarbarianDangerSense5e(character) &&
-                              !conds.some((c) => c === '目盲' || c === '耳聋' || c === '失能');
-                            const armorDisadv =
-                              armorPen.strDexDisadvantage &&
-                              (ab.key === 'str' || ab.key === 'dex');
-                            const hasDisadv = exh.attackSaveDisadv || armorDisadv;
-                            const hasAdv =
-                              cb.saveAdvantage === 'advantage' || rageStrAdv || dangerSenseAdv;
-                            const advMode =
-                              hasAdv && hasDisadv
-                                ? 'normal'
-                                : hasDisadv
-                                  ? 'disadvantage'
-                                  : hasAdv
-                                    ? 'advantage'
-                                    : cb.saveAdvantage || undefined;
+                            const encPen = computeEncumbrancePenalty5e(character, houseRules.encumbranceSpeedPenalty);
+                            const saveEval = evaluateSavingThrowModifiers5e({
+                              ability: ab.key,
+                              conditions: conds,
+                              exhaustion: character.exhaustion,
+                              unproficientArmor: armorPen.strDexDisadvantage,
+                              encumbranceDisadvantage: encPen.physicalDisadvantage,
+                              isBarbarianDangerSense: hasBarbarianDangerSense5e(character),
+                              isRage: conds.includes('狂暴'),
+                              userMode: cb.saveAdvantage || 'normal',
+                            });
+                            if (saveEval.autoFail) {
+                              pushToast(`⚠️ ${saveEval.autoFailReason}`, 'error');
+                              getSocket().emit('log:system-note', {
+                                title: `${ab.label}豁免（自动失败）`,
+                                content: `❌【${character.name}】${saveEval.autoFailReason}！`,
+                              });
+                              return;
+                            }
                             const slowDexPenalty =
                               ab.key === 'dex' && myPcCombatant?.slowedActive ? -2 : 0;
                             const lbls = [
                               bb.label || '',
                               ...cb.saveLabels,
-                              rageStrAdv ? '狂暴力量优势' : '',
-                              dangerSenseAdv ? '危险感应敏豁优势' : '',
-                              armorDisadv ? '未熟练护甲劣势' : '',
-                              exh.attackSaveDisadv ? '力竭 3+ 级劣势' : '',
+                              ...saveEval.advReasons,
+                              ...saveEval.disReasons,
                               slowDexPenalty < 0 ? '缓慢 -2' : '',
                             ].filter(Boolean);
                             rollDice({
                               expression: `1d20${formatSigned(bonus + slowDexPenalty)}${bb.exprSuffix}${cb.saveExprSuffix}`,
                               label: `${ab.label}豁免${lbls.length ? ` (${lbls.join(' / ')})` : ''}`,
-                              advantage: advMode,
+                              advantage: saveEval.mode !== 'normal' ? saveEval.mode : undefined,
                               senderOverride: character.name,
                             });
                           }}
@@ -3232,14 +3395,21 @@ export const CharacterSheetView: React.FC<{ compact?: boolean }> = ({ compact = 
                         {prepRule.isPreparedCaster && sp.level > 0 && (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              if (!isPrepared && !freeEditAllowed && preparedCount >= prepRule.maxPrepared) {
+                                pushToast(
+                                  `📖 已达每日法术准备上限（${preparedCount}/${prepRule.maxPrepared}），请先取消准备其他法术！`,
+                                  'warn'
+                                );
+                                return;
+                              }
                               updateCharacter((p) => ({
                                 ...p,
                                 knownSpells: (p.knownSpells || []).map((x) =>
                                   x.id === sp.id ? { ...x, prepared: !isPrepared } : x
                                 ),
-                              }))
-                            }
+                              }));
+                            }}
                             className={`rounded px-1 text-[9px] font-bold ${
                               isPrepared
                                 ? 'bg-emerald-500/25 text-emerald-300'

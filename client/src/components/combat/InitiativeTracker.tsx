@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   BookOpen,
   Crosshair,
@@ -39,6 +40,7 @@ import { FloatingPortalMenu } from '../common/FloatingPortalMenu';
 export const InitiativeTracker: React.FC = () => {
   const {
     combat,
+    battleMap,
     role,
     clientId,
     character,
@@ -52,7 +54,25 @@ export const InitiativeTracker: React.FC = () => {
     setDmOverrideTargetId,
     setDmBuffTarget,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      combat: s.combat,
+      battleMap: s.battleMap,
+      role: s.role,
+      clientId: s.clientId,
+      character: s.character,
+      characterBuilt: s.characterBuilt,
+      setActiveTab: s.setActiveTab,
+      inspectedMonsterId: s.inspectedMonsterId,
+      setInspectedMonsterId: s.setInspectedMonsterId,
+      selectedTargetIds: s.selectedTargetIds,
+      toggleSelectedTarget: s.toggleSelectedTarget,
+      setBestiaryModalOpen: s.setBestiaryModalOpen,
+      setDmOverrideTargetId: s.setDmOverrideTargetId,
+      setDmBuffTarget: s.setDmBuffTarget,
+      pushToast: s.pushToast,
+    }))
+  );
   const [conditionMenuId, setConditionMenuId] = useState<string | null>(null);
   const [actionMenuState, setActionMenuState] = useState<{
     combatantId: string;
@@ -146,7 +166,7 @@ export const InitiativeTracker: React.FC = () => {
           <Swords className="h-4 w-4 text-gold-400" />
           <span className="text-xs font-bold tracking-wide text-gold-300">先攻追踪器</span>
           <span className="rounded bg-obsidian-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-            {combat.activeTurnIndex < 0 && combat.combatants.length > 0
+            {!combat.inCombat && combat.activeTurnIndex < 0 && combat.combatants.length > 0
               ? '备战中'
               : `第 ${combat.round} 轮`}
           </span>
@@ -173,7 +193,15 @@ export const InitiativeTracker: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => socket.emit('combat:reset', { clearAll: true })}
+                onClick={async () => {
+                  const ok = await useVttStore.getState().requestConfirm({
+                    title: '清空当前战斗先攻表？',
+                    message: '此操作将移除先攻表中的全部参战单位并重置轮次，且不可撤销。',
+                    confirmLabel: '确认清空',
+                    tone: 'danger',
+                  });
+                  if (ok) socket.emit('combat:reset', { clearAll: true });
+                }}
                 title="清空战斗列表"
                 className="rounded-md border border-obsidian-700 bg-obsidian-850 p-1 text-slate-400 hover:text-rose-300"
               >
@@ -324,28 +352,62 @@ export const InitiativeTracker: React.FC = () => {
         )}
       </div>
 
-      {/* DM Dead-Monster Cleanup / All-Monsters-Dead Victory Bar */}
+      {/* DM Dead-Monster Cleanup / Batch Reveal / All-Monsters-Dead Victory Bar */}
       {role === 'DM' &&
-        combat.combatants.length > 0 &&
+        (combat.combatants.length > 0 || (battleMap?.tokens || []).some((t) => t.isHidden)) &&
         (() => {
           const monsters = combat.combatants.filter((c) => c.type === 'monster');
           const deadMonsters = monsters.filter((m) => (m.hp ?? 0) <= 0);
           const allMonstersDead = monsters.length > 0 && deadMonsters.length === monsters.length;
-          if (deadMonsters.length === 0 && combat.activeTurnIndex < 0) return null;
+          const hiddenCount = new Set([
+            ...combat.combatants.filter((c) => c.isHidden).map((c) => c.name),
+            ...(battleMap?.tokens || []).filter((t) => t.isHidden).map((t) => t.name),
+          ]).size;
+          if (deadMonsters.length === 0 && hiddenCount === 0 && combat.activeTurnIndex < 0) return null;
           return (
             <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-obsidian-700/60 bg-obsidian-950/80 px-3 py-1.5 text-[11px]">
               {allMonstersDead ? (
                 <span className="font-bold text-emerald-300">🎉 敌方已全灭！</span>
               ) : deadMonsters.length > 0 ? (
                 <span className="text-slate-400">阵亡尸体：{deadMonsters.length}</span>
+              ) : hiddenCount > 0 ? (
+                <span className="text-purple-300">隐藏单位：{hiddenCount}</span>
               ) : (
                 <span className="text-slate-500">战斗进行中</span>
               )}
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                {hiddenCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      socket.emit(
+                        'combat:reveal-all-hidden',
+                        {},
+                        (res?: { ok: boolean; revealedCount: number }) => {
+                          if (res?.ok && res.revealedCount > 0) {
+                            pushToast(`👁️ 已一键显形 ${res.revealedCount} 个隐藏单位！`, 'gold');
+                          }
+                        }
+                      )
+                    }
+                    title="一键显形当前地图与先攻表中的所有隐藏怪物/NPC"
+                    className="rounded-md border border-purple-400/50 bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-200 hover:bg-purple-500/35"
+                  >
+                    👁️ 显形全部 ({hiddenCount})
+                  </button>
+                )}
                 {deadMonsters.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => socket.emit('combat:clear-dead-monsters', { removeTokens: true })}
+                    onClick={async () => {
+                      const ok = await useVttStore.getState().requestConfirm({
+                        title: `清理 ${deadMonsters.length} 名已阵亡怪物？`,
+                        message: '将从先攻表与战棋地图中移除所有 0 HP 阵亡怪物，确认继续吗？',
+                        confirmLabel: '确认清理',
+                        tone: 'danger',
+                      });
+                      if (ok) socket.emit('combat:clear-dead-monsters', { removeTokens: true });
+                    }}
                     className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/30"
                   >
                     🧹 清理尸体
@@ -354,7 +416,17 @@ export const InitiativeTracker: React.FC = () => {
                 {combat.activeTurnIndex >= 0 && (
                   <button
                     type="button"
-                    onClick={() => socket.emit('combat:end-combat', { removeDeadTokens: true })}
+                    onClick={async () => {
+                      const ok = await useVttStore.getState().requestConfirm({
+                        title: '结束当前战斗？',
+                        message: '将清空先攻表、退出战斗模式并清理地图上的阵亡怪物棋子，确认结束战斗吗？',
+                        confirmLabel: '确认结束战斗',
+                        tone: 'danger',
+                      });
+                      if (ok) {
+                        socket.emit('combat:end-combat', { removeDeadTokens: true });
+                      }
+                    }}
                     className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/30"
                   >
                     🏁 结束战斗
@@ -407,15 +479,34 @@ export const InitiativeTracker: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1">
                       {isCombatantHostileToParty(c) && <Skull className="h-3 w-3 shrink-0 text-rose-400" />}
-                      <span
-                        className={`truncate text-xs font-bold ${
-                          c.type !== 'pc' && (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0))
-                            ? 'text-slate-500 line-through'
-                            : 'text-slate-100'
-                        }`}
-                      >
-                        {c.name}
-                      </span>
+                      {role === 'DM' && c.type !== 'pc' ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id)
+                          }
+                          title="点击直接切换查阅该怪物/NPC 数据卡与动作面板"
+                          className={`truncate text-left text-xs font-bold transition hover:text-gold-300 ${
+                            inspectedMonsterId === c.id
+                              ? 'text-gold-300 underline decoration-gold-400/70'
+                              : c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0)
+                                ? 'text-slate-500 line-through'
+                                : 'text-slate-100'
+                          }`}
+                        >
+                          {c.name}
+                        </button>
+                      ) : (
+                        <span
+                          className={`truncate text-xs font-bold ${
+                            c.type !== 'pc' && (c.healthTier === 'dead' || (c.hp !== undefined && c.hp <= 0))
+                              ? 'text-slate-500 line-through'
+                              : 'text-slate-100'
+                          }`}
+                        >
+                          {c.name}
+                        </span>
+                      )}
                       {(c.type !== 'pc' || effFaction !== 'ally') && (
                         <span
                           title={`当前阵营：${factionMeta.label}${c.factionGroup ? `（${c.factionGroup}）` : ''}`}
@@ -468,12 +559,19 @@ export const InitiativeTracker: React.FC = () => {
                         </span>
                       )}
                       {role === 'DM' && c.isHidden && (
-                        <span
-                          title="当前对玩家隐藏（先攻表与地图均不可见），点击右侧眼睛按钮可一键显形"
-                          className="rounded border border-purple-500/50 bg-purple-950/75 px-1 py-0.5 text-[9px] font-bold text-purple-200"
+                        <button
+                          type="button"
+                          onClick={() =>
+                            socket.emit('combat:update-combatant', {
+                              combatantId: c.id,
+                              patch: { isHidden: false },
+                            })
+                          }
+                          title="点击立即对所有玩家显形（同步显形地图棋子）"
+                          className="rounded border border-purple-500/60 bg-purple-950/80 px-1 py-0.5 text-[9px] font-bold text-purple-200 transition hover:border-emerald-400 hover:bg-emerald-900/60 hover:text-emerald-200"
                         >
-                          隐藏中
-                        </span>
+                          👁️ 隐藏中
+                        </button>
                       )}
                       {c.cover && c.cover !== 'none' && (
                         <span
@@ -511,6 +609,26 @@ export const InitiativeTracker: React.FC = () => {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {role === 'DM' && c.type !== 'pc' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setInspectedMonsterId(inspectedMonsterId === c.id ? null : c.id)
+                      }
+                      title={
+                        inspectedMonsterId === c.id
+                          ? '关闭怪物数据卡查阅'
+                          : '一键查看怪物/NPC 数据卡与动作面板'
+                      }
+                      className={`rounded p-1 transition ${
+                        inspectedMonsterId === c.id
+                          ? 'bg-crimson-700 text-rose-100 ring-1 ring-rose-300'
+                          : 'text-slate-400 hover:bg-obsidian-700 hover:text-rose-300'
+                      }`}
+                    >
+                      <BookOpen className="h-3 w-3" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => toggleSelectedTarget(c.id, e.shiftKey)}
@@ -694,9 +812,15 @@ export const InitiativeTracker: React.FC = () => {
                         <div className="my-1 border-t border-obsidian-800" />
                         <button
                           type="button"
-                          onClick={() => {
-                            socket.emit('combat:remove-combatant', { combatantId: c.id });
+                          onClick={async () => {
                             setActionMenuState(null);
+                            const ok = await useVttStore.getState().requestConfirm({
+                              title: `移出先攻表【${c.name}】？`,
+                              message: `确定要将【${c.name}】从当前先攻战斗列表中移除吗？`,
+                              confirmLabel: '确认移除',
+                              tone: 'danger',
+                            });
+                            if (ok) socket.emit('combat:remove-combatant', { combatantId: c.id });
                           }}
                           className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-crimson-900/40"
                         >

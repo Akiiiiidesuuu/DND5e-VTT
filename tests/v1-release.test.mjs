@@ -102,6 +102,12 @@ try {
   dmSock.on('combat:updated', ({ combat }) => { if (dmState) dmState.combat = combat; });
   plSock.on('combat:updated', ({ combat }) => { if (plState) plState.combat = combat; });
   dmSock.on('map:updated', ({ map }) => { if (dmState) dmState.battleMap = map; });
+  dmSock.on('map:patched', ({ patch }) => {
+    if (dmState && patch) {
+      assert.equal(patch.imageUrl, undefined, 'Delta map:patched must never re-send imageUrl');
+      dmState.battleMap = { ...dmState.battleMap, ...patch };
+    }
+  });
   dmSock.on('token:upserted', ({ token }) => {
     if (dmState && token && !dmState.battleMap.tokens.some((t) => t.id === token.id)) {
       dmState.battleMap.tokens.push(token);
@@ -111,8 +117,9 @@ try {
   dmSock.on('dm:neutral-provoked', ({ prompt }) => { if (prompt) dmProvocations.push(prompt); });
 
   let roomCode = '';
+  let dmSessionToken = '';
 
-  await test('2. DM Anti-Spoiler Lock, Room Passcode & Co-DM Passcode Enforcement', async () => {
+  await test('2. DM Anti-Spoiler Lock, SessionToken Anti-Hijack, Room Passcode & Co-DM Passcode Enforcement', async () => {
     const created = await emitAck(dmSock, 'room:create', {
       nickname: '房主DM',
       role: 'DM',
@@ -121,6 +128,8 @@ try {
       dmPasscode: 'codm99',
     });
     assert.equal(created.ok, true);
+    assert.ok(created.sessionToken, 'Server must issue opaque sessionToken on room:create');
+    dmSessionToken = created.sessionToken;
     dmState = created.state;
     roomCode = created.state.roomCode;
     assert.equal(dmState.security.dmLocked, true);
@@ -137,7 +146,7 @@ try {
     assert.equal(badRoom.ok, false);
     assert.equal(badRoom.needRoomPasscode, true);
 
-    // Correct room passcode joins as PL & strips passcode strings!
+    // Correct room passcode joins as PL & strips passcode strings & socketId!
     const okPl = await emitAck(plSock, 'room:join', {
       roomCode,
       nickname: '玩家甲',
@@ -151,7 +160,18 @@ try {
     assert.equal(plState.security.roomPasscode, undefined, 'PL view must never expose roomPasscode string');
     assert.equal(plState.security.dmPasscode, undefined, 'PL view must never expose dmPasscode string');
 
-    // Intruder trying to spoof DM without dmPasscode is rejected!
+    // Intruder trying to HIJACK DM by spoofing leaked clientId: 'dm-owner' WITHOUT sessionToken MUST BE REJECTED!
+    const hijackDm = await emitAck(intruderSock, 'room:join', {
+      roomCode,
+      nickname: '劫持者',
+      role: 'DM',
+      clientId: 'dm-owner',
+      roomPasscode: 'dragon42',
+    });
+    assert.equal(hijackDm.ok, false, 'Spoofing DM clientId without sessionToken must be rejected');
+    assert.equal(hijackDm.needDmPasscode, true);
+
+    // Intruder trying to spoof DM with a new clientId without dmPasscode is rejected!
     const badDm = await emitAck(intruderSock, 'room:join', {
       roomCode,
       nickname: '窥屏者',
@@ -239,13 +259,66 @@ try {
     });
     assert.equal(okMount.ok, true, 'PL owning Warhorse item CAN spawn mount token');
 
-    // Add persistent wall for restart recovery test
+    // Verify Neutral NPC is sanitized on PL view (no exact HP/AC/statBlock leak!)
+    const plGuard = plState.combat.combatants.find((c) => c.name === '中立守卫');
+    assert.ok(plGuard, 'Neutral NPC visible to PL');
+    assert.equal(plGuard.hp, undefined, 'Neutral NPC must not leak exact HP to PL');
+    assert.equal(plGuard.ac, undefined, 'Neutral NPC must not leak exact AC to PL');
+    assert.equal(plGuard.statBlock, undefined, 'Neutral NPC must not leak statBlock to PL');
+
+    // Verify PL cannot trigger boss reaction or cast polymorph / dispel / use-item as boss!
+    const illegalRx = await emitAck(plSock, 'combat:resolve-reaction-spell', {
+      spellKind: 'monster_parry',
+      casterCombatantId: boss.id,
+      casterName: boss.name,
+      castLevel: 1,
+    });
+    assert.equal(illegalRx.ok, false, 'PL must not be able to trigger monster reaction');
+
+    const illegalPoly = await emitAck(plSock, 'combat:cast-polymorph', {
+      casterCombatantId: boss.id,
+      casterName: boss.name,
+      targetCombatantId: pcCmb.id,
+      beastForm: { beastId: 'sheep', name: '绵羊', cr: '0', hp: 1, maxHp: 1, ac: 10, speed: 20, sizeInCells: 1, abilities: { str: 2, dex: 10, con: 10, int: 2, wis: 10, cha: 5 }, traits: [], actions: [] },
+    });
+    assert.equal(illegalPoly.ok, false, 'PL must not cast polymorph using monster casterCombatantId');
+
+    const illegalDispel = await emitAck(plSock, 'combat:cast-dispel-magic', {
+      casterCombatantId: boss.id,
+      casterName: boss.name,
+      targetCombatantId: pcCmb.id,
+      castLevel: 5,
+      spellAbilityMod: 5,
+    });
+    assert.equal(illegalDispel.ok, false, 'PL must not cast dispel magic using monster casterCombatantId');
+
+    const illegalItem = await emitAck(plSock, 'combat:use-item', {
+      actorCombatantId: boss.id,
+      actorName: boss.name,
+      itemName: '盗用怪物药水',
+      effectType: 'heal',
+      diceExpr: '2d4+2',
+      targetCombatantId: pcCmb.id,
+    });
+    assert.equal(illegalItem.ok, false, 'PL must not use item on behalf of non-owned actorCombatantId');
+
+    // Verify invalid dice formula does NOT crash server!
+    const badDice = await emitAck(plSock, 'combat:use-item', {
+      itemName: '损坏药水',
+      effectType: 'heal',
+      diceExpr: 'INVALID_FORMULA!!!',
+      targetCombatantId: pcCmb.id,
+    });
+    assert.equal(badDice.ok, false, 'Invalid dice formula safely caught by socket wrapper');
+
+    // Add persistent wall + closed secret door (verify secret door masked as wall on PL!)
     await emitAck(dmSock, 'map:add-wall', { x1: 128, y1: 128, x2: 256, y2: 128, kind: 'door' });
+    await emitAck(dmSock, 'map:add-wall', { x1: 256, y1: 128, x2: 384, y2: 128, kind: 'secret_door' });
     // Wait for debounced disk write (1200ms)
     await sleep(1500);
   });
 
-  await test('4. Disk Auto-Persistence Survives Server Restart', async () => {
+  await test('4. Disk Auto-Persistence Survives Server Restart (with SessionToken & Secret Door Masking)', async () => {
     const persistedFile = path.join(tmpDataDir, `${roomCode}.json`);
     assert.equal(fs.existsSync(persistedFile), true, 'Room JSON persisted to disk');
 
@@ -261,18 +334,42 @@ try {
     await waitForHealth();
 
     const reconnectDm = createClient(SERVER_URL, { transports: ['websocket'] });
-    await new Promise((r) => reconnectDm.once('connect', r));
+    const reconnectPl = createClient(SERVER_URL, { transports: ['websocket'] });
+    await Promise.all([
+      new Promise((r) => reconnectDm.once('connect', r)),
+      new Promise((r) => reconnectPl.once('connect', r)),
+    ]);
     const rejoin = await emitAck(reconnectDm, 'room:join', {
       roomCode,
       nickname: '房主DM',
       role: 'DM',
       clientId: 'dm-owner',
+      sessionToken: dmSessionToken,
     });
-    reconnectDm.disconnect();
+    const rejoinPl = await emitAck(reconnectPl, 'room:join', {
+      roomCode,
+      nickname: '玩家甲',
+      role: 'PL',
+      clientId: 'pl-1',
+      roomPasscode: 'dragon42',
+    });
 
-    assert.equal(rejoin.ok, true, 'Persisted room restored after server restart');
+    assert.equal(rejoin.ok, true, 'Persisted room restored after server restart with valid sessionToken');
     assert.ok(rejoin.state.combat.combatants.some((c) => c.name === '强盗首领'), 'Combatant restored');
     assert.ok((rejoin.state.battleMap.walls || []).some((w) => w.kind === 'door'), 'Map door wall restored');
+    assert.equal(rejoinPl.ok, true);
+    const plWalls = rejoinPl.state.battleMap.walls || [];
+    assert.equal(plWalls.some((w) => w.kind === 'secret_door'), false, 'PL must never see secret_door kind');
+    assert.ok(plWalls.some((w) => w.kind === 'wall' && w.x1 === 256), 'Closed secret_door must be disguised as solid wall for PL');
+
+    // Verify malformed partial snapshot does NOT crash server!
+    const badSnap = await emitAck(reconnectDm, 'room:import-snapshot', { snapshot: { battleMap: {}, combat: {} } });
+    assert.equal(badSnap.ok, true, 'Malformed partial snapshot safely normalized without crashing');
+    const healthAfter = await fetch(`${SERVER_URL}/api/health`);
+    assert.equal(healthAfter.ok, true, 'Server remains healthy after malformed snapshot');
+
+    reconnectDm.disconnect();
+    reconnectPl.disconnect();
   });
 } finally {
   dmSock?.disconnect();

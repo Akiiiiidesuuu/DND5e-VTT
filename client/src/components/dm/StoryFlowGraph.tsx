@@ -225,16 +225,20 @@ export const StoryFlowGraph: React.FC<Props> = ({
     return { nodes: computedNodes, edges: computedEdges };
   }, [scenes, selectedSceneId, activeSceneId, matchSet, hasActiveSearch, onToggleComplete]);
 
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+
   useEffect(() => {
     if (!focusTrigger || !selectedSceneId || !rfRef.current) return;
-    const node = nodes.find((n) => n.id === selectedSceneId);
+    const node = nodesRef.current.find((n) => n.id === selectedSceneId);
     if (node) {
       rfRef.current.setCenter(node.position.x + 112, node.position.y + 52, {
         zoom: 1,
         duration: 320,
       });
     }
-  }, [focusTrigger, selectedSceneId, nodes]);
+    // Only re-center when DM explicitly triggers focus/search/history navigation — never hijack on background store updates!
+  }, [focusTrigger, selectedSceneId]);
 
   return (
     <div className="h-full w-full">

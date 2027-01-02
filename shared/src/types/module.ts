@@ -64,6 +64,8 @@ export interface ModuleEntity {
 }
 
 export interface ModulePackage {
+  /** Schema version for backwards-compatible module migration (current: 2) */
+  schemaVersion?: number;
   meta: ModuleMeta;
   scenes: ModuleScene[];
   maps: ModuleMap[];

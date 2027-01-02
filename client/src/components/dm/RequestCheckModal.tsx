@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { BellRing, Check, Dices, EyeOff, Users, X } from 'lucide-react';
 import {
   ABILITY_LIST,
@@ -14,7 +15,15 @@ import { useVttStore } from '../../stores/useVttStore';
 
 export const RequestCheckModal: React.FC = () => {
   const { requestCheckModalOpen, setRequestCheckModalOpen, members, role, pushToast } =
-    useVttStore();
+    useVttStore(
+      useShallow((s) => ({
+        requestCheckModalOpen: s.requestCheckModalOpen,
+        setRequestCheckModalOpen: s.setRequestCheckModalOpen,
+        members: s.members,
+        role: s.role,
+        pushToast: s.pushToast,
+      }))
+    );
 
   const [targetMode, setTargetMode] = useState<'all' | 'specific'>('all');
   const [selectedClientIds, setSelectedClientIds] = useState<string[]>([]);

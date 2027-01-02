@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { ArrowUpCircle, Download, KeyRound, Lock, Settings, ShieldCheck, Unlock, Upload, Users, X } from 'lucide-react';
 import type { RoomSnapshotExport } from '@dnd-vtt/shared';
 import { getSocket } from '../../stores/socket';
@@ -17,7 +18,20 @@ export const RoomSettingsModal: React.FC = () => {
     roomSettingsOpen,
     setRoomSettingsOpen,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      roomCode: s.roomCode,
+      role: s.role,
+      members: s.members,
+      houseRules: s.houseRules,
+      updateHouseRules: s.updateHouseRules,
+      roomSecurity: s.roomSecurity,
+      updateRoomSecurity: s.updateRoomSecurity,
+      roomSettingsOpen: s.roomSettingsOpen,
+      setRoomSettingsOpen: s.setRoomSettingsOpen,
+      pushToast: s.pushToast,
+    }))
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [roomPassInput, setRoomPassInput] = useState(roomSecurity?.roomPasscode || '');
   const [dmPassInput, setDmPassInput] = useState(roomSecurity?.dmPasscode || '');
@@ -45,7 +59,7 @@ export const RoomSettingsModal: React.FC = () => {
       (res: { ok: boolean; snapshot?: RoomSnapshotExport; error?: string }) => {
         if (res?.ok && res.snapshot) {
           downloadJsonFile(res.snapshot, `dnd5e-room-${roomCode}-${Date.now()}.json`);
-          pushToast('整房状态（地图/先攻/日志/模组）已导出为 JSON', 'gold');
+          pushToast('完整跑团快照（含地图/各场景迷雾/先攻/全体玩家角色卡/日志/模组）已导出', 'gold');
         } else {
           pushToast(res?.error || '导出失败', 'error');
         }
@@ -60,6 +74,21 @@ export const RoomSettingsModal: React.FC = () => {
     try {
       const text = await file.text();
       const snapshot = JSON.parse(text) as Partial<RoomSnapshotExport>;
+      if (
+        !snapshot ||
+        typeof snapshot !== 'object' ||
+        (!snapshot.battleMap && !snapshot.combat && !snapshot.module)
+      ) {
+        pushToast('该文件不是有效的整房状态存档（缺少地图/先攻/模组数据）', 'error');
+        return;
+      }
+      const ok = await useVttStore.getState().requestConfirm({
+        title: '覆盖当前整房状态？',
+        message: '导入整房存档将覆盖当前的地图、先攻战斗、冒险日志、模组以及存档中包含的玩家角色卡，无法撤销。确定继续吗？',
+        confirmLabel: '确认覆盖导入',
+        tone: 'danger',
+      });
+      if (!ok) return;
       getSocket().emit(
         'room:import-snapshot',
         { snapshot },
@@ -79,7 +108,7 @@ export const RoomSettingsModal: React.FC = () => {
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => setRoomSettingsOpen(false)}
     >
       <div
@@ -144,7 +173,8 @@ export const RoomSettingsModal: React.FC = () => {
                     房间加入密码（留空不设密）
                   </label>
                   <input
-                    type="text"
+                    type="password"
+                    autoComplete="off"
                     value={roomPassInput}
                     onChange={(e) => setRoomPassInput(e.target.value)}
                     placeholder="新玩家加入时校验"
@@ -157,7 +187,8 @@ export const RoomSettingsModal: React.FC = () => {
                     联席 DM 口令（留空仅房主可做 DM）
                   </label>
                   <input
-                    type="text"
+                    type="password"
+                    autoComplete="off"
                     value={dmPassInput}
                     onChange={(e) => setDmPassInput(e.target.value)}
                     placeholder="供协管 DM 加入"
@@ -472,10 +503,20 @@ export const RoomSettingsModal: React.FC = () => {
                             <button
                               type="button"
                               onClick={() =>
-                                getSocket().emit('dm:grant-level-up', {
-                                  targetClientId: m.clientId,
-                                  delta: 1,
-                                })
+                                getSocket().emit(
+                                  'dm:grant-level-up',
+                                  {
+                                    targetClientId: m.clientId,
+                                    delta: 1,
+                                  },
+                                  (res: { ok?: boolean; error?: string }) => {
+                                    if (res?.ok) {
+                                      pushToast(`⬆️ 已向【${m.characterSummary?.name || m.nickname}】授予 +1 升级次数`, 'gold');
+                                    } else if (res?.error) {
+                                      pushToast(res.error, 'error');
+                                    }
+                                  }
+                                )
                               }
                               className="rounded bg-emerald-500/25 px-1 font-bold text-emerald-200 hover:bg-emerald-500/40"
                             >
@@ -506,14 +547,14 @@ export const RoomSettingsModal: React.FC = () => {
           {/* Section 3: DM Room Snapshot Save/Load */}
           {isDm && (
             <div className="space-y-2 rounded-xl border border-obsidian-800 bg-obsidian-900/70 p-3.5">
-              <div className="font-bold text-gold-300">💾 整房状态存档（地图 / 先攻 / 日志 / 模组）</div>
+              <div className="font-bold text-gold-300">💾 完整跑团快照（地图 / 各场景迷雾 / 先攻 / 全体角色卡 / 日志 / 模组）</div>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={handleExportRoom}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-gold-500/40 bg-gold-500/15 px-3 py-2 font-bold text-gold-200 hover:bg-gold-500/25"
                 >
-                  <Upload className="h-3.5 w-3.5" />
+                  <Download className="h-3.5 w-3.5" />
                   导出整房存档 (JSON)
                 </button>
                 <button
@@ -521,7 +562,7 @@ export const RoomSettingsModal: React.FC = () => {
                   onClick={() => fileInputRef.current?.click()}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 font-bold text-slate-200 hover:border-gold-500/40 hover:text-gold-200"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  <Upload className="h-3.5 w-3.5" />
                   导入整房存档 (JSON)
                 </button>
                 <input

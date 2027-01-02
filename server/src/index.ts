@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -5,8 +6,12 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { Server } from 'socket.io';
+import { setDiceRng } from '@dnd-vtt/shared';
 import { registerSocketHandlers } from './sockets/index.js';
 import { roomManager } from './store/roomManager.js';
+
+// Inject cryptographically unbiased server-side RNG (Node.js crypto.randomInt)
+setDiceRng((sides) => crypto.randomInt(1, sides + 1));
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

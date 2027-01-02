@@ -599,7 +599,89 @@ export function findSrdMonsterById(id?: string): MonsterStatBlock | undefined {
 }
 
 /**
+ * Deep-clones a MonsterStatBlock so spawned instances NEVER share mutable nested objects
+ * or arrays (`abilities`, `actions`, `resistances`, `spellSlots`, etc.) with siblings or SRD templates!
+ */
+export function cloneMonsterStatBlock(sb: MonsterStatBlock): MonsterStatBlock {
+  return {
+    ...sb,
+    abilities: { ...sb.abilities },
+    savingThrows: sb.savingThrows ? { ...sb.savingThrows } : undefined,
+    skills: sb.skills ? sb.skills.map((s) => ({ ...s })) : undefined,
+    resistances: sb.resistances ? [...sb.resistances] : undefined,
+    immunities: sb.immunities ? [...sb.immunities] : undefined,
+    vulnerabilities: sb.vulnerabilities ? [...sb.vulnerabilities] : undefined,
+    damageAbsorption: sb.damageAbsorption ? [...sb.damageAbsorption] : undefined,
+    conditionImmunities: sb.conditionImmunities ? [...sb.conditionImmunities] : undefined,
+    legendaryActions: sb.legendaryActions
+      ? sb.legendaryActions.map((la) => ({
+          ...la,
+          applySelfConditions: la.applySelfConditions ? [...la.applySelfConditions] : undefined,
+          targetSpec: la.targetSpec ? { ...la.targetSpec } : undefined,
+        }))
+      : undefined,
+    deathBurst: sb.deathBurst ? { ...sb.deathBurst } : undefined,
+    spellSlots: sb.spellSlots ? { ...sb.spellSlots } : undefined,
+    regeneration: sb.regeneration
+      ? {
+          ...sb.regeneration,
+          suppressedBy: [...sb.regeneration.suppressedBy],
+        }
+      : undefined,
+    traits: (sb.traits || []).map((t) => ({ ...t })),
+    actions: (sb.actions || []).map((a) => ({
+      ...a,
+      applySelfConditions: a.applySelfConditions ? [...a.applySelfConditions] : undefined,
+      targetSpec: a.targetSpec ? { ...a.targetSpec } : undefined,
+    })),
+  };
+}
+
+/**
+ * Allocates collision-free sequential instance names (`地精 #1`, `地精 #2`, ...) across
+ * multiple spawn waves on the same map/initiative list.
+ */
+export function allocateMonsterInstanceNames(
+  baseName: string,
+  count: number,
+  existingNames: string[]
+): string[] {
+  const cleanBase = (baseName || '怪物').trim();
+  const safeCount = Math.max(1, Math.floor(count || 1));
+  const escaped = cleanBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const numberedRegex = new RegExp(`^${escaped}\\s*#?(\\d+)$`);
+  let hasExact = false;
+  let maxNum = 0;
+
+  for (const raw of existingNames) {
+    const trimmed = (raw || '').trim();
+    if (trimmed === cleanBase) {
+      hasExact = true;
+      if (maxNum < 1) maxNum = 1;
+      continue;
+    }
+    const m = numberedRegex.exec(trimmed);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+
+  if (safeCount === 1 && !hasExact && maxNum === 0) {
+    return [cleanBase];
+  }
+
+  const start = maxNum > 0 ? maxNum + 1 : 1;
+  const out: string[] = [];
+  for (let i = 0; i < safeCount; i++) {
+    out.push(`${cleanBase} #${start + i}`);
+  }
+  return out;
+}
+
+/**
  * Resolves a full MonsterStatBlock for any monster combatant, even if it was added without an explicit statBlock.
+ * Always returns a deep-cloned independent instance!
  */
 export function resolveMonsterStatBlock(input: {
   id: string;
@@ -611,7 +693,13 @@ export function resolveMonsterStatBlock(input: {
   statBlock?: MonsterStatBlock;
 }): MonsterStatBlock {
   if (input.statBlock && input.statBlock.actions && input.statBlock.actions.length > 0) {
-    return input.statBlock;
+    return cloneMonsterStatBlock({
+      ...input.statBlock,
+      name: input.name || input.statBlock.name,
+      hp: input.maxHp ?? input.hp ?? input.statBlock.hp,
+      ac: input.ac ?? input.statBlock.ac,
+      initBonus: input.initBonus ?? input.statBlock.initBonus,
+    });
   }
 
   const strippedName = input.name.replace(/\s*#?\d+\s*$/, '').trim();
@@ -623,14 +711,14 @@ export function resolveMonsterStatBlock(input: {
     sorted.find((m) => strippedName.includes(m.name) || input.name.includes(m.name)) ||
     sorted.find((m) => m.englishName && lowerName.includes(m.englishName.toLowerCase()));
   if (matched) {
-    return {
+    return cloneMonsterStatBlock({
       ...matched,
       id: input.id,
       name: input.name,
       hp: input.maxHp ?? input.hp ?? matched.hp,
       ac: input.ac ?? matched.ac,
       initBonus: input.initBonus ?? matched.initBonus,
-    };
+    });
   }
 
   const fallbackInit = input.initBonus ?? 1;
@@ -673,19 +761,19 @@ export function resolveMonsterStatBlock(input: {
  * Builds a usable MonsterStatBlock from a ModuleEntity (even if it only has plain-text `actions`).
  */
 export function buildStatBlockFromEntity(entity: ModuleEntity): MonsterStatBlock {
-  if (entity.statBlock) return entity.statBlock;
+  if (entity.statBlock) return cloneMonsterStatBlock(entity.statBlock);
 
   const sorted = [...SRD_MONSTERS].sort((a, b) => b.name.length - a.name.length);
   const matched = sorted.find((m) => entity.name.includes(m.name));
   if (matched) {
-    return {
+    return cloneMonsterStatBlock({
       ...matched,
       id: entity.id,
       name: entity.name,
       hp: entity.hp,
       ac: entity.ac,
       initBonus: entity.initBonus,
-    };
+    });
   }
 
   const parsedActions: MonsterAction[] = [];

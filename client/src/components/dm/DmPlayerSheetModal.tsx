@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowUpCircle,
   Backpack,
@@ -60,7 +61,18 @@ export const DmPlayerSheetModal: React.FC = () => {
     setDmOverrideTargetId,
     setDmBuffTarget,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      members: s.members,
+      combat: s.combat,
+      inspectedPlayerClientId: s.inspectedPlayerClientId,
+      setInspectedPlayerClientId: s.setInspectedPlayerClientId,
+      setDmOverrideTargetId: s.setDmOverrideTargetId,
+      setDmBuffTarget: s.setDmBuffTarget,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [activeTab, setActiveTab] = useState<'stats' | 'items' | 'skills'>('stats');
 
@@ -93,13 +105,27 @@ export const DmPlayerSheetModal: React.FC = () => {
       : undefined;
   const sheet = member?.characterSheet;
 
+  const dirtyRef = React.useRef(false);
+  dirtyRef.current = dirty;
+  const lastClientIdRef = React.useRef<string | undefined>(undefined);
+  const baseSnapshotRef = React.useRef<CharacterSheet | null>(null);
+
   useEffect(() => {
+    const switchedPlayer = lastClientIdRef.current !== member?.clientId;
+    lastClientIdRef.current = member?.clientId;
     if (!sheet) {
       setDraft(null);
+      baseSnapshotRef.current = null;
       setDirty(false);
       return;
     }
-    setDraft(JSON.parse(JSON.stringify(sheet)) as CharacterSheet);
+    // Preserve DM's unsaved edits if the player merely spent a slot or took damage mid-edit!
+    if (!switchedPlayer && dirtyRef.current) {
+      return;
+    }
+    const cloned = JSON.parse(JSON.stringify(sheet)) as CharacterSheet;
+    baseSnapshotRef.current = JSON.parse(JSON.stringify(sheet)) as CharacterSheet;
+    setDraft(cloned);
     setDirty(false);
   }, [member?.clientId, sheet?.updatedAt]);
 
@@ -150,30 +176,48 @@ export const DmPlayerSheetModal: React.FC = () => {
 
   const handleSaveSheet = () => {
     if (!draft) return;
+    const base = baseSnapshotRef.current;
+    const editableKeys = [
+      'level',
+      'hp',
+      'ac',
+      'speed',
+      'inspiration',
+      'abilities',
+      'savingThrows',
+      'skills',
+      'spellSlots',
+      'pactSlots',
+      'resources',
+      'currency',
+      'featuresAndNotes',
+    ] as const;
+
+    // Send ONLY fields DM actually modified to avoid clobbering concurrent PL edits (HP / spell slots / resources)
+    const sheetPatch: Partial<CharacterSheet> = {};
+    for (const k of editableKeys) {
+      if (!base || JSON.stringify(draft[k]) !== JSON.stringify(base[k])) {
+        (sheetPatch as Record<string, unknown>)[k] = draft[k];
+      }
+    }
+
+    if (Object.keys(sheetPatch).length === 0) {
+      setDirty(false);
+      pushToast('未检测到改动，无需覆盖同步', 'info');
+      return;
+    }
+
     getSocket().emit(
       'dm:update-player-sheet',
       {
         targetClientId: member.clientId,
-        sheetPatch: {
-          level: draft.level,
-          hp: draft.hp,
-          ac: draft.ac,
-          speed: draft.speed,
-          inspiration: draft.inspiration,
-          abilities: draft.abilities,
-          savingThrows: draft.savingThrows,
-          skills: draft.skills,
-          spellSlots: draft.spellSlots,
-          pactSlots: draft.pactSlots,
-          resources: draft.resources,
-          currency: draft.currency,
-          featuresAndNotes: draft.featuresAndNotes,
-        },
+        sheetPatch,
       },
       (res: { ok: boolean; error?: string }) => {
         if (res?.ok) {
+          baseSnapshotRef.current = JSON.parse(JSON.stringify(draft)) as CharacterSheet;
           setDirty(false);
-          pushToast(`👑 已保存并同步【${draft.name}】的角色卡修改！`, 'gold');
+          pushToast(`👑 已增量保存并同步【${draft.name}】的 ${Object.keys(sheetPatch).length} 项改动！`, 'gold');
         } else {
           pushToast(res?.error || '保存失败', 'error');
         }
@@ -280,7 +324,14 @@ export const DmPlayerSheetModal: React.FC = () => {
     setCustomSummary('');
   };
 
-  const handleRemoveItem = (itemId: string, itemName: string) => {
+  const handleRemoveItem = async (itemId: string, itemName: string) => {
+    const ok = await useVttStore.getState().requestConfirm({
+      title: `移除物品【${itemName}】？`,
+      message: `确定要从【${draft?.name || member.nickname}】的背包中移除【${itemName}】吗？`,
+      confirmLabel: '确认移除',
+      tone: 'danger',
+    });
+    if (!ok) return;
     getSocket().emit(
       'dm:update-player-sheet',
       {
@@ -305,7 +356,7 @@ export const DmPlayerSheetModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs animate-fade-in"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm animate-fade-in"
       onClick={() => setInspectedPlayerClientId(null)}
     >
       <div
@@ -1192,6 +1243,67 @@ export const DmPlayerSheetModal: React.FC = () => {
                               </div>
                             );
                           })}
+                        </div>
+                        {/* Warlock Pact Magic Slots */}
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-purple-500/35 bg-purple-950/20 px-2.5 py-2">
+                          <span className="font-bold text-purple-200">
+                            契约法术位（邪术师短休回复）
+                          </span>
+                          <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                            <span className="text-slate-400">环阶</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={5}
+                              value={draft.pactSlots?.level ?? 1}
+                              onChange={(e) => {
+                                const level = Math.max(1, Math.min(5, Number(e.target.value) || 1));
+                                updateDraft((p) => ({
+                                  ...p,
+                                  pactSlots: { ...(p.pactSlots || { level: 1, max: 0, used: 0 }), level },
+                                }));
+                              }}
+                              className="w-10 rounded border border-obsidian-700 bg-obsidian-900 px-1 py-0.5 text-center text-purple-200"
+                            />
+                            <span className="text-slate-400">剩余</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={draft.pactSlots?.max ?? 0}
+                              value={Math.max(0, (draft.pactSlots?.max ?? 0) - (draft.pactSlots?.used ?? 0))}
+                              onChange={(e) => {
+                                const max = draft.pactSlots?.max ?? 0;
+                                const rem = Math.max(0, Math.min(max, Number(e.target.value) || 0));
+                                updateDraft((p) => ({
+                                  ...p,
+                                  pactSlots: {
+                                    ...(p.pactSlots || { level: 1, max: 0, used: 0 }),
+                                    used: Math.max(0, max - rem),
+                                  },
+                                }));
+                              }}
+                              className="w-10 rounded border border-obsidian-700 bg-obsidian-900 px-1 py-0.5 text-center text-emerald-200"
+                            />
+                            <span className="text-slate-500">/</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={6}
+                              value={draft.pactSlots?.max ?? 0}
+                              onChange={(e) => {
+                                const max = Math.max(0, Math.min(6, Number(e.target.value) || 0));
+                                updateDraft((p) => ({
+                                  ...p,
+                                  pactSlots: {
+                                    ...(p.pactSlots || { level: 1, max: 0, used: 0 }),
+                                    max,
+                                    used: Math.min(p.pactSlots?.used ?? 0, max),
+                                  },
+                                }));
+                              }}
+                              className="w-10 rounded border border-obsidian-700 bg-obsidian-900 px-1 py-0.5 text-center text-slate-200"
+                            />
+                          </div>
                         </div>
                       </div>
 

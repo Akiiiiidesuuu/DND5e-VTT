@@ -2,9 +2,14 @@ import type {
   AbilityKey,
   AoeShape5e,
   CharacterAttack,
+  CharacterFeatureAction,
   CharacterSheet,
   CharacterSpell,
+  ClassResource,
+  DeathSavesState,
+  HitDieSize,
   InventoryItem,
+  ItemKind,
   SkillKey,
   SpellLevel,
   SpellScrollData,
@@ -14,18 +19,27 @@ import type {
 } from '../types/character.js';
 import type { Combatant, CoverLevel, CustomBuff, OpportunityAttackWindow } from '../types/combat.js';
 import type { AdvantageMode, RollResult } from '../types/dice.js';
+import { rollSingleDie } from './diceParser.js';
 import type { BattleMapState, MapHazardZone, MapToken } from '../types/map.js';
+import type { ModulePackage } from '../types/module.js';
 import type { MonsterAction, MonsterStatBlock } from '../types/monster.js';
 import {
+  CLASS_FIGHTING_STYLES,
+  ELDRITCH_INVOCATIONS,
+  FIGHTING_STYLES,
   getCantripScalingMultiplier,
   getMonkMartialArtsDie,
+  getPrimaryClassLevel5e,
   resolveClassIdByName,
+  SRD_FEATS,
   SRD_SPELLS,
   type SrdSpellPreset,
 } from '../constants/srdProgression.js';
 import {
   calcAbilityMod,
+  calcHitDieAverage,
   calcProficiencyBonus,
+  createDefaultCharacter,
   SRD_CLASSES,
   DMG_SPELL_SCROLL_STATS,
   SKILL_LIST,
@@ -69,8 +83,70 @@ export function findTokenForCombatant(
 }
 
 // ============================================================================
-// 2. D&D 5e Battle Map Distance & Range / Reach Enforcement (PHB p.192 & p.195)
+// 2. D&D 5e Battle Map Distance, Grid Snapping & Range / Reach Enforcement
 // ============================================================================
+
+/**
+ * Snaps a token's center coordinate along one axis to the exact 5e tactical grid:
+ * - Odd footprints (1x1, 3x3): snap to cell center (k*g + g/2)
+ * - Even footprints (2x2, 4x4): snap to grid intersection (k*g)
+ */
+export function snapTokenCoordToGrid5e(
+  val: number,
+  sizeInCells: number,
+  gridSize: number
+): number {
+  const g = Math.max(16, gridSize || 64);
+  const size = Math.max(1, Math.min(4, Math.round(sizeInCells || 1)));
+  const half = (size * g) / 2;
+  const cellOrigin = Math.round((val - half) / g) * g;
+  return Math.round(cellOrigin + half);
+}
+
+/**
+ * Returns every `"gx,gy"` grid cell key occupied by a token's footprint (1x1 through 4x4).
+ * Ensures Large/Huge/Gargantuan creatures are properly revealed in Fog of War if ANY occupied cell is visible.
+ */
+export function getTokenOccupiedGridCells5e(
+  token: Pick<MapToken, 'x' | 'y' | 'sizeInCells'>,
+  gridSize: number
+): string[] {
+  const g = Math.max(16, gridSize || 64);
+  const size = Math.max(1, Math.min(4, Math.round(token.sizeInCells || 1)));
+  const half = (size * g) / 2;
+  // +1px inward inset prevents floating-point edge bleed into adjacent cells on grid intersections
+  const colMin = Math.floor((token.x - half + 1) / g);
+  const rowMin = Math.floor((token.y - half + 1) / g);
+  const cells: string[] = [];
+  for (let dx = 0; dx < size; dx++) {
+    for (let dy = 0; dy < size; dy++) {
+      cells.push(`${colMin + dx},${rowMin + dy}`);
+    }
+  }
+  return cells;
+}
+
+/**
+ * Computes D&D 5e grid ruler distance in cells and feet:
+ * - `'standard'` (PHB p.192): Chebyshev distance, every diagonal = 5 ft
+ * - `'5-10-5'` (DMG p.252 optional): alternating 5 ft / 10 ft per diagonal step
+ */
+export function calcRulerDistance5e(
+  dxCells: number,
+  dyCells: number,
+  variant: 'standard' | '5-10-5' = 'standard'
+): { cells: number; feet: number } {
+  const ax = Math.max(0, Math.round(Math.abs(dxCells)));
+  const ay = Math.max(0, Math.round(Math.abs(dyCells)));
+  if (variant === '5-10-5') {
+    const diag = Math.min(ax, ay);
+    const straight = Math.max(ax, ay) - diag;
+    const cells = straight + diag + Math.floor(diag / 2);
+    return { cells, feet: cells * 5 };
+  }
+  const cells = Math.max(ax, ay);
+  return { cells, feet: cells * 5 };
+}
 
 /**
  * Computes D&D 5e Chebyshev edge-to-edge distance in feet between two tokens,
@@ -599,8 +675,59 @@ export function computeUpcastSpellEffect(
   }
 
   // Spells that do NOT scale damage dice when upcast (PHB)
-  if (spell.id === 'sp-sunburst' || spell.id === 'sp-hunger-of-hadar') {
-    return { damageExpr: spell.damageExpr };
+  if (
+    spell.id === 'sp-sunburst' ||
+    spell.id === 'sp-hunger-of-hadar' ||
+    spell.id === 'sp-hex' ||
+    spell.id === 'sp-hunters-mark'
+  ) {
+    return {
+      damageExpr: spell.damageExpr,
+      note:
+        spell.id === 'sp-hex' || spell.id === 'sp-hunters-mark'
+          ? `${castLevel}环升阶：延长持续时间（伤害仍为 1d6）`
+          : undefined,
+    };
+  }
+
+  // Sleep (PHB p.276): 5d8 + 2d8 per slot level above 1st
+  if (spell.id === 'sp-sleep') {
+    const diceCount = 5 + extra * 2;
+    const scaled = `${diceCount}d8`;
+    return {
+      damageExpr: scaled,
+      note: `${castLevel}环升阶：催眠生命池 5d8 → ${scaled}（每高1环 +2d8）`,
+    };
+  }
+
+  // Circle of Death (PHB p.221): 8d6 + 2d6 per slot level above 6th
+  if (spell.id === 'sp-circle-of-death') {
+    const diceCount = 8 + extra * 2;
+    const scaled = `${diceCount}d6`;
+    return {
+      damageExpr: scaled,
+      note: `${castLevel}环升阶：8d6 → ${scaled}（每高1环 +2d6）`,
+    };
+  }
+
+  // False Life: 1d4+4 + 5 per slot level above 1st
+  if (spell.id === 'sp-false-life') {
+    const bonus = 4 + extra * 5;
+    const scaled = `1d4+${bonus}`;
+    return {
+      damageExpr: scaled,
+      note: `${castLevel}环升阶：临时HP 1d4+4 → ${scaled}`,
+    };
+  }
+
+  // Spiritual Weapon (PHB p.278): +1d8 per 2 slot levels above 2nd
+  if (spell.id === 'sp-spiritual-weapon') {
+    const bonusDice = Math.floor(extra / 2);
+    const scaled = `${1 + bonusDice}d8`;
+    return {
+      damageExpr: scaled,
+      note: bonusDice > 0 ? `${castLevel}环升阶：1d8 → ${scaled}（每高2环 +1d8）` : undefined,
+    };
   }
 
   // Magic Missile: 3 darts at 1st level -> (3 + extra) * (1d4 + 1)
@@ -2015,6 +2142,7 @@ export interface EquipmentDerivedStats5e {
 export function computeEquipmentDerivedStats5e(character: CharacterSheet): EquipmentDerivedStats5e {
   const inv: InventoryItem[] = character.inventory || [];
   const dexMod = calcAbilityMod(character.abilities.dex);
+  const featInv = getCharacterFeatsAndInvocations5e(character);
 
   let armorBase: number | null = null;
   let armorFormula = '';
@@ -2037,7 +2165,8 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
         ac = item.armorBaseAc + dexMod;
         armorFormula = `${item.name}(${item.armorBaseAc}+敏捷${dexMod >= 0 ? `+${dexMod}` : dexMod})`;
       } else if (item.armorCategory === 'medium') {
-        const capped = Math.min(2, dexMod);
+        const capMax = featInv.mediumArmorMaster ? 3 : 2;
+        const capped = Math.min(capMax, dexMod);
         ac = item.armorBaseAc + capped;
         armorFormula = `${item.name}(${item.armorBaseAc}+敏捷${capped >= 0 ? `+${capped}` : capped})`;
       } else {
@@ -2052,7 +2181,9 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
         }
       }
       armorBase = ac;
-      if (item.stealthDisadvantage) stealthDisadvantage = true;
+      if (item.stealthDisadvantage && !(item.armorCategory === 'medium' && featInv.mediumArmorMaster)) {
+        stealthDisadvantage = true;
+      }
     }
 
     if (item.acBonus && (item.kind === 'shield' || magicActive)) {
@@ -2090,7 +2221,6 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
   }
 
   const fightingStyles = getCharacterFightingStyles5e(character);
-  const featInv = getCharacterFeatsAndInvocations5e(character);
 
   // V25: Dual Wielder feat (+1 AC while wielding a separate melee weapon in each hand!)
   const eqMeleeCount = equippedWeaponAttacks.filter((a) => a.attackType === 'melee').length;
@@ -2106,7 +2236,8 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
     if (defenseBonus > 0) {
       armorFormula = `${armorFormula}+防御(+1)`;
     }
-  } else if (flatAcBonus > 0 || featInv.draconicResilience) {
+  } else {
+    // Always compute unarmored AC so unequipping armor properly drops AC back to unarmored baseline!
     const cls = character.className || '';
     let baseUnarmored = 10 + dexMod;
     if (featInv.draconicResilience) {
@@ -2114,13 +2245,13 @@ export function computeEquipmentDerivedStats5e(character: CharacterSheet): Equip
     }
     if (cls.includes('野蛮人')) {
       baseUnarmored = Math.max(baseUnarmored, 10 + dexMod + calcAbilityMod(character.abilities.con));
-    } else if (cls.includes('武僧') && !inv.some((i) => i.equipped && i.kind === 'shield')) {
+    } else if (cls.includes('武僧') && !hasShieldEq) {
       baseUnarmored = Math.max(baseUnarmored, 10 + dexMod + calcAbilityMod(character.abilities.wis));
     }
     computedAc = baseUnarmored + flatAcBonus;
     armorFormula = featInv.draconicResilience
       ? `龙脉鳞甲(${baseUnarmored})${flatAcBonus > 0 ? `+装备(${flatAcBonus})` : ''}`
-      : `无甲(${baseUnarmored})+装备(${flatAcBonus})`;
+      : `无甲(${baseUnarmored})${flatAcBonus > 0 ? `+装备(${flatAcBonus})` : ''}`;
   }
 
   return {
@@ -2890,6 +3021,7 @@ export interface CharacterFeatsAndInvocations5e {
   alert: boolean;
   tough: boolean;
   heavyArmorMaster: boolean;
+  mediumArmorMaster: boolean;
   shieldMaster: boolean;
   dualWielder: boolean;
   crossbowExpert: boolean;
@@ -2920,6 +3052,7 @@ export function getCharacterFeatsAndInvocations5e(
     alert: /(?:专长[：:]\s*|\[专长\]\s*)警觉|警觉[（(]Alert[）)]|\bAlert\b/i.test(text),
     tough: /(?:专长[：:]\s*|\[专长\]\s*)健壮|健壮[（(]Tough[）)]|\bTough\b/i.test(text),
     heavyArmorMaster: /重甲大师|Heavy Armor Master/i.test(text),
+    mediumArmorMaster: /中甲大师|Medium Armor Master/i.test(text),
     shieldMaster: /盾牌大师|Shield Master/i.test(text),
     dualWielder: /双持客|Dual Wielder/i.test(text),
     crossbowExpert: /弩手专家|Crossbow Expert/i.test(text),
@@ -3513,7 +3646,7 @@ export function applyHalflingLuckyToRoll5e(
     return { rerolled: false };
   }
 
-  const reroll = Math.floor(Math.random() * 20) + 1;
+  const reroll = rollSingleDie(20);
   const oldKept = d20Term.kept[0]; // 1
 
   let newKept = reroll;
@@ -3571,7 +3704,7 @@ export function applyGwfReroll12ToRoll5e(
     for (let i = 0; i < term.kept.length; i++) {
       const val = term.kept[i];
       if (val === 1 || val === 2) {
-        const next = Math.floor(Math.random() * term.sides) + 1;
+        const next = rollSingleDie(term.sides);
         term.dropped.push(val);
         term.rolls.push(next);
         term.kept[i] = next;
@@ -3903,7 +4036,7 @@ function normalizeClassKeyForMulticlass(className: string): string {
 }
 
 export function evaluateMulticlassEligibility5e(
-  character: Pick<CharacterSheet, 'className' | 'abilities'>,
+  character: Pick<CharacterSheet, 'className' | 'abilities' | 'multiclassLevels'>,
   targetClassName: string
 ): { eligible: boolean; reason?: string } {
   const checkOne = (cls: string): { ok: boolean; label?: string } => {
@@ -3920,6 +4053,12 @@ export function evaluateMulticlassEligibility5e(
   if (!curCheck.ok) {
     return { eligible: false, reason: `主职业不满足兼职前置（${curCheck.label}）` };
   }
+  for (const mc of character.multiclassLevels || []) {
+    const mcCheck = checkOne(mc.className);
+    if (!mcCheck.ok) {
+      return { eligible: false, reason: `已兼职职业不满足前置（${mcCheck.label}）` };
+    }
+  }
   const tgtCheck = checkOne(targetClassName);
   if (!tgtCheck.ok) {
     return { eligible: false, reason: `目标职业不满足兼职前置（${tgtCheck.label}）` };
@@ -3928,11 +4067,23 @@ export function evaluateMulticlassEligibility5e(
 }
 
 export function getTotalCharacterLevel5e(
-  character: Pick<CharacterSheet, 'level' | 'multiclassLevels'>
+  character: Pick<CharacterSheet, 'level' | 'multiclassLevels'> & { className?: string }
 ): number {
-  const sec = (character.multiclassLevels || []).reduce((sum, m) => sum + Math.max(0, m.level || 0), 0);
-  // Note: character.level stores total character level when multiclassed; ensure >= sum of secondary + 1
-  return Math.max(1, Math.min(20, Math.max(character.level || 1, sec + 1)));
+  const entries = character.multiclassLevels || [];
+  if (entries.length === 0) {
+    return Math.max(1, Math.min(20, Math.floor(character.level || 1)));
+  }
+  const sumAll = entries.reduce((sum, m) => sum + Math.max(0, Math.floor(m.level || 0)), 0);
+  const includesPrimary = Boolean(
+    character.className &&
+      entries.some(
+        (m) =>
+          m.className === character.className ||
+          resolveClassIdByName(m.className) === resolveClassIdByName(character.className || '')
+      )
+  );
+  const inferred = includesPrimary ? sumAll : sumAll + 1;
+  return Math.max(1, Math.min(20, Math.max(Math.floor(character.level || 1), inferred)));
 }
 
 const MULTICLASS_SLOT_TABLE_5E: number[][] = [
@@ -4007,7 +4158,7 @@ export function computeEncumbrancePenalty5e(
 } {
   const str = character.abilities?.str ?? 10;
   const invLb = (character.inventory || []).reduce(
-    (sum, item) => sum + (item.weightLb ?? 1) * Math.max(0, item.quantity || 0),
+    (sum, item) => sum + inferItemWeightLb5e(item) * Math.max(0, item.quantity || 0),
     0
   );
   const coins =
@@ -4269,5 +4420,1080 @@ export function evaluateCompanionEligibility5e(
     spiritual_weapon: canSpiritualWeapon
       ? { allowed: true }
       : { allowed: false, reason: '需先施放【灵体武器】法术并在持续回合内' },
+  };
+}
+
+/**
+ * PHB p.201 Ritual Casting class eligibility check.
+ * Wizard, Cleric, Druid, Bard have Ritual Casting by class; Warlock has it via Pact of the Tome;
+ * any character can also have the Ritual Caster feat in notes.
+ */
+export function isClassRitualCaster5e(
+  character: Pick<CharacterSheet, 'className' | 'multiclassLevels' | 'featuresAndNotes'>
+): { allowed: boolean; canCastUnprepared: boolean; reason?: string } {
+  const allClasses = [
+    character.className || '',
+    ...(character.multiclassLevels || []).map((m) => m.className || ''),
+  ].join(' ');
+  const notes = character.featuresAndNotes || '';
+  const isWizard = /法师|wizard/i.test(allClasses);
+  const isBookRitual = isWizard || /契约之书|Pact of the Tome|仪式施法者|Ritual Caster/i.test(notes);
+  if (isBookRitual) {
+    return { allowed: true, canCastUnprepared: true };
+  }
+  if (/牧师|德鲁伊|吟游诗人|cleric|druid|bard/i.test(allClasses)) {
+    return { allowed: true, canCastUnprepared: false };
+  }
+  return {
+    allowed: false,
+    canCastUnprepared: false,
+    reason: '当前职业无仪式施法特性（仅法师/牧师/德鲁伊/吟游诗人/契约之书邪术师支持仪式施法）',
+  };
+}
+
+/**
+ * Unified 5e Saving Throw modifier evaluator (conditions, exhaustion, armor proficiency, encumbrance, Dodge).
+ */
+export function evaluateSavingThrowModifiers5e(params: {
+  ability: AbilityKey;
+  conditions: string[];
+  exhaustion?: number;
+  unproficientArmor?: boolean;
+  encumbranceDisadvantage?: boolean;
+  isBarbarianDangerSense?: boolean;
+  isRage?: boolean;
+  isWarCasterConcentration?: boolean;
+  userMode?: 'normal' | 'advantage' | 'disadvantage';
+}): {
+  autoFail: boolean;
+  autoFailReason?: string;
+  mode: 'normal' | 'advantage' | 'disadvantage';
+  advReasons: string[];
+  disReasons: string[];
+} {
+  const conds = params.conditions || [];
+  const ab = params.ability;
+  if ((ab === 'str' || ab === 'dex') && conds.some((c) => ['麻痹', '石化', '眩晕', '昏迷'].includes(c))) {
+    const cause = conds.find((c) => ['麻痹', '石化', '眩晕', '昏迷'].includes(c)) || '失能';
+    return {
+      autoFail: true,
+      autoFailReason: `处于【${cause}】状态，力量/敏捷豁免自动失败（PHB p.291）`,
+      mode: 'normal',
+      advReasons: [],
+      disReasons: [cause],
+    };
+  }
+  const advReasons: string[] = [];
+  const disReasons: string[] = [];
+  if (params.userMode === 'advantage') advReasons.push('手动优势');
+  if (params.userMode === 'disadvantage') disReasons.push('手动劣势');
+  if (params.isWarCasterConcentration && ab === 'con') advReasons.push('战地施法者');
+  if (ab === 'str' && (params.isRage || conds.includes('狂暴'))) advReasons.push('狂暴');
+  if (ab === 'dex') {
+    const blindOrDeafOrIncap = conds.some((c) =>
+      ['失明', '耳聋', '失能', '昏迷', '麻痹', '眩晕', '石化'].includes(c)
+    );
+    if (params.isBarbarianDangerSense && !blindOrDeafOrIncap) advReasons.push('危险感知');
+    if (conds.includes('回避') && !conds.some((c) => ['失能', '昏迷', '麻痹', '眩晕', '石化', '被擒抱', '束缚'].includes(c))) {
+      advReasons.push('回避动作');
+    }
+    if (conds.includes('束缚')) disReasons.push('束缚');
+  }
+  if ((params.exhaustion || 0) >= 3) disReasons.push('力竭3+级');
+  if (params.unproficientArmor && (ab === 'str' || ab === 'dex')) disReasons.push('未熟练穿甲');
+  if (params.encumbranceDisadvantage && (ab === 'str' || ab === 'dex' || ab === 'con')) disReasons.push('重度负重');
+
+  const mode: 'normal' | 'advantage' | 'disadvantage' =
+    advReasons.length > 0 && disReasons.length > 0
+      ? 'normal'
+      : advReasons.length > 0
+        ? 'advantage'
+        : disReasons.length > 0
+          ? 'disadvantage'
+          : 'normal';
+  return { autoFail: false, mode, advReasons, disReasons };
+}
+
+/**
+ * Unified 5e Ability / Skill / Initiative check modifier evaluator.
+ */
+export function evaluateAbilityCheckModifiers5e(params: {
+  ability: AbilityKey;
+  conditions: string[];
+  exhaustion?: number;
+  unproficientArmor?: boolean;
+  encumbranceDisadvantage?: boolean;
+  stealthArmorDisadvantage?: boolean;
+  isStealth?: boolean;
+  isRageStr?: boolean;
+  isInitiative?: boolean;
+  isFeralInstinct?: boolean;
+  helpedCheck?: boolean;
+  userMode?: 'normal' | 'advantage' | 'disadvantage';
+}): {
+  mode: 'normal' | 'advantage' | 'disadvantage';
+  advReasons: string[];
+  disReasons: string[];
+} {
+  const conds = params.conditions || [];
+  const ab = params.ability;
+  const advReasons: string[] = [];
+  const disReasons: string[] = [];
+  if (params.userMode === 'advantage') advReasons.push('手动优势');
+  if (params.userMode === 'disadvantage') disReasons.push('手动劣势');
+  if (params.helpedCheck) advReasons.push('队友协助');
+  if (params.isRageStr && ab === 'str') advReasons.push('狂暴力量');
+  if (params.isInitiative && params.isFeralInstinct) advReasons.push('野性本能');
+  if (conds.includes('中毒')) disReasons.push('中毒');
+  if (conds.includes('恐慌')) disReasons.push('恐慌');
+  if ((params.exhaustion || 0) >= 1) disReasons.push('力竭1+级');
+  if (params.isStealth && params.stealthArmorDisadvantage) disReasons.push('护甲隐匿劣势');
+  if (params.unproficientArmor && (ab === 'str' || ab === 'dex')) disReasons.push('未熟练穿甲');
+  if (params.encumbranceDisadvantage && (ab === 'str' || ab === 'dex' || ab === 'con')) disReasons.push('重度负重');
+
+  const mode: 'normal' | 'advantage' | 'disadvantage' =
+    advReasons.length > 0 && disReasons.length > 0
+      ? 'normal'
+      : advReasons.length > 0
+        ? 'advantage'
+        : disReasons.length > 0
+          ? 'disadvantage'
+          : 'normal';
+  return { mode, advReasons, disReasons };
+}
+
+/**
+ * Defensive normalizer for imported or hydrated CharacterSheet JSON (prevents white-screen crashes on partial/legacy files).
+ */
+export const CHARACTER_SCHEMA_VERSION = 2;
+export const MODULE_SCHEMA_VERSION = 2;
+
+export function sanitizeCharacterSheet5e(raw: unknown, fallbackName = '冒险者'): CharacterSheet {
+  const base = createDefaultCharacter(fallbackName);
+  if (!raw || typeof raw !== 'object') return { ...base, schemaVersion: CHARACTER_SCHEMA_VERSION };
+  const p = raw as Partial<CharacterSheet>;
+  const num = (v: unknown, def: number) => (typeof v === 'number' && Number.isFinite(v) ? v : def);
+  const str = (v: unknown, def: string) => (typeof v === 'string' ? v : def);
+  const validAbilities: AbilityKey[] = ['str', 'dex', 'con', 'int', 'wis', 'cha'];
+  const validItemKinds: ItemKind[] = ['weapon', 'armor', 'shield', 'wondrous', 'consumable', 'gear'];
+  const rawAb = (p.abilities && typeof p.abilities === 'object' ? p.abilities : {}) as Partial<Record<AbilityKey, number>>;
+  const rawHp = (p.hp && typeof p.hp === 'object' ? p.hp : {}) as Partial<CharacterSheet['hp']>;
+  const rawHd = (p.hitDice && typeof p.hitDice === 'object' ? p.hitDice : {}) as Partial<CharacterSheet['hitDice']>;
+  const rawCur = (p.currency && typeof p.currency === 'object' ? p.currency : {}) as Partial<CharacterSheet['currency']>;
+  const rawDs = (p.deathSaves && typeof p.deathSaves === 'object' ? p.deathSaves : {}) as Partial<CharacterSheet['deathSaves']>;
+  const rawPact = (p.pactSlots && typeof p.pactSlots === 'object' ? p.pactSlots : {}) as Partial<CharacterSheet['pactSlots']>;
+  const validHitDie = [6, 8, 10, 12].includes(Number(p.hitDie)) ? (Number(p.hitDie) as 6 | 8 | 10 | 12) : base.hitDie;
+
+  const mergedSlots = { ...base.spellSlots };
+  if (p.spellSlots && typeof p.spellSlots === 'object') {
+    for (const lvl of [1, 2, 3, 4, 5, 6, 7, 8, 9] as SpellLevel[]) {
+      const s = (p.spellSlots as Record<number, { max?: number; used?: number }>)[lvl];
+      if (s && typeof s === 'object') {
+        const m = Math.max(0, Math.floor(num(s.max, 0)));
+        mergedSlots[lvl] = { max: m, used: Math.max(0, Math.min(m, Math.floor(num(s.used, 0)))) };
+      }
+    }
+  }
+
+  const cleanResources: ClassResource[] = Array.isArray(p.resources)
+    ? p.resources
+        .filter((r): r is ClassResource => Boolean(r && typeof r === 'object'))
+        .map((r, idx) => {
+          const max = Math.max(1, Math.floor(num(r.max, 1)));
+          return {
+            ...r,
+            id: str(r.id, `res-${idx + 1}`) || `res-${idx + 1}`,
+            name: str(r.name, `资源 ${idx + 1}`).trim() || `资源 ${idx + 1}`,
+            max,
+            current: Math.max(0, Math.min(max, Math.floor(num(r.current, max)))),
+            resetOn: r.resetOn === 'short' ? 'short' : 'long',
+          };
+        })
+    : base.resources;
+
+  const cleanAttacks: CharacterAttack[] = Array.isArray(p.attacks)
+    ? p.attacks
+        .filter((a): a is CharacterAttack => Boolean(a && typeof a === 'object'))
+        .map((a, idx) => ({
+          ...a,
+          id: str(a.id, `atk-${idx + 1}`) || `atk-${idx + 1}`,
+          name: str(a.name, `攻击 ${idx + 1}`).trim() || `攻击 ${idx + 1}`,
+          attackType:
+            a.attackType === 'ranged' || a.attackType === 'spell' ? a.attackType : 'melee',
+          ability:
+            a.ability === 'spell' || validAbilities.includes(a.ability as AbilityKey)
+              ? a.ability
+              : 'str',
+          proficient: a.proficient !== false,
+          extraAtkBonus: Math.floor(num(a.extraAtkBonus, 0)),
+          damageExpr: str(a.damageExpr, '1d6').trim() || '1d6',
+          addAbilityToDamage: a.addAbilityToDamage !== false,
+          damageType: str(a.damageType, '挥砍').trim() || '挥砍',
+        }))
+    : base.attacks;
+
+  const cleanSpells: CharacterSpell[] = Array.isArray(p.knownSpells)
+    ? p.knownSpells
+        .filter((s): s is CharacterSpell => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => ({
+          ...s,
+          id: str(s.id, `sp-${idx + 1}`) || `sp-${idx + 1}`,
+          name: str(s.name, `法术 ${idx + 1}`).trim() || `法术 ${idx + 1}`,
+          level: Math.max(0, Math.min(9, Math.floor(num(s.level, 0)))) as 0 | SpellLevel,
+          actionCost:
+            s.actionCost === 'bonus' || s.actionCost === 'reaction' || s.actionCost === 'free'
+              ? s.actionCost
+              : 'action',
+          concentration: Boolean(s.concentration),
+          attackType:
+            s.attackType === 'spell' ||
+            s.attackType === 'save' ||
+            s.attackType === 'heal' ||
+            s.attackType === 'utility'
+              ? s.attackType
+              : 'utility',
+          summary: str(s.summary, ''),
+        }))
+    : base.knownSpells;
+
+  const cleanFeatures: CharacterFeatureAction[] = Array.isArray(p.featureActions)
+    ? p.featureActions
+        .filter((f): f is CharacterFeatureAction => Boolean(f && typeof f === 'object'))
+        .map((f, idx) => ({
+          ...f,
+          id: str(f.id, `feat-act-${idx + 1}`) || `feat-act-${idx + 1}`,
+          name: str(f.name, `特性 ${idx + 1}`).trim() || `特性 ${idx + 1}`,
+          actionCost:
+            f.actionCost === 'bonus' || f.actionCost === 'reaction' || f.actionCost === 'free'
+              ? f.actionCost
+              : 'action',
+          summary: str(f.summary, ''),
+        }))
+    : base.featureActions;
+
+  const cleanInventory: InventoryItem[] = Array.isArray(p.inventory)
+    ? p.inventory
+        .filter((i): i is InventoryItem => Boolean(i && typeof i === 'object'))
+        .map((i, idx) => ({
+          ...i,
+          id: str(i.id, `inv-${idx + 1}`) || `inv-${idx + 1}`,
+          name: str(i.name, `物品 ${idx + 1}`).trim() || `物品 ${idx + 1}`,
+          kind: validItemKinds.includes(i.kind) ? i.kind : 'gear',
+          quantity: Math.max(0, Math.floor(num(i.quantity, 1))),
+          weightLb: Math.max(0, num(i.weightLb, 0)),
+          equipped: Boolean(i.equipped),
+          attuned: Boolean(i.attuned),
+          summary: str(i.summary, ''),
+        }))
+    : base.inventory || [];
+
+  const cleanBuffs: CustomBuff[] = Array.isArray(p.customBuffs)
+    ? p.customBuffs
+        .filter((b): b is CustomBuff => Boolean(b && typeof b === 'object'))
+        .map((b, idx) => ({
+          ...b,
+          id: str(b.id, `buff-${idx + 1}`) || `buff-${idx + 1}`,
+          name: str(b.name, `状态效果 ${idx + 1}`).trim() || `状态效果 ${idx + 1}`,
+          polarity: b.polarity === 'debuff' ? 'debuff' : 'buff',
+          durationMode:
+            b.durationMode === 'rounds' ||
+            b.durationMode === 'concentration' ||
+            b.durationMode === 'permanent'
+              ? b.durationMode
+              : 'permanent',
+        }))
+    : [];
+
+  return {
+    ...base,
+    ...p,
+    schemaVersion: CHARACTER_SCHEMA_VERSION,
+    id: str(p.id, base.id),
+    name: str(p.name, base.name).trim() || base.name,
+    race: str(p.race, base.race),
+    className: str(p.className, base.className),
+    level: Math.max(1, Math.min(20, Math.floor(num(p.level, base.level)))),
+    background: str(p.background, base.background),
+    alignment: str(p.alignment, base.alignment),
+    hitDie: validHitDie,
+    hitDice: {
+      current: Math.max(0, Math.floor(num(rawHd.current, base.hitDice.current))),
+      max: Math.max(1, Math.floor(num(rawHd.max, Math.max(1, num(p.level, base.level))))),
+    },
+    hp: {
+      current: Math.max(0, Math.floor(num(rawHp.current, base.hp.current))),
+      max: Math.max(1, Math.floor(num(rawHp.max, base.hp.max))),
+      temp: Math.max(0, Math.floor(num(rawHp.temp, 0))),
+    },
+    ac: Math.max(1, Math.floor(num(p.ac, base.ac))),
+    speed: Math.max(0, Math.floor(num(p.speed, base.speed))),
+    abilities: {
+      str: Math.max(1, Math.min(30, Math.floor(num(rawAb.str, 10)))),
+      dex: Math.max(1, Math.min(30, Math.floor(num(rawAb.dex, 10)))),
+      con: Math.max(1, Math.min(30, Math.floor(num(rawAb.con, 10)))),
+      int: Math.max(1, Math.min(30, Math.floor(num(rawAb.int, 10)))),
+      wis: Math.max(1, Math.min(30, Math.floor(num(rawAb.wis, 10)))),
+      cha: Math.max(1, Math.min(30, Math.floor(num(rawAb.cha, 10)))),
+    },
+    savingThrows: { ...base.savingThrows, ...(p.savingThrows && typeof p.savingThrows === 'object' ? p.savingThrows : {}) },
+    skills: { ...base.skills, ...(p.skills && typeof p.skills === 'object' ? p.skills : {}) },
+    spellSlots: mergedSlots,
+    pactSlots: {
+      level: Math.max(1, Math.min(5, Math.floor(num(rawPact.level, 1)))),
+      max: Math.max(0, Math.floor(num(rawPact.max, 0))),
+      used: Math.max(0, Math.floor(num(rawPact.used, 0))),
+    },
+    resources: cleanResources,
+    attacks: cleanAttacks,
+    knownSpells: cleanSpells,
+    featureActions: cleanFeatures,
+    inventory: cleanInventory,
+    customBuffs: cleanBuffs,
+    currency: {
+      cp: Math.max(0, Math.floor(num(rawCur.cp, 0))),
+      sp: Math.max(0, Math.floor(num(rawCur.sp, 0))),
+      ep: Math.max(0, Math.floor(num(rawCur.ep, 0))),
+      gp: Math.max(0, Math.floor(num(rawCur.gp, 0))),
+      pp: Math.max(0, Math.floor(num(rawCur.pp, 0))),
+    },
+    deathSaves: {
+      successes: Math.max(0, Math.min(3, Math.floor(num(rawDs.successes, 0)))),
+      failures: Math.max(0, Math.min(3, Math.floor(num(rawDs.failures, 0)))),
+      stable: Boolean(rawDs.stable),
+    },
+    conditions: Array.isArray(p.conditions) ? p.conditions.filter((c): c is string => typeof c === 'string') : [],
+    exhaustion: Math.max(0, Math.min(6, Math.floor(num(p.exhaustion, 0)))),
+    concentrating: Boolean(p.concentrating),
+    concentrationSpell: str(p.concentrationSpell, ''),
+    inspiration: Boolean(p.inspiration),
+    proficienciesText: str(p.proficienciesText, base.proficienciesText),
+    equipment: str(p.equipment, base.equipment),
+    featuresAndNotes: str(p.featuresAndNotes, base.featuresAndNotes),
+    updatedAt: Date.now(),
+  };
+}
+
+/**
+ * Unified ModulePackage sanitizer & schema migrator (used across DM JSON import, LocalStorage draft load,
+ * server RoomSnapshot import, and disk room restoration). Prevents crashes from malformed nested fields.
+ */
+export function sanitizeModulePackage5e(raw: unknown): ModulePackage {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('无效的模组 JSON 对象');
+  }
+  const obj = raw as Partial<ModulePackage>;
+  if (!Array.isArray(obj.scenes)) {
+    throw new Error('JSON 缺少 scenes 数组，不符合标准模组协议');
+  }
+  const asStr = (v: unknown, def = '') =>
+    typeof v === 'string' ? v : v != null ? String(v) : def;
+  const asNum = (v: unknown, def: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : Number.isFinite(Number(v)) ? Number(v) : def;
+
+  return {
+    schemaVersion: MODULE_SCHEMA_VERSION,
+    meta: {
+      title: asStr(obj.meta?.title, '未命名模组').trim() || '未命名模组',
+      summary: asStr(obj.meta?.summary),
+      levelRange: asStr(obj.meta?.levelRange, '1-3 级') || '1-3 级',
+      dmNotes: asStr(obj.meta?.dmNotes),
+    },
+    scenes: obj.scenes
+      .filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
+      .map((s, idx) => ({
+        id: asStr(s.id, `scene-${idx + 1}`).trim() || `scene-${idx + 1}`,
+        chapter: asStr(s.chapter, '章节') || '章节',
+        title: asStr(s.title, `场景 ${idx + 1}`).trim() || `场景 ${idx + 1}`,
+        status:
+          s.status === 'active' || s.status === 'completed' || s.status === 'unvisited'
+            ? s.status
+            : idx === 0
+              ? 'active'
+              : 'unvisited',
+        readAloud: asStr(s.readAloud),
+        dmSecrets: asStr(s.dmSecrets),
+        linkedMapId: typeof s.linkedMapId === 'string' && s.linkedMapId.trim() ? s.linkedMapId : undefined,
+        linkedEntityIds: Array.isArray(s.linkedEntityIds)
+          ? s.linkedEntityIds.filter((x): x is string => typeof x === 'string')
+          : [],
+        handouts: Array.isArray(s.handouts)
+          ? s.handouts
+              .filter((h) => Boolean(h && typeof h === 'object'))
+              .map((h, hIdx) => ({
+                title: asStr(h.title, `线索 ${hIdx + 1}`).trim() || `线索 ${hIdx + 1}`,
+                content: asStr(h.content),
+                ...(typeof h.imageUrl === 'string' && h.imageUrl ? { imageUrl: h.imageUrl } : {}),
+              }))
+          : [],
+        branches: Array.isArray(s.branches)
+          ? s.branches
+              .filter((b) => Boolean(b && typeof b === 'object' && typeof b.targetSceneId === 'string'))
+              .map((b, bIdx) => ({
+                label: asStr(b.label, `分支 ${bIdx + 1}`).trim() || `分支 ${bIdx + 1}`,
+                targetSceneId: asStr(b.targetSceneId),
+              }))
+          : [],
+      })),
+    maps: Array.isArray(obj.maps)
+      ? obj.maps
+          .filter((m): m is NonNullable<typeof m> => Boolean(m && typeof m === 'object'))
+          .map((m, idx) => ({
+            id: asStr(m.id, `map-${idx + 1}`).trim() || `map-${idx + 1}`,
+            name: asStr(m.name, `地图 ${idx + 1}`).trim() || `地图 ${idx + 1}`,
+            imageUrl: asStr(m.imageUrl),
+            gridSize: Math.max(16, Math.min(200, Math.round(asNum(m.gridSize, 64)))),
+            presetTokens: Array.isArray(m.presetTokens)
+              ? m.presetTokens
+                  .filter((p) => Boolean(p && typeof p === 'object' && typeof p.entityId === 'string'))
+                  .map((p) => ({
+                    entityId: asStr(p.entityId),
+                    ...(typeof p.label === 'string' ? { label: p.label } : {}),
+                    x: Math.max(0, Math.round(asNum(p.x, 3))),
+                    y: Math.max(0, Math.round(asNum(p.y, 3))),
+                    sizeInCells:
+                      p.sizeInCells !== undefined
+                        ? Math.max(1, Math.min(4, Math.round(asNum(p.sizeInCells, 1))))
+                        : undefined,
+                    isHidden: p.isHidden !== undefined ? Boolean(p.isHidden) : undefined,
+                  }))
+              : [],
+          }))
+      : [],
+    entities: Array.isArray(obj.entities)
+      ? obj.entities
+          .filter((e): e is NonNullable<typeof e> => Boolean(e && typeof e === 'object'))
+          .map((e, idx) => {
+            let safeStatBlock: MonsterStatBlock | undefined;
+            if (e.statBlock && typeof e.statBlock === 'object') {
+              const sb = e.statBlock as Partial<MonsterStatBlock>;
+              const rawAb = (sb.abilities && typeof sb.abilities === 'object'
+                ? sb.abilities
+                : {}) as Partial<Record<AbilityKey, number>>;
+              safeStatBlock = {
+                ...sb,
+                id: asStr(sb.id, asStr(e.id, `ent-${idx + 1}`)) || `ent-${idx + 1}`,
+                name: asStr(sb.name, asStr(e.name, `实体 ${idx + 1}`)) || `实体 ${idx + 1}`,
+                cr: asStr(sb.cr, '1/4') || '1/4',
+                ac: Math.max(1, Math.round(asNum(sb.ac, asNum(e.ac, 12)))),
+                hp: Math.max(1, Math.round(asNum(sb.hp, asNum(e.hp, 10)))),
+                initBonus: Math.round(asNum(sb.initBonus, asNum(e.initBonus, 0))),
+                sizeAndType: asStr(sb.sizeAndType, '中型生物'),
+                speed: Math.max(0, Math.round(asNum(sb.speed, 30))),
+                abilities: {
+                  str: Math.max(1, Math.min(30, Math.round(asNum(rawAb.str, 10)))),
+                  dex: Math.max(1, Math.min(30, Math.round(asNum(rawAb.dex, 10)))),
+                  con: Math.max(1, Math.min(30, Math.round(asNum(rawAb.con, 10)))),
+                  int: Math.max(1, Math.min(30, Math.round(asNum(rawAb.int, 10)))),
+                  wis: Math.max(1, Math.min(30, Math.round(asNum(rawAb.wis, 10)))),
+                  cha: Math.max(1, Math.min(30, Math.round(asNum(rawAb.cha, 10)))),
+                },
+                traits: Array.isArray(sb.traits)
+                  ? sb.traits
+                      .filter((t) => Boolean(t && typeof t === 'object'))
+                      .map((t, tIdx) => ({
+                        name: asStr(t.name, `特性 ${tIdx + 1}`).trim() || `特性 ${tIdx + 1}`,
+                        description: asStr(t.description),
+                      }))
+                  : [],
+                actions: Array.isArray(sb.actions)
+                  ? sb.actions
+                      .filter((a): a is MonsterAction => Boolean(a && typeof a === 'object'))
+                      .map((a, aIdx) => ({
+                        ...a,
+                        id: asStr(a.id, `mact-${aIdx + 1}`) || `mact-${aIdx + 1}`,
+                        name: asStr(a.name, `动作 ${aIdx + 1}`).trim() || `动作 ${aIdx + 1}`,
+                        actionCost:
+                          a.actionCost === 'bonus' ||
+                          a.actionCost === 'reaction' ||
+                          a.actionCost === 'free'
+                            ? a.actionCost
+                            : 'action',
+                        description: asStr(a.description),
+                      }))
+                  : [],
+              };
+            }
+            return {
+              id: asStr(e.id, `ent-${idx + 1}`).trim() || `ent-${idx + 1}`,
+              name: asStr(e.name, `实体 ${idx + 1}`).trim() || `实体 ${idx + 1}`,
+              role: e.role === 'NPC' ? 'NPC' : 'Monster',
+              hp: Math.max(1, Math.round(asNum(e.hp, 10))),
+              ac: Math.max(1, Math.round(asNum(e.ac, 12))),
+              initBonus: Math.round(asNum(e.initBonus, 0)),
+              actions: asStr(e.actions),
+              personality: asStr(e.personality),
+              avatar: asStr(e.avatar),
+              ...(safeStatBlock ? { statBlock: safeStatBlock } : {}),
+            };
+          })
+      : [],
+  };
+}
+
+// ============================================================================
+// 13. Pure 5e Core Rule Calculators (Passive Perception, Spellcasting, Leveling,
+//     Attunement, Death Saves, Spell Slot Spending, Short & Long Rest)
+// ============================================================================
+
+/**
+ * PHB p.175 Passive Perception with Advantage (+5), Disadvantage (-5), and cancellation.
+ */
+export function calcPassivePerception5e(
+  character: CharacterSheet,
+  opts?: { advantage?: boolean; disadvantage?: boolean }
+): number {
+  const base = 10 + getCharacterSkillBonus5e(character, 'perception').bonus;
+  const adv = Boolean(opts?.advantage);
+  const dis = Boolean(opts?.disadvantage);
+  if (adv && !dis) return base + 5;
+  if (dis && !adv) return base - 5;
+  return base;
+}
+
+/**
+ * PHB p.205 Spellcasting Save DC & Spell Attack Bonus derived live from total level + ability.
+ */
+export function getSpellcastingStats5e(
+  character: Pick<
+    CharacterSheet,
+    'level' | 'multiclassLevels' | 'proficiencyBonusOverride' | 'abilities' | 'spellcastingAbility'
+  >
+): {
+  proficiencyBonus: number;
+  spellMod: number | null;
+  spellSaveDc: number | null;
+  spellAttackBonus: number | null;
+} {
+  const totalLevel = getTotalCharacterLevel5e(character);
+  const proficiencyBonus = character.proficiencyBonusOverride ?? calcProficiencyBonus(totalLevel);
+  if (!character.spellcastingAbility) {
+    return { proficiencyBonus, spellMod: null, spellSaveDc: null, spellAttackBonus: null };
+  }
+  const spellMod = calcAbilityMod(character.abilities[character.spellcastingAbility]);
+  return {
+    proficiencyBonus,
+    spellMod,
+    spellSaveDc: 8 + proficiencyBonus + spellMod,
+    spellAttackBonus: proficiencyBonus + spellMod,
+  };
+}
+
+/**
+ * PHB Lv.1 starting maximum HP: full hit die + CON modifier (+ optional per-level bonus), minimum 1.
+ */
+export function calcLevel1MaxHp5e(
+  hitDie: HitDieSize,
+  conScore: number,
+  bonusPerLevel = 0
+): number {
+  return Math.max(1, hitDie + calcAbilityMod(conScore) + bonusPerLevel);
+}
+
+/**
+ * PHB + Errata level-up HP gain: (fixed hitDie/2+1 OR rolled die) + CON modifier (+ bonus), minimum 1.
+ */
+export function calcLevelUpHpGain5e(params: {
+  hitDie: HitDieSize;
+  conScore: number;
+  mode: 'average' | 'roll';
+  rolledDie?: number;
+  bonusPerLevel?: number;
+}): number {
+  const baseDie =
+    params.mode === 'average'
+      ? calcHitDieAverage(params.hitDie)
+      : Math.max(1, Math.min(params.hitDie, Math.floor(params.rolledDie ?? 1)));
+  return Math.max(1, baseDie + calcAbilityMod(params.conScore) + (params.bonusPerLevel || 0));
+}
+
+/**
+ * PHB p.177 Retroactive Max HP adjustment whenever Constitution modifier changes (both increase & decrease).
+ */
+export function applyConChangeRetroactiveHp5e(params: {
+  currentMaxHp: number;
+  currentHp: number;
+  level: number;
+  oldConScore: number;
+  newConScore: number;
+}): { maxHp: number; hp: number; delta: number } {
+  const lvl = Math.max(1, Math.floor(params.level || 1));
+  const delta = (calcAbilityMod(params.newConScore) - calcAbilityMod(params.oldConScore)) * lvl;
+  const maxHp = Math.max(lvl, params.currentMaxHp + delta);
+  const hp =
+    delta > 0
+      ? Math.min(maxHp, params.currentHp + delta)
+      : Math.min(maxHp, Math.max(0, params.currentHp));
+  return { maxHp, hp, delta };
+}
+
+/**
+ * Validates Level-Up ASI (+2 / +1+1, default cap 20) vs Feat mutual exclusion.
+ */
+export function validateLevelUpAsiOrFeat5e(params: {
+  mode: 'asi' | 'feat';
+  currentAbilities: Record<AbilityKey, number>;
+  asiPicks?: AbilityKey[];
+  featId?: string;
+  abilityCap?: number;
+}): { ok: boolean; nextAbilities?: Record<AbilityKey, number>; error?: string } {
+  const cap = params.abilityCap ?? 20;
+  if (params.mode === 'feat') {
+    if (params.asiPicks && params.asiPicks.length > 0) {
+      return { ok: false, error: '专长与属性值提升（ASI）互斥，选择专长时不可同时应用 ASI 加点' };
+    }
+    const feat = SRD_FEATS.find((f) => f.id === params.featId);
+    if (!feat) {
+      return { ok: false, error: '请选择有效的 5e 专长' };
+    }
+    return { ok: true, nextAbilities: { ...params.currentAbilities } };
+  }
+
+  if (params.featId) {
+    return { ok: false, error: '属性值提升（ASI）与专长互斥，不可同时选择专长' };
+  }
+  const picks = params.asiPicks || [];
+  if (picks.length !== 2) {
+    return { ok: false, error: 'ASI 必须分配 2 点属性提升（单项 +2 或两项各 +1）' };
+  }
+  const nextAbilities = { ...params.currentAbilities };
+  for (const ab of picks) {
+    if (nextAbilities[ab] >= cap) {
+      return { ok: false, error: `属性 ${ab.toUpperCase()} 已达上限 ${cap}，无法继续通过普通 ASI 提升` };
+    }
+    nextAbilities[ab] += 1;
+  }
+  return { ok: true, nextAbilities };
+}
+
+/**
+ * Validates class Fighting Style eligibility & deduplication against already-learned styles.
+ */
+export function validateFightingStyleChoice5e(
+  character: Pick<CharacterSheet, 'className' | 'featuresAndNotes'>,
+  styleId: string
+): { ok: boolean; error?: string } {
+  const classId = resolveClassIdByName(character.className);
+  const allowed = CLASS_FIGHTING_STYLES[classId] || [];
+  const style = FIGHTING_STYLES.find((s) => s.id === styleId);
+  if (!style) return { ok: false, error: '未知的战斗风格' };
+  if (allowed.length > 0 && !allowed.includes(styleId)) {
+    return { ok: false, error: `职业【${character.className}】无法习得战斗风格【${style.name}】` };
+  }
+  const notes = character.featuresAndNotes || '';
+  if (notes.includes(style.name) || notes.includes(style.id)) {
+    return { ok: false, error: `角色已习得战斗风格【${style.name}】，不可重复选择` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Validates Feat selection (PHB p.165: prevents picking the same feat twice;
+ * for Resilient, warns/blocks if chosen ability is already at cap or already proficient).
+ */
+export function validateFeatChoice5e(
+  character: Pick<CharacterSheet, 'abilities' | 'savingThrows' | 'featuresAndNotes'>,
+  featId: string,
+  opts?: { resilientAbility?: AbilityKey; abilityCap?: number }
+): { ok: boolean; alreadyLearned?: boolean; error?: string } {
+  const feat = SRD_FEATS.find((f) => f.id === featId);
+  if (!feat) return { ok: false, error: '未知的专长' };
+  const notes = character.featuresAndNotes || '';
+  const shortName = feat.name.split('（')[0];
+  const learned =
+    notes.includes(feat.name) ||
+    notes.includes(`专长：${shortName}`) ||
+    (feat.id === 'lucky' && /幸运（Lucky）|专长：幸运/.test(notes));
+  if (learned) {
+    return { ok: false, alreadyLearned: true, error: `角色已习得专长【${feat.name}】，不可重复选择` };
+  }
+  const cap = opts?.abilityCap ?? 20;
+  if (feat.chooseSaveAbility && opts?.resilientAbility) {
+    const ab = opts.resilientAbility;
+    if ((character.abilities[ab] ?? 10) >= cap) {
+      return { ok: false, error: `属性 ${ab.toUpperCase()} 已达上限 ${cap}，无法通过强韧专长继续提升` };
+    }
+    if ((character.savingThrows[ab] || 0) >= 1) {
+      return { ok: false, error: `角色已拥有 ${ab.toUpperCase()} 豁免熟练，请选择其他未熟练属性` };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Validates Warlock Eldritch Invocation deduplication, minimum Warlock level, and Pact Boon prerequisite.
+ */
+export function validateEldritchInvocationChoice5e(
+  character: Pick<CharacterSheet, 'className' | 'level' | 'multiclassLevels' | 'featuresAndNotes'>,
+  invocationId: string,
+  opts?: { warlockLevel?: number; pactBoon?: string }
+): { ok: boolean; error?: string } {
+  const inv = ELDRITCH_INVOCATIONS.find((x) => x.id === invocationId);
+  if (!inv) return { ok: false, error: '未知的魔能祈唤' };
+
+  const notes = character.featuresAndNotes || '';
+  if (notes.includes(inv.name) || notes.includes(inv.id)) {
+    return { ok: false, error: `已习得魔能祈唤【${inv.name}】，不可重复选择` };
+  }
+
+  let warlockLvl = opts?.warlockLevel;
+  if (warlockLvl === undefined) {
+    if (resolveClassIdByName(character.className) === 'warlock') {
+      warlockLvl = getPrimaryClassLevel5e(character);
+    } else {
+      const mcWarlock = (character.multiclassLevels || []).find(
+        (m) => resolveClassIdByName(m.className) === 'warlock'
+      );
+      warlockLvl = mcWarlock?.level ?? 0;
+    }
+  }
+
+  if (inv.minLevel && warlockLvl < inv.minLevel) {
+    return {
+      ok: false,
+      error: `魔能祈唤【${inv.name}】需要邪术师至少达到 ${inv.minLevel} 级（当前 ${warlockLvl} 级）`,
+    };
+  }
+
+  if (inv.requiredPactBoon) {
+    const inferredBoon =
+      opts?.pactBoon ||
+      (/契约之刃|Pact of the Blade|pact-blade/i.test(notes)
+        ? 'pact-blade'
+        : /契约之书|Pact of the Tome|pact-tome/i.test(notes)
+          ? 'pact-tome'
+          : /契约之链|Pact of the Chain|pact-chain/i.test(notes)
+            ? 'pact-chain'
+            : undefined);
+    if (inferredBoon !== inv.requiredPactBoon) {
+      return {
+        ok: false,
+        error: `魔能祈唤【${inv.name}】要求先拥有对应魔契恩赐（${inv.requiredPactBoon}）`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * PHB p.138 Magic Item Attunement toggle validator:
+ * - Maximum 3 attuned items at a time
+ * - Cannot attune to more than one copy of the same-named magic item
+ * - Automatically recomputes AC & speed when attuning or unattuning
+ */
+export function evaluateAttunementChange5e(
+  character: CharacterSheet,
+  itemId: string
+): {
+  ok: boolean;
+  attuned?: boolean;
+  attunedCount?: number;
+  nextCharacter?: CharacterSheet;
+  error?: string;
+} {
+  const inv = character.inventory || [];
+  const target = inv.find((i) => i.id === itemId);
+  if (!target || !target.requiresAttunement) {
+    return { ok: false, error: '该物品无需同调或不存在' };
+  }
+
+  const nextAttuned = !target.attuned;
+  const attunedItems = inv.filter((i) => i.attuned);
+  if (nextAttuned) {
+    if (attunedItems.length >= 3) {
+      return { ok: false, error: '5e 规则：每名角色最多同时同调 3 件魔法物品！' };
+    }
+    const normTargetName = target.name.trim().toLowerCase();
+    const sameNameExists = attunedItems.some(
+      (i) => i.id !== target.id && i.name.trim().toLowerCase() === normTargetName
+    );
+    if (sameNameExists) {
+      return {
+        ok: false,
+        error: `5e 规则（PHB p.138）：不可同时同调两件同名魔法物品【${target.name}】！`,
+      };
+    }
+  }
+
+  const prevDerived = computeEquipmentDerivedStats5e(character);
+  const nextInv = inv.map((i) => (i.id === itemId ? { ...i, attuned: nextAttuned } : i));
+  const nextChar: CharacterSheet = { ...character, inventory: nextInv };
+  const nextDerived = computeEquipmentDerivedStats5e(nextChar);
+  if (nextDerived.computedAc !== null) {
+    nextChar.ac = nextDerived.computedAc;
+  }
+  const speedDelta = nextDerived.speedBonus - prevDerived.speedBonus;
+  if (speedDelta !== 0) {
+    nextChar.speed = Math.max(5, (character.speed || 30) + speedDelta);
+  }
+
+  return {
+    ok: true,
+    attuned: nextAttuned,
+    attunedCount: nextDerived.attunedCount,
+    nextCharacter: nextChar,
+  };
+}
+
+/**
+ * PHB p.197 Pure Death Saving Throw evaluator (10+ success, 3 successes -> stable,
+ * Nat 1 -> +2 failures, Nat 20 -> regain 1 HP & reset counts).
+ */
+export function evaluateDeathSaveRoll5e(
+  current: DeathSavesState,
+  naturalRoll: number,
+  opts?: { totalRoll?: number; threeSuccessHealHouseRule?: boolean }
+): {
+  deathSaves: DeathSavesState;
+  hpRestored: number;
+  outcome: 'none' | 'crit_wake' | 'success' | 'stable' | 'fail' | 'crit_fail' | 'dead';
+  noRollNeeded?: boolean;
+} {
+  if (current.stable || current.failures >= 3) {
+    return { deathSaves: { ...current }, hpRestored: 0, outcome: 'none', noRollNeeded: true };
+  }
+
+  if (naturalRoll === 20) {
+    return {
+      deathSaves: { successes: 0, failures: 0, stable: false },
+      hpRestored: 1,
+      outcome: 'crit_wake',
+    };
+  }
+
+  if (naturalRoll === 1) {
+    const nextFails = Math.min(3, current.failures + 2);
+    return {
+      deathSaves: { successes: current.successes, failures: nextFails, stable: false },
+      hpRestored: 0,
+      outcome: nextFails >= 3 ? 'dead' : 'crit_fail',
+    };
+  }
+
+  const effectiveTotal = opts?.totalRoll ?? naturalRoll;
+  if (effectiveTotal >= 10) {
+    const nextSucc = Math.min(3, current.successes + 1);
+    if (nextSucc >= 3 && opts?.threeSuccessHealHouseRule) {
+      return {
+        deathSaves: { successes: 0, failures: 0, stable: false },
+        hpRestored: 1,
+        outcome: 'crit_wake',
+      };
+    }
+    return {
+      deathSaves: {
+        successes: nextSucc,
+        failures: current.failures,
+        stable: nextSucc >= 3,
+      },
+      hpRestored: 0,
+      outcome: nextSucc >= 3 ? 'stable' : 'success',
+    };
+  }
+
+  const nextFails = Math.min(3, current.failures + 1);
+  return {
+    deathSaves: { successes: current.successes, failures: nextFails, stable: false },
+    hpRestored: 0,
+    outcome: nextFails >= 3 ? 'dead' : 'fail',
+  };
+}
+
+/**
+ * Pure 5e Spell Slot Spending & Validation (handles Cantrips, Rituals, Pact Slots,
+ * lower-level rejection, and exhausted slot detection with higher-slot hints).
+ */
+export function spendSpellSlot5e(
+  character: CharacterSheet,
+  params: {
+    spellLevel: number;
+    castLevel?: number;
+    isRitual?: boolean;
+    usePactSlot?: boolean;
+  }
+): {
+  ok: boolean;
+  slotConsumed: boolean;
+  usedPactSlot?: boolean;
+  nextCharacter?: CharacterSheet;
+  availableHigherLevels?: SpellLevel[];
+  error?: string;
+} {
+  const baseLevel = Math.max(0, Math.min(9, Math.floor(params.spellLevel)));
+  if (baseLevel === 0) {
+    return { ok: true, slotConsumed: false, nextCharacter: character };
+  }
+
+  if (params.isRitual) {
+    const ritualCheck = isClassRitualCaster5e(character);
+    if (!ritualCheck.allowed) {
+      return { ok: false, slotConsumed: false, error: ritualCheck.reason || '当前职业无法进行仪式施法' };
+    }
+    return { ok: true, slotConsumed: false, nextCharacter: character };
+  }
+
+  const castLevel = (params.castLevel ?? baseLevel) as SpellLevel;
+  if (castLevel < baseLevel) {
+    return {
+      ok: false,
+      slotConsumed: false,
+      error: `无法使用 ${castLevel} 环法术位施放基础为 ${baseLevel} 环的法术`,
+    };
+  }
+
+  if (params.usePactSlot) {
+    const pact = character.pactSlots;
+    if (!pact || pact.max <= 0 || pact.used >= pact.max) {
+      return { ok: false, slotConsumed: false, error: '契约法术位已耗尽！' };
+    }
+    if (pact.level < baseLevel) {
+      return {
+        ok: false,
+        slotConsumed: false,
+        error: `契约法术位环阶（${pact.level} 环）低于该法术基础环阶（${baseLevel} 环）`,
+      };
+    }
+    return {
+      ok: true,
+      slotConsumed: true,
+      usedPactSlot: true,
+      nextCharacter: {
+        ...character,
+        pactSlots: { ...pact, used: pact.used + 1 },
+      },
+    };
+  }
+
+  const slot = character.spellSlots[castLevel];
+  if (slot && slot.max > 0 && slot.used < slot.max) {
+    return {
+      ok: true,
+      slotConsumed: true,
+      usedPactSlot: false,
+      nextCharacter: {
+        ...character,
+        spellSlots: {
+          ...character.spellSlots,
+          [castLevel]: { ...slot, used: slot.used + 1 },
+        },
+      },
+    };
+  }
+
+  const availableHigherLevels = ([1, 2, 3, 4, 5, 6, 7, 8, 9] as SpellLevel[]).filter((lvl) => {
+    if (lvl <= castLevel) return false;
+    const s = character.spellSlots[lvl];
+    return Boolean(s && s.max > 0 && s.used < s.max);
+  });
+
+  return {
+    ok: false,
+    slotConsumed: false,
+    availableHigherLevels,
+    error:
+      availableHigherLevels.length > 0
+        ? `${castLevel} 环法术位已耗尽（可使用更高环阶：${availableHigherLevels.join('/')} 环升环施法）`
+        : `${castLevel} 环法术位已耗尽，且无可用高位法术位！`,
+  };
+}
+
+/**
+ * PHB p.186 Pure Short Rest resolver:
+ * - Spends provided hit die rolls (each + CON mod, minimum 1 HP, optional Song of Rest bonus on 1st die)
+ * - Caps HP at maxHp; waking from 0 HP clears Unconscious & resets death saves
+ * - Resets short-rest resources & Warlock Pact Slots (leaving long-rest resources untouched)
+ */
+export function applyShortRest5e(
+  character: CharacterSheet,
+  opts?: { hitDiceRolls?: number[]; songOfRestBonus?: number }
+): {
+  nextCharacter: CharacterSheet;
+  diceSpent: number;
+  totalHealed: number;
+} {
+  const conMod = calcAbilityMod(character.abilities.con);
+  const rolls = opts?.hitDiceRolls || [];
+  let curHp = character.hp.current;
+  let curHd = character.hitDice.current;
+  let diceSpent = 0;
+  let totalHealed = 0;
+
+  for (let i = 0; i < rolls.length; i++) {
+    if (curHd <= 0) break;
+    const songExtra = i === 0 ? Math.max(0, opts?.songOfRestBonus || 0) : 0;
+    const healAmt = Math.max(1, Math.floor(rolls[i]) + conMod + songExtra);
+    const nextHp = Math.min(character.hp.max, curHp + healAmt);
+    totalHealed += Math.max(0, nextHp - curHp);
+    curHp = nextHp;
+    curHd -= 1;
+    diceSpent += 1;
+  }
+
+  const wokeUp = character.hp.current === 0 && curHp > 0;
+  const nextCharacter: CharacterSheet = {
+    ...character,
+    hp: { ...character.hp, current: curHp },
+    hitDice: { ...character.hitDice, current: curHd },
+    pactSlots: { ...character.pactSlots, used: 0 },
+    resources: character.resources.map((r) =>
+      r.resetOn === 'short' ? { ...r, current: r.max } : r
+    ),
+    ...(wokeUp
+      ? {
+          conditions: (character.conditions || []).filter((c) => c !== '昏迷'),
+          deathSaves: { successes: 0, failures: 0, stable: false },
+        }
+      : {}),
+  };
+
+  return { nextCharacter, diceSpent, totalHealed };
+}
+
+/**
+ * PHB p.186 Pure Long Rest resolver:
+ * - Restores HP to max, clears Temp HP, clears death saves & Unconscious
+ * - Recovers Math.max(1, Math.floor(hitDice.max / 2)) hit dice
+ * - Resets all spell slots, pact slots, Arcane Recovery, short & long rest resources
+ * - Reduces Exhaustion by 1 level (minimum 0)
+ */
+export function applyLongRest5e(character: CharacterSheet): {
+  nextCharacter: CharacterSheet;
+  recoveredHitDice: number;
+  nextExhaustion: number;
+} {
+  const recoverDice = Math.max(1, Math.floor(character.hitDice.max / 2));
+  const nextHitDice = Math.min(character.hitDice.max, character.hitDice.current + recoverDice);
+  const resetSlots = { ...character.spellSlots };
+  for (const lvl of [1, 2, 3, 4, 5, 6, 7, 8, 9] as SpellLevel[]) {
+    if (resetSlots[lvl]) {
+      resetSlots[lvl] = { ...resetSlots[lvl], used: 0 };
+    }
+  }
+  const nextExhaustion = Math.max(0, (character.exhaustion || 0) - 1);
+
+  const nextCharacter: CharacterSheet = {
+    ...character,
+    hp: { current: character.hp.max, max: character.hp.max, temp: 0 },
+    hitDice: { ...character.hitDice, current: nextHitDice },
+    spellSlots: resetSlots,
+    pactSlots: { ...character.pactSlots, used: 0 },
+    resources: character.resources.map((r) => ({ ...r, current: r.max })),
+    arcaneRecoveryUsed: false,
+    deathSaves: { successes: 0, failures: 0, stable: false },
+    relentlessEnduranceUsed: false,
+    exhaustion: nextExhaustion,
+    wildShapeForm: null,
+    tempAcBonus: 0,
+    concentrating: false,
+    concentrationSpell: '',
+    conditions: (character.conditions || []).filter(
+      (c) => c !== '专注' && c !== '昏迷' && (nextExhaustion > 0 || c !== '力竭')
+    ),
+  };
+
+  return {
+    nextCharacter,
+    recoveredHitDice: nextHitDice - character.hitDice.current,
+    nextExhaustion,
   };
 }

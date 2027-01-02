@@ -28,6 +28,8 @@ import {
   isTokenInsideHazardZone5e,
   resolveMonsterStatBlock,
   rollDiceExpression,
+  tryRollDiceExpression,
+  snapTokenCoordToGrid5e,
   type AbilityKey,
   type AdvantageMode,
   type AoeTemplateGeometry,
@@ -48,11 +50,13 @@ import {
   clearConcentrationLinks,
   dmChannel,
   emitNeutralProvocation,
+  plChannel,
   recordSessionStat,
   getNearbyPaladinAura,
   releaseOutOfReachGrapples,
   syncMemberFromCombatant,
 } from '../sockets/helpers.js';
+import { isTokenVisibleToPl, sanitizeTokenForPl } from './sanitizer.js';
 
 export interface UndoSnapshot {
   token: string;
@@ -68,6 +72,12 @@ export interface UndoSnapshot {
   prevWildShapeForm?: WildShapeFormState | null;
   prevMaxMovement?: number;
   prevTokenSize?: number;
+  prevArmorOfAgathys?: Combatant['armorOfAgathys'];
+  prevWakeOnDamage?: boolean;
+  prevRegenSuppressed?: boolean;
+  prevWaterElementalFrozen?: boolean;
+  prevRelentlessRageDc?: number;
+  prevConcentrationLinks?: Combatant['concentrationLinks'];
   createdAt: number;
 }
 
@@ -80,12 +90,23 @@ export interface SaveBatchTargetResult {
   autoFailReason?: string;
   legendaryUsed?: boolean;
   magicResistanceAdv?: boolean;
+  /** Rollback metadata so Boss Legendary Resistance cleanly undoes immediate failure side-effects */
+  rollback?: {
+    appliedSlow?: boolean;
+    appliedBanish?: boolean;
+    appliedPolymorph?: boolean;
+    appliedGrapple?: boolean;
+    reducedMaxHp?: number;
+    appliedExtraConditions?: ConditionTag[];
+    prevTokenPos?: { x: number; y: number };
+  };
 }
 
 export interface SaveBatchState {
   id: string;
   roomCode: string;
   casterSocketId: string;
+  casterClientId?: string;
   sourceName: string;
   effectName: string;
   saveAbility: AbilityKey;
@@ -98,6 +119,7 @@ export interface SaveBatchState {
   reduceMaxHpOnFail?: boolean;
   reduceMaxHpAmount?: number;
   contestedKind?: 'grapple' | 'shove';
+  carefulProtectedIds?: string[];
   resolved: boolean;
   targets: SaveBatchTargetResult[];
   createdAt: number;
@@ -135,9 +157,28 @@ function pruneStores(): void {
     const oldest = Array.from(undoStore.keys()).slice(0, 30);
     oldest.forEach((k) => undoStore.delete(k));
   }
+  if (recentHitDamageUndo.size > 60) {
+    const now = Date.now();
+    for (const [k, rec] of recentHitDamageUndo.entries()) {
+      if (now - rec.createdAt > 60_000) recentHitDamageUndo.delete(k);
+    }
+    if (recentHitDamageUndo.size > 100) {
+      Array.from(recentHitDamageUndo.keys())
+        .slice(0, 30)
+        .forEach((k) => recentHitDamageUndo.delete(k));
+    }
+  }
   if (saveBatchStore.size > 60) {
     const oldest = Array.from(saveBatchStore.keys()).slice(0, 20);
     oldest.forEach((k) => saveBatchStore.delete(k));
+  }
+  if (recentHitDamageUndo.size > 80) {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const [k, v] of recentHitDamageUndo.entries()) {
+      if (v.createdAt < cutoff || recentHitDamageUndo.size > 80) {
+        recentHitDamageUndo.delete(k);
+      }
+    }
   }
 }
 
@@ -350,8 +391,10 @@ export function pushCombatantTokenAway(
   const snappedX = Math.max(half, Math.min(1600 - half, Math.round((rawX - half) / g) * g + half));
   const snappedY = Math.max(half, Math.min(1040 - half, Math.round((rawY - half) / g) * g + half));
 
+  const wasVisibleToPl = isTokenVisibleToPl(targetTok, room.battleMap);
   targetTok.x = Math.round(snappedX);
   targetTok.y = Math.round(snappedY);
+  const nowVisibleToPl = isTokenVisibleToPl(targetTok, room.battleMap);
 
   // V28: Mounted Combat (PHB p.198) — forced movement on a mounted rider forces a DC 10 DEX save or dismounts!
   if (targetTok.mountedOnTokenId) {
@@ -361,25 +404,35 @@ export function pushCombatantTokenAway(
       id: `mount-push-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       timestamp: Date.now(),
       kind: 'system',
-      visibility: 'public',
+      visibility: targetTok.isHidden || (!wasVisibleToPl && !nowVisibleToPl) ? 'dm' : 'public',
       senderName: '骑乘坠马',
       senderRole: 'DM',
       content: `🐴【${target.name}】在骑乘状态遭到【${effectName}】强制位移，已自动下马（5e PHB p.198：需过 DC 10 敏捷豁免，失败将倒地）！`,
     });
   }
 
-  const targetChannel = targetTok.isHidden ? dmChannel(room.roomCode) : allChannel(room.roomCode);
-  io.to(targetChannel).emit('token:moved', {
+  io.to(dmChannel(room.roomCode)).emit('token:moved', {
     tokenId: targetTok.id,
     x: targetTok.x,
     y: targetTok.y,
   });
+  if (wasVisibleToPl && nowVisibleToPl) {
+    io.to(plChannel(room.roomCode)).emit('token:moved', {
+      tokenId: targetTok.id,
+      x: targetTok.x,
+      y: targetTok.y,
+    });
+  } else if (!wasVisibleToPl && nowVisibleToPl) {
+    io.to(plChannel(room.roomCode)).emit('token:upserted', { token: sanitizeTokenForPl(targetTok) });
+  } else if (wasVisibleToPl && !nowVisibleToPl) {
+    io.to(plChannel(room.roomCode)).emit('token:removed', { tokenId: targetTok.id });
+  }
 
   appendLog(io, room, {
     id: `push-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     timestamp: Date.now(),
     kind: 'system',
-    visibility: targetTok.isHidden ? 'dm' : 'public',
+    visibility: targetTok.isHidden || (!wasVisibleToPl && !nowVisibleToPl) ? 'dm' : 'public',
     senderName: '强制位移',
     senderRole: 'DM',
     content: isPull
@@ -423,6 +476,14 @@ export function applyHpDeltaToCombatant(
   const prevMaxMovement = target.turnEconomy?.maxMovement;
   const prevTok = findTokenForCombatant(target, room.battleMap.tokens);
   const prevTokenSize = prevTok?.sizeInCells;
+  const prevArmorOfAgathys = target.armorOfAgathys ? { ...target.armorOfAgathys } : undefined;
+  const prevWakeOnDamage = target.wakeOnDamage;
+  const prevRegenSuppressed = target.regenSuppressed;
+  const prevWaterElementalFrozen = target.waterElementalFrozen;
+  const prevRelentlessRageDc = target.relentlessRageDc;
+  const prevConcentrationLinks = target.concentrationLinks
+    ? target.concentrationLinks.map((l) => ({ ...l }))
+    : undefined;
 
   let effectiveDelta = delta;
   let modTag: 'resistant' | 'immune' | 'vulnerable' | 'absorb' | undefined;
@@ -641,6 +702,9 @@ export function applyHpDeltaToCombatant(
       const pcTok = findTokenForCombatant(target, room.battleMap.tokens);
       if (pcTok && pcTok.sizeInCells !== 1) {
         pcTok.sizeInCells = 1;
+        const g = Math.max(16, room.battleMap.gridSize || 64);
+        pcTok.x = snapTokenCoordToGrid5e(pcTok.x, 1, g);
+        pcTok.y = snapTokenCoordToGrid5e(pcTok.y, 1, g);
         broadcastMap(io, room);
       }
       if (ownerMember?.socketId) {
@@ -1080,6 +1144,12 @@ export function applyHpDeltaToCombatant(
     prevWildShapeForm,
     prevMaxMovement,
     prevTokenSize,
+    prevArmorOfAgathys,
+    prevWakeOnDamage,
+    prevRegenSuppressed,
+    prevWaterElementalFrozen,
+    prevRelentlessRageDc,
+    prevConcentrationLinks,
     createdAt: Date.now(),
   });
   if (effectiveDelta < 0) {
@@ -1103,6 +1173,7 @@ export function applyHpDeltaToCombatant(
     recordSessionStat(io, room, {
       actorName: target.name,
       isPc: target.type === 'pc',
+      hidden: Boolean(target.isHidden),
       damageTaken: dealtAmt,
     });
     if (opts?.attackerName) {
@@ -1113,6 +1184,7 @@ export function applyHpDeltaToCombatant(
       recordSessionStat(io, room, {
         actorName: opts.attackerName,
         isPc: atkCmb ? atkCmb.type === 'pc' : !isCombatantHostileToParty(target),
+        hidden: Boolean(target.isHidden || atkCmb?.isHidden),
         damageDealt: dealtAmt,
         kills: killedHostile ? 1 : 0,
         highlight: killedHostile ? `⚔️【${opts.attackerName}】终结了【${target.name}】（${reasonLabel} ${dealtAmt} 伤）` : undefined,
@@ -1336,7 +1408,7 @@ export function applyHpDeltaToCombatant(
         id: `dburst-${Date.now()}`,
         timestamp: Date.now(),
         kind: 'system',
-        visibility: 'public',
+        visibility: target.isHidden ? 'dm' : 'public',
         senderName: '死亡自爆',
         senderRole: 'DM',
         content: `💥【${target.name}】阵亡瞬间触发【${burst.name}】！${burst.radiusFt} 尺范围内（${victimIds.length} 个单位）须进行 DC ${burst.saveDc} 豁免，承受 ${burst.damageExpr} ${burst.damageType}伤害（成功减半）！`,
@@ -1482,9 +1554,20 @@ export function undoCombatEffect(
     const tok = findTokenForCombatant(target, room.battleMap.tokens);
     if (tok && tok.sizeInCells !== snap.prevTokenSize) {
       tok.sizeInCells = snap.prevTokenSize;
+      const g = Math.max(16, room.battleMap.gridSize || 64);
+      tok.x = snapTokenCoordToGrid5e(tok.x, tok.sizeInCells, g);
+      tok.y = snapTokenCoordToGrid5e(tok.y, tok.sizeInCells, g);
       broadcastMap(io, room);
     }
   }
+  target.armorOfAgathys = snap.prevArmorOfAgathys ? { ...snap.prevArmorOfAgathys } : undefined;
+  target.wakeOnDamage = snap.prevWakeOnDamage;
+  target.regenSuppressed = snap.prevRegenSuppressed;
+  target.waterElementalFrozen = snap.prevWaterElementalFrozen;
+  target.relentlessRageDc = snap.prevRelentlessRageDc;
+  target.concentrationLinks = snap.prevConcentrationLinks
+    ? snap.prevConcentrationLinks.map((l) => ({ ...l }))
+    : undefined;
   target.healthTier = computeHealthTier(target.hp, target.maxHp);
   undoStore.delete(undoToken);
 
@@ -1646,23 +1729,24 @@ function emitSaveBatchUpdate(io: Server, room: ServerRoomState, batch: SaveBatch
     resolved: batch.resolved,
     targets: batch.targets,
   };
-  if (batch.casterSocketId) {
-    const casterIsDm = Object.values(room.members).some(
-      (m) => m.socketId === batch.casterSocketId && m.role === 'DM'
-    );
+  // Resolve live socketId via casterClientId so reconnects never orphan SaveBatch updates!
+  const liveCasterMember = batch.casterClientId
+    ? room.members[batch.casterClientId]
+    : Object.values(room.members).find((m) => m.socketId === batch.casterSocketId);
+  const liveCasterSocketId = liveCasterMember?.socketId || batch.casterSocketId;
+  if (liveCasterSocketId) {
+    const casterIsDm = liveCasterMember?.role === 'DM';
     const casterPayload = casterIsDm
       ? payload
       : {
           ...payload,
-          targets: batch.targets.map((t) => {
+          // Filter out hidden enemies completely from PL caster payload (prevents AoE hidden-enemy radar!)
+          targets: batch.targets.filter((t) => {
             const cmb = room.combat.combatants.find((c) => c.id === t.combatantId);
-            if (cmb?.isHidden) {
-              return { ...t, name: '隐藏目标（范围波及）', rollTotal: undefined };
-            }
-            return t;
+            return !cmb?.isHidden;
           }),
         };
-    io.to(batch.casterSocketId).emit('combat:save-batch-updated', casterPayload);
+    io.to(liveCasterSocketId).emit('combat:save-batch-updated', casterPayload);
   }
   io.to(dmChannel(room.roomCode)).emit('combat:save-batch-updated', payload);
 }
@@ -1672,6 +1756,7 @@ export function initiateSaveBatch(
   room: ServerRoomState,
   casterSocketId: string,
   opts: {
+    casterClientId?: string;
     sourceName: string;
     effectName: string;
     targetCombatantIds: string[];
@@ -1685,6 +1770,7 @@ export function initiateSaveBatch(
     reduceMaxHpOnFail?: boolean;
     reduceMaxHpAmount?: number;
     contestedKind?: 'grapple' | 'shove';
+    carefulProtectedIds?: string[];
   }
 ): SaveBatchState | null {
   const targets = opts.targetCombatantIds
@@ -1693,10 +1779,15 @@ export function initiateSaveBatch(
 
   if (targets.length === 0) return null;
 
+  const casterMember = opts.casterClientId
+    ? room.members[opts.casterClientId]
+    : Object.values(room.members).find((m) => m.socketId === casterSocketId);
+
   const batch: SaveBatchState = {
     id: `sbatch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     roomCode: room.roomCode,
     casterSocketId,
+    casterClientId: opts.casterClientId || casterMember?.clientId,
     sourceName: opts.sourceName,
     effectName: opts.effectName,
     saveAbility: opts.saveAbility,
@@ -1709,17 +1800,40 @@ export function initiateSaveBatch(
     reduceMaxHpOnFail: opts.reduceMaxHpOnFail,
     reduceMaxHpAmount: opts.reduceMaxHpAmount,
     contestedKind: opts.contestedKind,
+    carefulProtectedIds: opts.carefulProtectedIds,
     resolved: false,
     targets: [],
     createdAt: Date.now(),
   };
 
   const abLabel = ABILITY_LIST.find((a) => a.key === opts.saveAbility)?.label || opts.saveAbility;
+  const carefulSet = new Set(opts.carefulProtectedIds || []);
 
   for (const target of targets) {
+    // Sorcerer Careful Spell: chosen allies automatically succeed on the saving throw!
+    if (carefulSet.has(target.id)) {
+      batch.targets.push({
+        combatantId: target.id,
+        name: target.name,
+        type: target.type,
+        status: 'passed',
+        rollTotal: opts.saveDc,
+      });
+      appendLog(io, room, {
+        id: `careful-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: Date.now(),
+        kind: 'system',
+        visibility: 'public',
+        senderName: '超魔法 · 谨慎法术',
+        senderRole: 'DM',
+        content: `✨ 受【谨慎法术】庇护，【${target.name}】自动通过了【${opts.effectName}】的豁免检定！`,
+      });
+      continue;
+    }
+
     if (target.type === 'pc' && target.ownerClientId) {
       const member = room.members[target.ownerClientId];
-      if (member?.socketId) {
+      if (member?.online && member?.socketId) {
         const isContested = Boolean(opts.contestedKind);
         const req: CheckRequestPayload = {
           id: `autosave-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1846,7 +1960,7 @@ export function initiateSaveBatch(
       }
     }
 
-    batch.targets.push({
+    const targetEntry: SaveBatchTargetResult = {
       combatantId: target.id,
       name: target.name,
       type: target.type,
@@ -1854,9 +1968,15 @@ export function initiateSaveBatch(
       rollTotal,
       autoFailReason,
       magicResistanceAdv: Boolean(!opts.contestedKind && (target.magicResistance || target.statBlock?.magicResistance)),
-    });
+    };
+    batch.targets.push(targetEntry);
 
     if (!success) {
+      const rb: NonNullable<SaveBatchTargetResult['rollback']> = {};
+      const preMoveTok = findTokenForCombatant(target, room.battleMap.tokens);
+      if (preMoveTok) {
+        rb.prevTokenPos = { x: preMoveTok.x, y: preMoveTok.y };
+      }
       if (opts.contestedKind === 'grapple') {
         const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
         target.grappledBy = {
@@ -1864,10 +1984,12 @@ export function initiateSaveBatch(
           name: opts.sourceName,
           escapeDc: opts.saveDc,
         };
+        rb.appliedGrapple = true;
       }
       if (/缓慢术/.test(opts.effectName) && !target.slowedActive) {
         const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
         target.slowedActive = true;
+        rb.appliedSlow = true;
         target.customBuffs = [
           ...(target.customBuffs || []).filter((b) => !/缓慢术/.test(b.name)),
           {
@@ -1905,6 +2027,7 @@ export function initiateSaveBatch(
       if (/放逐术/.test(opts.effectName) && !target.banished) {
         const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
         target.banished = true;
+        rb.appliedBanish = true;
         if (!target.conditions.includes('失能')) target.conditions = [...target.conditions, '失能'];
         if (target.conditions.includes('专注')) {
           target.conditions = target.conditions.filter((c) => c !== '专注');
@@ -1930,6 +2053,7 @@ export function initiateSaveBatch(
       }
       if (/变形术/.test(opts.effectName)) {
         const srcCmb = room.combat.combatants.find((c) => c.name === opts.sourceName);
+        rb.appliedPolymorph = true;
         target.wildShapeForm = {
           beastId: 'poly-sheep',
           name: '绵羊（变形术）',
@@ -1975,6 +2099,7 @@ export function initiateSaveBatch(
           if (/催眠图纹/.test(opts.effectName)) {
             applyConditionRespectingImmunity(io, room, target, '失能', opts.effectName, srcCmb);
             target.wakeOnDamage = true;
+            rb.appliedExtraConditions = [...(rb.appliedExtraConditions || []), '失能'];
             if (srcCmb) {
               srcCmb.concentrationLinks = [
                 ...(srcCmb.concentrationLinks || []),
@@ -2022,6 +2147,7 @@ export function initiateSaveBatch(
       if (opts.reduceMaxHpAmount && opts.reduceMaxHpAmount > 0) {
         const oldMax = target.maxHp ?? target.hp ?? 10;
         const nextMax = Math.max(0, oldMax - opts.reduceMaxHpAmount);
+        rb.reducedMaxHp = oldMax - nextMax;
         target.maxHp = nextMax;
         if (target.hp !== undefined && target.hp > nextMax) target.hp = nextMax;
         target.healthTier = computeHealthTier(target.hp, target.maxHp);
@@ -2036,14 +2162,21 @@ export function initiateSaveBatch(
           content: `💀【${target.name}】抵抗【${opts.effectName}】失败，最大生命上限降低 ${opts.reduceMaxHpAmount} 点（${oldMax} → ${nextMax}）！`,
         });
       }
+      let pushed = false;
       if (opts.forcedMoveFt) {
-        pushCombatantTokenAway(io, room, opts.sourceName, target, opts.forcedMoveFt, opts.effectName);
+        pushed = pushCombatantTokenAway(io, room, opts.sourceName, target, opts.forcedMoveFt, opts.effectName);
       } else if (/雷鸣波/.test(opts.effectName)) {
-        pushCombatantTokenAway(io, room, opts.sourceName, target, 10, opts.effectName);
+        pushed = pushCombatantTokenAway(io, room, opts.sourceName, target, 10, opts.effectName);
       } else if (/推击攻击/.test(opts.effectName)) {
-        pushCombatantTokenAway(io, room, opts.sourceName, target, 15, opts.effectName);
+        pushed = pushCombatantTokenAway(io, room, opts.sourceName, target, 15, opts.effectName);
       } else if (/击退/.test(opts.effectName)) {
-        pushCombatantTokenAway(io, room, opts.sourceName, target, 5, opts.effectName);
+        pushed = pushCombatantTokenAway(io, room, opts.sourceName, target, 5, opts.effectName);
+      }
+      if (!pushed) {
+        delete rb.prevTokenPos;
+      }
+      if (Object.keys(rb).length > 0) {
+        targetEntry.rollback = rb;
       }
     }
   }
@@ -2229,10 +2362,16 @@ export function applyDamageToSaveBatch(
   room: ServerRoomState,
   saveBatchId: string,
   rawDamage: number,
-  damageType?: string
+  damageType?: string,
+  damageBreakdown?: Record<string, number>
 ): boolean {
   const batch = saveBatchStore.get(saveBatchId);
   if (!batch || batch.roomCode !== room.roomCode || batch.resolved) return false;
+
+  const dmgEntries: Array<[string | undefined, number]> =
+    damageBreakdown && Object.keys(damageBreakdown).length > 0
+      ? Object.entries(damageBreakdown).filter(([, amt]) => amt > 0)
+      : [[damageType || batch.damageType, rawDamage]];
 
   for (const t of batch.targets) {
     if (t.status === 'pending') continue;
@@ -2243,19 +2382,21 @@ export function applyDamageToSaveBatch(
       Boolean(combatant.hasEvasion) && batch.saveAbility === 'dex' && batch.saveHalfOnSuccess;
 
     if (t.status === 'failed') {
-      const dmg = evasionApplies ? Math.floor(rawDamage / 2) : rawDamage;
-      if (dmg > 0) {
-        applyHpDeltaToCombatant(
-          io,
-          room,
-          combatant,
-          -dmg,
-          `${damageType || batch.damageType || ''}伤害（${batch.effectName}${evasionApplies ? '·反射闪避减半' : ''}）`,
-          {
-            damageType: damageType || batch.damageType,
-            reduceMaxHp: Boolean(batch.reduceMaxHpOnFail),
-          }
-        );
+      for (const [dtype, partRaw] of dmgEntries) {
+        const dmg = evasionApplies ? Math.floor(partRaw / 2) : partRaw;
+        if (dmg > 0) {
+          applyHpDeltaToCombatant(
+            io,
+            room,
+            combatant,
+            -dmg,
+            `${dtype || ''}伤害（${batch.effectName}${evasionApplies ? '·反射闪避减半' : ''}）`,
+            {
+              damageType: dtype,
+              reduceMaxHp: Boolean(batch.reduceMaxHpOnFail),
+            }
+          );
+        }
       }
     } else if (t.status === 'passed' && batch.saveHalfOnSuccess) {
       if (evasionApplies) {
@@ -2269,16 +2410,24 @@ export function applyDamageToSaveBatch(
           content: `💨【${combatant.name}】敏捷豁免成功并触发【反射闪避】，完全避开【${batch.effectName}】伤害（0 伤）！`,
         });
       } else {
-        const half = Math.floor(rawDamage / 2);
-        if (half > 0) {
-          applyHpDeltaToCombatant(
-            io,
-            room,
-            combatant,
-            -half,
-            `${damageType || batch.damageType || ''}伤害（${batch.effectName}·豁免减半）`,
-            { damageType: damageType || batch.damageType }
-          );
+        let totalHalf = 0;
+        let firstDtype: string | undefined;
+        for (const [dtype, partRaw] of dmgEntries) {
+          const half = Math.floor(partRaw / 2);
+          if (half > 0) {
+            totalHalf += half;
+            if (!firstDtype) firstDtype = dtype;
+            applyHpDeltaToCombatant(
+              io,
+              room,
+              combatant,
+              -half,
+              `${dtype || ''}伤害（${batch.effectName}·豁免减半）`,
+              { damageType: dtype }
+            );
+          }
+        }
+        if (totalHalf > 0) {
           // V28: Shield Master Reaction (PHB p.170) — on successful DEX save for half damage, spend Reaction to take 0 damage!
           if (
             batch.saveAbility === 'dex' &&
@@ -2301,8 +2450,8 @@ export function applyDamageToSaveBatch(
                 targetCombatantId: combatant.id,
                 targetName: combatant.name,
                 attackerName: batch.effectName,
-                damageAmount: half,
-                damageType: damageType || batch.damageType,
+                damageAmount: totalHalf,
+                damageType: firstDtype || damageType || batch.damageType,
                 eligibleSpells: ['shield_master_evade'],
                 createdAt: Date.now(),
               };
@@ -2344,6 +2493,61 @@ export function useLegendaryResistanceOnSave(
 
   if (batch.applyConditionOnFail && combatant.conditions.includes(batch.applyConditionOnFail)) {
     combatant.conditions = combatant.conditions.filter((c) => c !== batch.applyConditionOnFail);
+  }
+
+  // Roll back ALL immediate failure side effects (Slow, Banish, Polymorph, Grapple, Push, MaxHP drain, extra conditions)!
+  const rb = entry.rollback;
+  if (rb) {
+    if (rb.appliedSlow) {
+      combatant.slowedActive = false;
+      combatant.customBuffs = (combatant.customBuffs || []).filter((b) => !/缓慢术/.test(b.name));
+      if (combatant.turnEconomy) {
+        combatant.turnEconomy.reactions = 1;
+        combatant.turnEconomy.maxReactions = 1;
+      }
+    }
+    if (rb.appliedBanish) {
+      combatant.banished = false;
+      combatant.conditions = combatant.conditions.filter((c) => c !== '失能');
+    }
+    if (rb.appliedPolymorph && combatant.wildShapeForm?.beastId === 'poly-sheep') {
+      combatant.wildShapeForm = null;
+    }
+    if (rb.appliedGrapple) {
+      combatant.grappledBy = undefined;
+      combatant.conditions = combatant.conditions.filter((c) => c !== '被擒抱');
+    }
+    if (rb.appliedExtraConditions?.length) {
+      const remSet = new Set(rb.appliedExtraConditions);
+      combatant.conditions = combatant.conditions.filter((c) => !remSet.has(c));
+    }
+    if (rb.reducedMaxHp && rb.reducedMaxHp > 0 && combatant.maxHp !== undefined) {
+      combatant.maxHp += rb.reducedMaxHp;
+      combatant.healthTier = computeHealthTier(combatant.hp, combatant.maxHp);
+    }
+    if (rb.prevTokenPos) {
+      const tok = findTokenForCombatant(combatant, room.battleMap.tokens);
+      if (tok) {
+        tok.x = rb.prevTokenPos.x;
+        tok.y = rb.prevTokenPos.y;
+        io.to(dmChannel(room.roomCode)).emit('token:moved', { tokenId: tok.id, x: tok.x, y: tok.y });
+        if (isTokenVisibleToPl(tok, room.battleMap)) {
+          io.to(plChannel(room.roomCode)).emit('token:moved', { tokenId: tok.id, x: tok.x, y: tok.y });
+        }
+      }
+    }
+    if (combatant.endOfTurnSaves?.length) {
+      combatant.endOfTurnSaves = combatant.endOfTurnSaves.filter((e) => e.sourceName !== batch.effectName);
+    }
+    // Remove stale concentration links targeting this Boss from the caster
+    for (const c of room.combat.combatants) {
+      if (c.concentrationLinks?.length) {
+        c.concentrationLinks = c.concentrationLinks.filter(
+          (l) => l.targetCombatantId !== combatant.id
+        );
+      }
+    }
+    entry.rollback = undefined;
   }
 
   broadcastCombat(io, room);
@@ -2431,6 +2635,7 @@ export function resolveTargetSavingThrow(
   const sb = resolveMonsterStatBlock(target);
   const saveCheck = getMonsterSaveAdvantage(target, opts.saveAbility);
   let success = false;
+  let monRollTotal = 0;
 
   if (saveCheck.autoFail) {
     appendLog(io, room, {
@@ -2455,6 +2660,7 @@ export function resolveTargetSavingThrow(
     const effectiveAdv: AdvantageMode =
       saveCheck.adv !== 'normal' ? saveCheck.adv : (buffMod.saveAdvantage || 'normal');
     const saveRoll = rollDiceExpression(expr, effectiveAdv);
+    monRollTotal = saveRoll.total;
     success = saveRoll.total >= opts.saveDc;
 
     const noteParts = [
@@ -2477,6 +2683,51 @@ export function resolveTargetSavingThrow(
         dcSuccess: success,
       },
     });
+  }
+
+  // Boss Legendary Resistance Hook for single-target saves (hazard zones, attack riders, single spells):
+  // Pause settlement and send a 1-target SaveBatch to DM so DM can spend Legendary Resistance!
+  if (
+    !success &&
+    target.type !== 'pc' &&
+    target.legendaryResistances &&
+    target.legendaryResistances.current > 0
+  ) {
+    const dmMember = Object.values(room.members).find((m) => m.role === 'DM' && m.socketId);
+    const singleBatch: SaveBatchState = {
+      id: `sbatch-lr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      roomCode: room.roomCode,
+      casterSocketId: dmMember?.socketId || '',
+      casterClientId: dmMember?.clientId,
+      sourceName: opts.sourceName,
+      effectName: opts.effectName,
+      saveAbility: opts.saveAbility,
+      saveDc: opts.saveDc,
+      damageExpr: opts.pendingDamage && opts.pendingDamage > 0 ? String(opts.pendingDamage) : undefined,
+      damageType: opts.damageType,
+      saveHalfOnSuccess: Boolean(opts.saveHalfOnSuccess),
+      applyConditionOnFail: opts.applyConditionOnFail,
+      resolved: false,
+      targets: [
+        {
+          combatantId: target.id,
+          name: target.name,
+          type: target.type,
+          status: 'failed',
+          rollTotal: monRollTotal,
+          autoFailReason: saveCheck.autoFail,
+          magicResistanceAdv: Boolean(target.magicResistance || target.statBlock?.magicResistance),
+        },
+      ],
+      createdAt: Date.now(),
+    };
+    if (opts.applyConditionOnFail) {
+      applyConditionRespectingImmunity(io, room, target, opts.applyConditionOnFail, opts.effectName);
+    }
+    saveBatchStore.set(singleBatch.id, singleBatch);
+    pruneStores();
+    emitSaveBatchUpdate(io, room, singleBatch);
+    return;
   }
 
   // Apply damage (full on fail, half on success if saveHalfOnSuccess; respects Rogue/Monk Evasion)
@@ -2571,7 +2822,7 @@ export function triggerHazardZonesForCombatant(
   io: Server,
   room: ServerRoomState,
   target: Combatant,
-  phase: 'enter' | 'turn_start'
+  phase: 'enter' | 'turn_start' | 'turn_end'
 ): void {
   const zones = room.battleMap.hazardZones || [];
   if (zones.length === 0) return;
@@ -2589,16 +2840,90 @@ export function triggerHazardZonesForCombatant(
       insideSilence = true;
     }
 
+    // PHB p.251 Hunger of Hadar:
+    // - Start of turn: automatic 2d6 COLD damage (no save)
+    // - End of turn: DEX save or take 2d6 ACID damage (0 on success)
+    // - Entry: no damage (only darkness/difficult terrain)
+    if (z.kind === 'hunger_of_hadar') {
+      if (phase === 'turn_start') {
+        const coldParsed = tryRollDiceExpression(z.damageExpr || '2d6');
+        if (coldParsed.ok && coldParsed.result.total > 0) {
+          appendLog(io, room, {
+            id: `hz-hoh-cold-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'roll',
+            visibility: target.isHidden ? 'dm' : 'public',
+            senderName: z.casterName || z.name,
+            senderRole: 'DM',
+            title: `持续领域【${z.name}】· 回合开始必受寒冷伤害`,
+            roll: coldParsed.result,
+            meta: { damageType: '寒冷' },
+          });
+          applyHpDeltaToCombatant(
+            io,
+            room,
+            target,
+            -coldParsed.result.total,
+            `寒冷伤害（${z.name}·回合开始）`,
+            { damageType: '寒冷' }
+          );
+        }
+      } else if (phase === 'turn_end') {
+        const acidParsed = tryRollDiceExpression('2d6');
+        if (acidParsed.ok && acidParsed.result.total > 0) {
+          appendLog(io, room, {
+            id: `hz-hoh-acid-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            kind: 'roll',
+            visibility: target.isHidden ? 'dm' : 'public',
+            senderName: z.casterName || z.name,
+            senderRole: 'DM',
+            title: `持续领域【${z.name}】· 回合结束强酸伤害`,
+            roll: acidParsed.result,
+            meta: { damageType: '强酸' },
+          });
+          resolveTargetSavingThrow(io, room, target, {
+            sourceName: z.casterName || z.name,
+            effectName: `${z.name}（回合结束强酸触须）`,
+            saveAbility: 'dex',
+            saveDc: z.saveDc || 13,
+            pendingDamage: acidParsed.result.total,
+            damageType: '强酸',
+            saveHalfOnSuccess: false,
+          });
+        }
+      }
+      continue;
+    }
+
+    // Other hazard zones only trigger on enter or turn_start
+    if (phase === 'turn_end') continue;
+
     const targetSide: 'party' | 'monster' = target.type === 'monster' ? 'monster' : 'party';
     if (z.kind === 'spirit_guardians' && z.casterSide && z.casterSide === targetSide) {
       continue;
+    }
+    // PHB p.278: Spirit Guardians / Moonbeam triggers at most once per turn per creature!
+    const turnStamp = `${room.combat.round}:${room.combat.activeTurnIndex}`;
+    if (z.kind === 'spirit_guardians' || /月华之光|moonbeam/i.test(z.name)) {
+      if (!target.hazardZoneTriggeredTurn) target.hazardZoneTriggeredTurn = {};
+      if (target.hazardZoneTriggeredTurn[z.id] === turnStamp) {
+        continue;
+      }
+      target.hazardZoneTriggeredTurn[z.id] = turnStamp;
     }
     if (z.casterCombatantId === target.id && z.kind === 'spirit_guardians') {
       continue;
     }
 
     if (z.saveAbility && z.saveDc) {
-      const dmgRoll = z.damageExpr ? rollDiceExpression(z.damageExpr) : undefined;
+      let dmgRoll: ReturnType<typeof rollDiceExpression> | undefined;
+      if (z.damageExpr) {
+        const parsed = tryRollDiceExpression(z.damageExpr);
+        if (parsed.ok) {
+          dmgRoll = parsed.result;
+        }
+      }
       if (dmgRoll) {
         appendLog(io, room, {
           id: `hz-dmg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,

@@ -1,4 +1,4 @@
-import type { Server } from 'socket.io';
+import type { Server, Socket } from 'socket.io';
 import { registerRoomHandlers } from './roomHandlers.js';
 import { registerDiceHandlers } from './diceHandlers.js';
 import { registerMapHandlers } from './mapHandlers.js';
@@ -14,6 +14,54 @@ export function registerSocketHandlers(io: Server): void {
     let windowStart = Date.now();
     let eventCount = 0;
     let lastWarnAt = 0;
+
+    // Wrap socket.on so uncaught errors in ANY handler never crash the Node.js server process
+    const rawOn = socket.on.bind(socket) as (event: string | symbol, listener: (...args: unknown[]) => void) => Socket;
+    socket.on = ((event: string | symbol, listener: (...args: unknown[]) => unknown) => {
+      if (typeof event !== 'string' || event === 'disconnect' || event === 'disconnecting' || event === 'error') {
+        return rawOn(event, listener as (...args: unknown[]) => void);
+      }
+      return rawOn(event, (...args: unknown[]) => {
+        try {
+          const maybePromise = listener(...args);
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+            (maybePromise as Promise<unknown>).catch((err) => {
+              console.error(`[Socket:${event}] Async handler error:`, err);
+              const lastArg = args[args.length - 1];
+              if (typeof lastArg === 'function') {
+                try {
+                  (lastArg as (res: { ok: boolean; error: string }) => void)({
+                    ok: false,
+                    error: err instanceof Error ? err.message : '服务端处理请求失败',
+                  });
+                } catch {
+                  // ignore ack failure
+                }
+              }
+              socket.emit('error:toast', {
+                message: err instanceof Error ? `操作失败：${err.message}` : '服务端处理请求异常',
+              });
+            });
+          }
+        } catch (err) {
+          console.error(`[Socket:${event}] Sync handler error:`, err);
+          const lastArg = args[args.length - 1];
+          if (typeof lastArg === 'function') {
+            try {
+              (lastArg as (res: { ok: boolean; error: string }) => void)({
+                ok: false,
+                error: err instanceof Error ? err.message : '服务端处理请求失败',
+              });
+            } catch {
+              // ignore ack failure
+            }
+          }
+          socket.emit('error:toast', {
+            message: err instanceof Error ? `操作失败：${err.message}` : '服务端处理请求异常',
+          });
+        }
+      });
+    }) as typeof socket.on;
 
     // Lightweight per-socket rate limiter to protect public deployments against event flooding
     socket.use((_packet, next) => {

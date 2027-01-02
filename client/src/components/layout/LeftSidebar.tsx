@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowUpCircle,
   Check,
@@ -35,9 +36,32 @@ export const LeftSidebar: React.FC = () => {
     setInspectedPlayerClientId,
     setDmBuffTarget,
     leaveRoom,
+    requestConfirm,
     pushToast,
-  } = useVttStore();
+  } = useVttStore(
+    useShallow((s) => ({
+      roomCode: s.roomCode,
+      role: s.role,
+      members: s.members,
+      combat: s.combat,
+      selectedTargetIds: s.selectedTargetIds,
+      toggleSelectedTarget: s.toggleSelectedTarget,
+      setRoomSettingsOpen: s.setRoomSettingsOpen,
+      setInspectedPlayerClientId: s.setInspectedPlayerClientId,
+      setDmBuffTarget: s.setDmBuffTarget,
+      leaveRoom: s.leaveRoom,
+      requestConfirm: s.requestConfirm,
+      pushToast: s.pushToast,
+    }))
+  );
   const [copiedKey, setCopiedKey] = useState<'code' | 'url' | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
   const [membersCollapsed, setMembersCollapsed] = useState(false);
   const [memberMenuState, setMemberMenuState] = useState<{
     clientId: string;
@@ -64,7 +88,8 @@ export const LeftSidebar: React.FC = () => {
       }
       setCopiedKey(key);
       pushToast(key === 'code' ? '房间号已复制' : '邀请链接已复制，发给朋友即可一键加入！', 'gold');
-      setTimeout(() => setCopiedKey(null), 1800);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
     } catch {
       pushToast('复制失败，请直接复制浏览器地址栏链接', 'error');
     }
@@ -112,7 +137,15 @@ export const LeftSidebar: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={leaveRoom}
+              onClick={async () => {
+                const ok = await requestConfirm({
+                  title: '退出当前房间？',
+                  message: `确定要退出房间 ${roomCode} 并返回大厅吗？`,
+                  confirmLabel: '确认退出',
+                  tone: 'danger',
+                });
+                if (ok) leaveRoom();
+              }}
               title="退出房间"
               className="rounded-lg border border-obsidian-700 bg-obsidian-850 p-1.5 text-slate-400 hover:text-rose-400"
             >

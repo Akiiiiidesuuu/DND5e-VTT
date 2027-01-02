@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   BookOpen,
   Check,
@@ -52,7 +53,15 @@ function matchesCrFilter(cr: string, filter: CrFilter): boolean {
 }
 
 export const BestiaryPickerModal: React.FC = () => {
-  const { role, bestiaryModalOpen, setBestiaryModalOpen, module, pushToast } = useVttStore();
+  const { role, bestiaryModalOpen, setBestiaryModalOpen, module, pushToast } = useVttStore(
+    useShallow((s) => ({
+      role: s.role,
+      bestiaryModalOpen: s.bestiaryModalOpen,
+      setBestiaryModalOpen: s.setBestiaryModalOpen,
+      module: s.module,
+      pushToast: s.pushToast,
+    }))
+  );
   const socket = getSocket();
 
   const [tab, setTab] = useState<SourceTab>('srd');
@@ -73,9 +82,20 @@ export const BestiaryPickerModal: React.FC = () => {
   const [spawnSize, setSpawnSize] = useState(1);
   const [spawnCount, setSpawnCount] = useState(1);
   const [spawnColor, setSpawnColor] = useState('#b91c1c');
+  const [spawning, setSpawning] = useState(false);
+
+  useEffect(() => {
+    if (!bestiaryModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBestiaryModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [bestiaryModalOpen, setBestiaryModalOpen]);
   const [spawnHidden, setSpawnHidden] = useState(false);
   const [addToMap, setAddToMap] = useState(true);
   const [addToInitiative, setAddToInitiative] = useState(true);
+  const [keepOpenAfterSpawn, setKeepOpenAfterSpawn] = useState(false);
 
   const filteredSrd = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -160,10 +180,12 @@ export const BestiaryPickerModal: React.FC = () => {
 
   const handleSpawn = (e: React.FormEvent) => {
     e.preventDefault();
+    if (spawning) return;
     if (!addToMap && !addToInitiative) {
       pushToast('请至少勾选「放置棋子到地图」或「加入先攻追踪器」之一', 'warn');
       return;
     }
+    setSpawning(true);
     const finalName = spawnName.trim() || (spawnKind === 'NPC' ? '中立 NPC' : '怪物');
     const statBlockPayload: MonsterStatBlock | undefined = activePreviewStatBlock
       ? {
@@ -195,7 +217,8 @@ export const BestiaryPickerModal: React.FC = () => {
         addToInitiative,
         rollInitiative: true,
       },
-      (res: { ok: boolean; spawnedCount: number }) => {
+      (res: { ok: boolean; spawnedCount: number; error?: string }) => {
+        setSpawning(false);
         if (res?.ok) {
           const targets = [
             addToMap ? '战棋地图' : '',
@@ -207,9 +230,11 @@ export const BestiaryPickerModal: React.FC = () => {
             `✅ 已召唤 ${res.spawnedCount} 个【${finalName}】至${targets}${spawnHidden ? '（默认对玩家隐藏）' : ''}！`,
             'gold'
           );
-          setBestiaryModalOpen(false);
+          if (!keepOpenAfterSpawn) {
+            setBestiaryModalOpen(false);
+          }
         } else {
-          pushToast('召唤失败，请重试', 'error');
+          pushToast(res?.error || '召唤失败，请重试', 'error');
         }
       }
     );
@@ -236,8 +261,14 @@ export const BestiaryPickerModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-gold-500/40 bg-obsidian-900 shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      onClick={() => setBestiaryModalOpen(false)}
+    >
+      <div
+        className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-gold-500/40 bg-obsidian-900 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Modal Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-700 bg-obsidian-950/90 px-4 py-3">
           <div className="flex items-center gap-2.5">
@@ -633,9 +664,9 @@ export const BestiaryPickerModal: React.FC = () => {
 
               {/* Quantity Quick Selector */}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-slate-300">生成数量：</span>
-                <div className="flex items-center gap-1">
-                  {[1, 2, 3, 4, 5, 6].map((n) => (
+                <span className="text-[11px] font-semibold text-slate-300">生成数量（最多 10）：</span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {[1, 2, 3, 4, 6, 8, 10].map((n) => (
                     <button
                       key={n}
                       type="button"
@@ -739,6 +770,15 @@ export const BestiaryPickerModal: React.FC = () => {
                   <EyeOff className="h-3.5 w-3.5 text-purple-400" />
                   默认对玩家隐藏
                 </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={keepOpenAfterSpawn}
+                    onChange={(e) => setKeepOpenAfterSpawn(e.target.checked)}
+                    className="accent-gold-400"
+                  />
+                  召唤后保持窗口打开（连续混编遭遇）
+                </label>
               </div>
             </div>
 
@@ -753,14 +793,17 @@ export const BestiaryPickerModal: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-gold-600 to-gold-500 px-5 py-2 text-xs font-extrabold text-obsidian-950 shadow-gold transition hover:brightness-110"
+                disabled={spawning}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-gold-600 to-gold-500 px-5 py-2 text-xs font-extrabold text-obsidian-950 shadow-gold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {spawnKind === 'NPC' ? (
                   <UserPlus className="h-4 w-4" />
                 ) : (
                   <Check className="h-4 w-4" />
                 )}
-                召唤 {spawnCount > 1 ? `${spawnCount} 个` : ''}【{spawnName.trim() || '单位'}】
+                {spawning
+                  ? '正在召唤...'
+                  : `召唤 ${spawnCount > 1 ? `${spawnCount} 个` : ''}【${spawnName.trim() || '单位'}】`}
               </button>
             </div>
           </form>
