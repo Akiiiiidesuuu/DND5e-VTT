@@ -1,18 +1,32 @@
-# Changelog
+# 发行说明 · Release Notes
 
-All notable changes to **秘境桌台 · Arcane Table (D&D 5e VTT)** are documented in this file.
+## v1.0.0 — 秘境桌台（Arcane Table）正式版首发
 
-## [1.0.0] - 2027-01-02
+**秘境桌台（Arcane Table）v1.0.0** 是面向 PC 大屏的轻量级 **D&D 5e (SRD)** 实时联机虚拟桌面（VTT）首个公开正式版。无需注册登录、浏览器打开即玩，致力于用深度自动化的 5e 规则引擎与 DM 智能场控体验，让每一场跑团都更专注故事本身。
 
-### Public Release Hardening & Operations
-- **Room Security & Anti-Spoiler DM Lock**: Room creators automatically lock the DM role (`dmClientId`) to prevent accidental or unauthorized DM joins; optional **Room Passcode** and **Co-DM Passcode** supported in Lobby and DM Room Settings.
-- **One-Click Solo Sandbox Demo**: New Lobby button instantly launches a DM sandbox room preloaded with *翡翠林道伏击战* battle map, tokens, and a sample fighter hero.
-- **Server Disk Auto-Persistence & TTL Pruning**: Active rooms atomically persist to `data/rooms/<roomCode>.json` with graceful shutdown flush, automatic recovery on restart, and idle-room TTL cleanup (configurable via `.env`).
-- **Public Deployment Hardening**: Added HTTP security headers, configurable `CORS_ORIGIN`, per-socket burst rate limiting, enhanced `/api/health` metrics, `Dockerfile`, `docker-compose.yml`, Windows 1-click `start-vtt.bat`, GitHub Actions CI, React `ErrorBoundary` with local backup export, live reconnect status banner, route/modal code splitting, custom D20 SVG favicon, MIT License, and official SRD 5.1 CC-BY-4.0 attribution (`SRD_LICENSE.md`).
+### 核心亮点
 
-### D&D 5e (SRD) Full Automation & VTT Suite
-- **3-Column Desktop Workbench**: Resizable/collapsible Left (Members, Initiative, Combat Controls), Center (2D Battle Map, Character Sheet, DM Module Console, BG3-style Combat Turn Dock), and Right (Dice/Adventure Log, Handout Bag, Offline Web Audio SFX Engine).
-- **2D Battle Map & Tactical Rules**: 4-state Faction & Neutral Provocation workflow, Tactical Walls & Clickable Doors, Secret Map Traps, Fog of War with Auto-Reveal Vision, Difficult Terrain, Dynamic Lighting & 3D Elevation/Falling, Mounted Combat (PHB p.198), Freehand Drawings, 5 AoE/Ruler Shapes, and 71 SRD Monsters (CR 0–21).
-- **Full 5e Combat & Spellcasting**: Two-step Attack-vs-AC & Save-First AoE resolution, Advantage/Disadvantage & Flanking, Concentration links & damage prompts, Global Reaction Overlay (Shield, Absorb Elements, Hellish Rebuke, Counterspell, Feather Fall, Shield Master Evade, Monster Parry, Uncanny Dodge, Deflect Missiles, Riposte, Sentinel, Protection), Persistent Hazard Zones & Force Walls (`Wall of Force`, `Forcecage`, `Pass without Trace`), Wand/Staff Charge Casting, and Boss Legendary Resistances / Legendary Actions / Lair Actions.
-- **Character Builder, Level-Up & Multiclassing**: Standard Array / 27-Point Buy / 4d6 drop lowest, 12 SRD classes with starter equipment, DM-controlled Level-Up Wizard with PHB p.163/165 Multiclassing & combined spell slot calculation, separated Equipment & Backpack, Spell Scrolls (DMG p.200), Variant Encumbrance & Underwater Combat house rules, and full Short/Long Rest & Death Saves.
-- **DM Module Console & Party Hub**: JSON Module Import/Export with React Flow Story Branching, 1-click Scene/Map/Token/Initiative staging, DM Toolbox (Encounter CR Calculator, Loot Split, Group/Blind/Contested Checks, Game Clock, Offline Ambient Audio, 5e Reference Screen), Merchant Shops & Loot Chests, Party Quest Journal, Known NPC Directory, and Live Session Recap MVP Export (Markdown / HTML).
+- **三栏桌面工作台 + BG3 风格战斗栏**
+  - 左栏管理房间成员与先攻追踪，中栏自由切换 2D 战术地图、完整人物卡与 DM 模组控制台，右栏实时滚动掷骰与奇幻战报日志，支持面板自由拖拽、折叠与浮窗人物卡对照操作。
+  - 底部提供博德之门 3 风格的战斗行动栏与全局反应悬浮条，清晰呈现动作、附赠动作、反应、法术位与移动力，显著减少查表与心算成本。
+
+- **多图层 2D 战棋地图与沉浸探索**
+  - 支持底图上传、网格校准、5 种 AoE 施法/测距模板、自由画笔与困难地形层。
+  - 完整融合战争迷雾与自动视野驱雾、动态随身光照与感官视觉、可交互门扉与战术墙体、隐藏陷阱、3D 飞行高度与坠落结算、骑乘战斗以及四态阵营态度（含中立 NPC 挑衅翻脸机制）。
+
+- **深度自动化 D&D 5e 战斗、施法与怪物图鉴**
+  - 实现「先命中后掷伤」「先豁免后结算」的完整 5e 战斗流，自动处理武器属性、持握切换、五大战斗风格、专注联动、持续法术领域、动态力场墙、伤害抗性/免疫/易伤、魔杖充能与魔法卷轴。
+  - 内置 71 种 SRD 怪物图鉴（CR 0–21）与 Boss 传奇池（传奇抗性、传奇动作、巢穴动作），自动结算充能、再生、反伤、石化凝视、吞咽等经典怪物机制。
+
+- **全周期角色创建、成长与小队百宝箱**
+  - 内置引导式车卡向导（标准数组 / 27 点购点 / 4d6 去最低）、12 职业初始装备自动穿戴、装备/背包分离、短休/长休/死亡豁免，以及由 DM 掌控配额的升级与 5e 兼职系统。
+  - 配套小队百宝箱：支持商人商店与战利品宝箱交易、共享任务板、已知 NPC 人物志以及实时本场战报 MVP 导出（Markdown / HTML）。
+
+- **DM 智能模组控制台与 AI 备团工作流**
+  - 原生兼容由 AI Agent 解析生成的标准 JSON 模组包，提供可视化剧情分支树与「切图布怪 / 无剧透旁白朗读 / 批量拉入先攻 / 推送线索」一键场控；内置《翡翠林道伏击战》示例模组与大厅一键单人试玩入口。
+  - 集成 DM 跑团工具箱（遭遇 CR 评估、战利品分账、群体/盲骰/对抗检定、冒险时钟、离线合成氛围音与 5e 速查帷幕）与全能角色管理台。
+
+- **面向公网发布的稳定性与安全保障**
+  - 房主 DM 身份默认锁定防剧透，支持可选房间密码与联席 DM 口令；服务端严格按 DM/PL 身份脱敏同步数据。
+  - 服务端支持活跃房间自动原子落盘、重启恢复、空房 TTL 自动回收与高频事件限流；前端支持断线重连提示条、路由模块按需懒加载与全局崩溃备份保护。
+  - 提供 Windows 双击一键启动脚本（`start-vtt.bat`）、Docker / Docker Compose 部署配置、GitHub Actions CI 与完整的 MIT + SRD 5.1 (CC-BY-4.0) 开源协议声明。
